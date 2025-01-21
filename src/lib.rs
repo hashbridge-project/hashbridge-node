@@ -18,3 +18,4 @@ pub mod node;
 pub mod config;
 pub mod shares;
 pub mod command;
+pub mod test_utils;
