@@ -18,8 +18,8 @@ pub mod bitcoind_rpc;
 pub mod command;
 pub mod config;
 pub mod node;
-
 pub mod shares;
+pub mod utils;
+
 #[cfg(test)]
 pub mod test_utils;
-pub mod utils;
