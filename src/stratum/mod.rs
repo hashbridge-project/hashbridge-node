@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License along with
 // P2Poolv2. If not, see <https://www.gnu.org/licenses/>.
 
-pub mod message_handler;
+pub mod message_handlers;
 pub mod messages;
 pub mod server;
 pub mod session;
