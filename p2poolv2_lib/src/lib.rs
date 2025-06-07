@@ -18,6 +18,7 @@ pub mod cli_commands;
 pub mod command;
 pub mod config;
 pub mod node;
+pub mod service;
 pub mod shares;
 pub mod utils;
 
