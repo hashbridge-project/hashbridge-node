@@ -14,11 +14,15 @@
 // You should have received a copy of the GNU General Public License along with
 // P2Poolv2. If not, see <https://www.gnu.org/licenses/>.
 
-use bitcoin::hashes::{sha256, Hash};
+use crate::worker::Worker;
+use bitcoin::hashes::{Hash, sha256};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+const INITIAL_WORKER_MAP_CAPACITY: usize = 10;
 
 /// User record, captures username, id, and hashrate stats
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     /// Unique identifier for the user, a hash of the user's username
     #[serde(skip)]
@@ -42,6 +46,8 @@ pub struct User {
     pub shares_valid: u32,
     /// Stale share submissions
     pub shares_stale: u32,
+    /// Workers
+    pub workers: HashMap<String, Worker>,
 }
 
 impl User {
@@ -64,6 +70,7 @@ impl User {
             share_per_second_7d: 0,
             shares_valid: 0,
             shares_stale: 0,
+            workers: HashMap::with_capacity(INITIAL_WORKER_MAP_CAPACITY),
         }
     }
 }
@@ -96,5 +103,7 @@ mod tests {
         assert_eq!(user.share_per_second_1h, 0);
         assert_eq!(user.share_per_second_24h, 0);
         assert_eq!(user.share_per_second_7d, 0);
+        assert!(user.workers.capacity() >= INITIAL_WORKER_MAP_CAPACITY);
+        assert_eq!(user.workers.len(), 0);
     }
 }
