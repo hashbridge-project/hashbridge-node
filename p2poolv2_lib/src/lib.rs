@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License along with
 // P2Poolv2. If not, see <https://www.gnu.org/licenses/>.
 
+pub mod accounting;
 pub mod cli_commands;
 pub mod command;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod node;
 pub mod service;
 pub mod shares;
 pub mod store;
+pub mod stratum;
 pub mod utils;
 
 #[cfg(test)]
