@@ -16,12 +16,12 @@
 
 pub mod client_connections;
 pub mod difficulty_adjuster;
+pub mod emission;
 pub mod error;
 pub mod message_handlers;
 pub mod messages;
 pub mod server;
 pub mod session;
-pub mod share_block;
 pub mod util;
 mod validate_username;
 pub mod work;
