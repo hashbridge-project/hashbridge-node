@@ -15,7 +15,7 @@
 // P2Poolv2. If not, see <https://www.gnu.org/licenses/>.
 
 pub mod calc;
-pub mod simple_pplns;
+pub mod payout;
 pub mod stats;
 
 #[allow(dead_code)]
