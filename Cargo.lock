@@ -2990,6 +2990,7 @@ dependencies = [
  "bitcoinconsensus",
  "bitcoindrpc",
  "chrono",
+ "ciborium",
  "config",
  "criterion",
  "dashmap",

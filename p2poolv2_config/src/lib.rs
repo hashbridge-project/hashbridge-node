@@ -547,6 +547,20 @@ pub struct Config {
     pub bitcoinrpc: BitcoinRpcConfig,
     pub logging: LoggingConfig,
     pub api: ApiConfig,
+    /// The HashBridge hub link (`p2poolv2_lib::hub_ipc`). Absent, no hub can
+    /// connect.
+    #[serde(default)]
+    pub hub_ipc: Option<HubIpcConfig>,
+}
+
+/// Where hubs connect and the token they must present.
+#[derive(Debug, Deserialize, Clone)]
+pub struct HubIpcConfig {
+    /// `tcp://host:port`, or `unix:///path` on unix. Hub and node run side by
+    /// side: never expose this beyond the host or a private network.
+    pub listen: String,
+    /// Shared secret every hub sends in its `Hello`.
+    pub token: String,
 }
 
 #[allow(dead_code)]

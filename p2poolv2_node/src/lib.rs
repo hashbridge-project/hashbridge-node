@@ -13,11 +13,14 @@ pub mod background_tasks;
 pub mod preflight;
 pub mod signal;
 
+use bitcoindrpc::BitcoindRpcClient;
 use p2poolv2_api::start_api_server;
 use p2poolv2_lib::accounting::payout::build_payout_for_mode;
 use p2poolv2_lib::accounting::payout::simple_pplns::share_worker::PplnsShareWorker;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
+use p2poolv2_lib::hub_ipc;
+use p2poolv2_lib::hub_ipc::server::HubIpcContext;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::pool_difficulty::PoolDifficulty;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
@@ -317,6 +320,8 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let exit_sender_stratum = exit_sender.clone();
     let exit_receiver_stratum = exit_sender.subscribe();
     let configured_miner_address = stratum_config.miner_address();
+    let hub_ipc_miner_address = stratum_config.miner_address();
+    let hub_ipc_version_mask = stratum_config.version_mask;
 
     tokio::spawn(async move {
         let mut stratum_server = StratumServerBuilder::default()
@@ -384,6 +389,42 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     };
 
     info!("Node started");
+
+    if let Some(hub_ipc) = config.hub_ipc.clone() {
+        let genesis = ShareBlock::build_genesis_for_network(stratum_config.network)
+            .map_err(|e| {
+                error!("Failed to build genesis for the hub link: {e}");
+                ExitCode::FAILURE
+            })?
+            .block_hash();
+        let bitcoindrpc_client = BitcoindRpcClient::new(
+            &config.bitcoinrpc.url,
+            &config.bitcoinrpc.username,
+            &config.bitcoinrpc.password,
+        )
+        .map_err(|e| {
+            error!("Failed to create the bitcoind client for the hub link: {e}");
+            ExitCode::FAILURE
+        })?;
+        let ctx = HubIpcContext {
+            token: hub_ipc.token,
+            network: stratum_config.network,
+            genesis,
+            version_mask: hub_ipc_version_mask,
+            miner_address: hub_ipc_miner_address,
+            tracker: tracker_handle.clone(),
+            template_rx: template_rx_for_handles.clone(),
+            emissions_tx: emissions_tx_for_handles.clone(),
+            bitcoindrpc_client,
+        };
+        let exit_sender_hub_ipc = exit_sender.clone();
+        tokio::spawn(async move {
+            if let Err(e) = hub_ipc::server::serve(&hub_ipc.listen, ctx).await {
+                error!("Hub IPC stopped: {e}");
+                let _ = exit_sender_hub_ipc.send(ShutdownReason::Error);
+            }
+        });
+    }
 
     let api_shutdown_tx = match start_api_server(
         config.api.clone(),

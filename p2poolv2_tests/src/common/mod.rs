@@ -57,5 +57,6 @@ pub fn default_test_config() -> Config {
             auth_password: None,
             cors_allowed: false,
         },
+        hub_ipc: None,
     }
 }

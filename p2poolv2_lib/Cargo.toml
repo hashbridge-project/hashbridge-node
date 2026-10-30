@@ -53,6 +53,7 @@ bitcoindrpc = { path = "../bitcoindrpc" }
 p2poolv2_config = { path = "../p2poolv2_config" }
 chrono = { workspace = true }
 dashmap = { workspace = true }
+ciborium = { workspace = true }
 uint = { workspace = true }
 rlimit = "0.11.0"
 

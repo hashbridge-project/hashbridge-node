@@ -792,6 +792,7 @@ mod tests {
                 auth_password: None,
                 cors_allowed: false,
             },
+            hub_ipc: None,
         };
         config.network = network_config;
 
@@ -906,6 +907,7 @@ mod tests {
                 auth_password: None,
                 cors_allowed: false,
             },
+            hub_ipc: None,
         }
     }
 
