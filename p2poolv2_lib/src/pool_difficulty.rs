@@ -784,7 +784,6 @@ mod tests {
     /// - Each non-genesis block's bits match the ASERT-calculated target
     /// - Each non-genesis block's bitcoin header hash meets the share target
     #[test]
-    #[ignore = "fixture predates hub_ledger_root (ADR-006 4.1): re-record share_sync from the lab"]
     fn test_share_sync_fixture_chain_validity() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

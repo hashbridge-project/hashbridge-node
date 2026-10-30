@@ -208,6 +208,27 @@ pub fn share_lookup(
     Ok(())
 }
 
+/// Print the confirmed shares at heights `from..from + count` as a JSON array
+/// of share blocks, stopping at the confirmed tip. This is the format of
+/// `p2poolv2_tests/test_data/share_sync/share_blocks.json`, so a fixture with
+/// real proof of work can be re-recorded from a running chain.
+pub fn export_shares(store: &Store, from: u32, count: u32) -> Result<(), Box<dyn Error>> {
+    let mut blocks = Vec::new();
+    for height in from..from.saturating_add(count) {
+        let blockhash = match store.get_confirmed_at_height(height) {
+            Ok(blockhash) => blockhash,
+            Err(StoreError::NotFound(_)) => break,
+            Err(error) => return Err(format!("height {height}: {error}").into()),
+        };
+        let share = store
+            .get_share(&blockhash)
+            .ok_or_else(|| format!("share {blockhash} at height {height} has no body"))?;
+        blocks.push(share);
+    }
+    println!("{}", serde_json::to_string_pretty(&blocks)?);
+    Ok(())
+}
+
 /// Query PPLNS shares directly from the store.
 pub fn pplns_shares(
     store: &Store,

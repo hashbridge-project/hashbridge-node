@@ -939,7 +939,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fixture predates hub_ledger_root (ADR-006 4.1): re-record share_sync from the lab"]
     fn test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

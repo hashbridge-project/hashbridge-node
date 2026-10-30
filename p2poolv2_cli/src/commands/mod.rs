@@ -88,6 +88,17 @@ pub enum Commands {
         #[arg(short, long, default_value = "false")]
         dot: bool,
     },
+    /// Print confirmed shares as a JSON array of share blocks, the format of
+    /// the share_sync test fixture (requires --db-path; read-only, so the node
+    /// may keep running)
+    ExportShares {
+        /// First confirmed height to export
+        #[arg(short, long, default_value = "0")]
+        from: u32,
+        /// Number of heights to export
+        #[arg(short, long, default_value = "5")]
+        count: u32,
+    },
     /// Look up a share by its blockhash or height
     #[command(group(ArgGroup::new("query").required(true).args(["hash", "height"])))]
     Share {
@@ -199,6 +210,14 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         }
         Some(Commands::GenAuth { username, password }) => {
             commands::gen_auth::execute(username.clone(), password.clone())?;
+        }
+        Some(Commands::ExportShares { from, count }) => {
+            let db_path = cli
+                .db_path
+                .as_ref()
+                .ok_or("--db-path required for export-shares")?;
+            let store = commands::db_query::open_store(db_path)?;
+            commands::db_query::export_shares(&store, *from, *count)?;
         }
         Some(Commands::Db { command }) => {
             let db_path = cli

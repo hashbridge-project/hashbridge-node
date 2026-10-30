@@ -204,7 +204,6 @@ fn load_share_sync_blocks() -> Vec<ShareBlock> {
 /// the fixtures don't work out.
 #[cfg(not(feature = "sim"))]
 #[test_log::test(tokio::test)]
-#[ignore = "fixture predates hub_ledger_root (ADR-006 4.1): re-record share_sync from the lab"]
 async fn test_three_nodes_share_sync() {
     let fixture_blocks = load_share_sync_blocks();
     let share_count = (fixture_blocks.len() - 1) as u32;

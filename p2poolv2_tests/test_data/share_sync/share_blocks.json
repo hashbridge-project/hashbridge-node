@@ -2,8 +2,8 @@
   {
     "prev_share_blockhash": "0000000000000000000000000000000000000000000000000000000000000000",
     "uncles": [],
-    "miner_bitcoin_address": "tb1qx6e0gj7q7xurl08cwnpmeve6w6zf4tw6vfwe3f",
-    "miner_address": "012066db9f0ac8ca0a00603027b3a445da6ee2df6c0e04f8dc6f996db4e59d0e45bf",
+    "miner_bitcoin_address": "tb1q362w99h0au0yum3dnd4pzr9qj80cdg373ajvhr",
+    "miner_address": "0120721fa5eac9fd9ecb6fbe80125584e2648e734a235a180087d937756f99a3245b",
     "bitcoin_header": {
       "version": 1,
       "prev_blockhash": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -18,6 +18,7 @@
     "donation": null,
     "fee_address": null,
     "fee": null,
+    "hub_ledger_root": "0000000000000000000000000000000000000000000000000000000000000000",
     "bitcoin_height": 0,
     "coinbase_proof": {
       "midstate": [
@@ -74,7 +75,7 @@
         "output": [
           {
             "value": 100000000,
-            "script_pubkey": "512066db9f0ac8ca0a00603027b3a445da6ee2df6c0e04f8dc6f996db4e59d0e45bf"
+            "script_pubkey": "5120721fa5eac9fd9ecb6fbe80125584e2648e734a235a180087d937756f99a3245b"
           },
           {
             "value": 0,
@@ -104,414 +105,59 @@
     }
   },
   {
-    "prev_share_blockhash": "8b0d970f1eb514e07d73f5d301d1789c59e0f0f78298a15132e487a5594acad6",
+    "prev_share_blockhash": "9cd1e7f660b64063ab1dc3290f6d313d3ada3660762ea63fad607c77792b363e",
     "uncles": [],
-    "miner_bitcoin_address": "tb1pwtr25txym3dv8m323zxeqz20cnvxfqynjvgda0rsvymgzytf333spyc4rm",
-    "miner_address": "01205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf",
+    "miner_bitcoin_address": "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k",
+    "miner_address": "012023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5",
     "bitcoin_header": {
-      "version": 537608192,
-      "prev_blockhash": "0000000000417bba1a7a135352c566d6cfe9a5a3991b2e75eb9daa08efb2aea9",
-      "merkle_root": "974254cafecd34fd7327abb8d98b5972154f76a2a025e9f0fa30d3153ee44e08",
-      "time": 1791539870,
-      "bits": 503543726,
-      "nonce": 1532009636
+      "version": 689750016,
+      "prev_blockhash": "0000000000000517116c2fd6311fbfb9bd33b47a10d316e2900564d4cd31f6c8",
+      "merkle_root": "8d251b740ffad846722ba1895284238de09e201515884ba749a1f4485be12e48",
+      "time": 1793404075,
+      "bits": 486596075,
+      "nonce": 3406753678
     },
     "bits": 456674263,
-    "time": 1791539872,
+    "time": 1793404075,
     "donation_address": null,
     "donation": null,
     "fee_address": null,
     "fee": null,
-    "bitcoin_height": 5382,
+    "hub_ledger_root": "78947650fae4ac4f62927a91594b309898a91df3afb974f554c6fe6dd0deb361",
+    "bitcoin_height": 13380,
     "coinbase_proof": {
       "midstate": [
+        204,
         200,
-        187,
-        52,
-        117,
-        20,
-        35,
-        223,
-        183,
-        157,
-        54,
-        208,
-        133,
-        7,
-        25,
-        202,
-        189,
-        192,
-        53,
-        188,
-        86,
-        67,
-        157,
-        168,
-        213,
-        214,
-        104,
-        61,
-        137,
-        59,
-        254,
-        243,
-        115
-      ],
-      "prefix_length": 192,
-      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
-    },
-    "transactions": [
-      {
-        "version": 2,
-        "lock_time": 0,
-        "input": [
-          {
-            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-            "script_sig": "2012a7732c639e30644f3675e6d18aa5d7a0cffc64239a058b6fb4240000000000",
-            "sequence": 4294967295,
-            "witness": [
-              "0000000000000000000000000000000000000000000000000000000000000000"
-            ]
-          }
-        ],
-        "output": [
-          {
-            "value": 100000000,
-            "script_pubkey": "51205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf"
-          },
-          {
-            "value": 0,
-            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-          }
-        ]
-      }
-    ],
-    "template_merkle_branches": [],
-    "bitcoin_coinbase": {
-      "version": 2,
-      "lock_time": 5381,
-      "input": [
-        {
-          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-          "script_sig": "02061501000c17fd0c0b0100000000000000086824f3a005d4dc18085032506f6f6c7632",
-          "sequence": 4294967294,
-          "witness": []
-        }
-      ],
-      "output": [
-        {
-          "value": 5000000000,
-          "script_pubkey": "001436b2f44bc0f1b83fbcf874c3bcb33a76849aadda"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a140000000000000000000000000000000000000000"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a20cdf719794e976aaf560a08021b83c145b86aaa24d89ca45b743bef9f52341c3f"
-        }
-      ]
-    }
-  },
-  {
-    "prev_share_blockhash": "365e19f74a20b06056a8d2a25576f105cfa59707acb6ad58959a2fa497f0d018",
-    "uncles": [],
-    "miner_bitcoin_address": "tb1pwtr25txym3dv8m323zxeqz20cnvxfqynjvgda0rsvymgzytf333spyc4rm",
-    "miner_address": "01205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf",
-    "bitcoin_header": {
-      "version": 537214976,
-      "prev_blockhash": "000000000024b46f8b059a2364fccfa0d7a58ad1e675364f64309e632c73a712",
-      "merkle_root": "59b5019d23f68454fc8caef828dbde249f0cb43eeeb0268b1eb71d6d1f92837d",
-      "time": 1791539886,
-      "bits": 503543726,
-      "nonce": 3972090687
-    },
-    "bits": 456674263,
-    "time": 1791539886,
-    "donation_address": null,
-    "donation": null,
-    "fee_address": null,
-    "fee": null,
-    "bitcoin_height": 5383,
-    "coinbase_proof": {
-      "midstate": [
-        130,
-        189,
-        229,
-        150,
-        7,
-        143,
-        58,
-        19,
-        71,
-        171,
-        155,
-        226,
-        20,
-        105,
-        13,
-        181,
-        247,
-        56,
-        100,
-        174,
-        176,
-        232,
-        227,
-        67,
-        124,
-        181,
-        99,
-        2,
-        231,
-        118,
-        3,
-        138
-      ],
-      "prefix_length": 256,
-      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
-    },
-    "transactions": [
-      {
-        "version": 2,
-        "lock_time": 0,
-        "input": [
-          {
-            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-            "script_sig": "2075e878e0fb27b2d91f19be42aa7e3d34c91efef5e296202883c5120000000000",
-            "sequence": 4294967295,
-            "witness": [
-              "0000000000000000000000000000000000000000000000000000000000000000"
-            ]
-          }
-        ],
-        "output": [
-          {
-            "value": 100000000,
-            "script_pubkey": "51205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf"
-          },
-          {
-            "value": 0,
-            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-          }
-        ]
-      }
-    ],
-    "template_merkle_branches": [],
-    "bitcoin_coinbase": {
-      "version": 2,
-      "lock_time": 5382,
-      "input": [
-        {
-          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-          "script_sig": "02071501000c17fd0c0b120000000000000008426a80ed08d4dc18085032506f6f6c7632",
-          "sequence": 4294967294,
-          "witness": []
-        }
-      ],
-      "output": [
-        {
-          "value": 2689581039,
-          "script_pubkey": "512072c6aa2cc4dc5ac3ee2a888d90094fc4d86480939310debc7061368111698c63"
-        },
-        {
-          "value": 2310418961,
-          "script_pubkey": "001436b2f44bc0f1b83fbcf874c3bcb33a76849aadda"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a290000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a20b3e4f80214cce224c33870babe386a86d67600e44d6589c5ae7bb45622f0d09b"
-        }
-      ]
-    }
-  },
-  {
-    "prev_share_blockhash": "c22de8c40a2328766ba9aa53cd69ec8439634cef462e5d8943dd78ac347427bf",
-    "uncles": [],
-    "miner_bitcoin_address": "tb1pwtr25txym3dv8m323zxeqz20cnvxfqynjvgda0rsvymgzytf333spyc4rm",
-    "miner_address": "01205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf",
-    "bitcoin_header": {
-      "version": 537026560,
-      "prev_blockhash": "000000000012c583282096e2f5fe1ec9343d7eaa42be191fd9b227fbe078e875",
-      "merkle_root": "904abc18960b531fef54e7af1a182499e4eb8b2dc4ae6ecf1d914baa65fb8056",
-      "time": 1791539896,
-      "bits": 503543726,
-      "nonce": 59186660
-    },
-    "bits": 456674263,
-    "time": 1791539896,
-    "donation_address": null,
-    "donation": null,
-    "fee_address": null,
-    "fee": null,
-    "bitcoin_height": 5384,
-    "coinbase_proof": {
-      "midstate": [
-        157,
-        233,
-        75,
-        1,
-        134,
-        0,
-        81,
-        44,
-        15,
-        248,
-        190,
-        50,
-        40,
-        123,
-        124,
+        106,
         152,
-        44,
-        2,
-        163,
-        132,
-        210,
-        87,
-        140,
-        27,
-        70,
-        23,
-        82,
-        66,
-        94,
-        166,
-        226,
-        93
-      ],
-      "prefix_length": 256,
-      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
-    },
-    "transactions": [
-      {
-        "version": 2,
-        "lock_time": 0,
-        "input": [
-          {
-            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-            "script_sig": "20c05b25c62b33baa3f655cd2a24d5928f72333e75db09fc412ff0210000000000",
-            "sequence": 4294967295,
-            "witness": [
-              "0000000000000000000000000000000000000000000000000000000000000000"
-            ]
-          }
-        ],
-        "output": [
-          {
-            "value": 100000000,
-            "script_pubkey": "51205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf"
-          },
-          {
-            "value": 0,
-            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-          }
-        ]
-      }
-    ],
-    "template_merkle_branches": [],
-    "bitcoin_coinbase": {
-      "version": 2,
-      "lock_time": 5383,
-      "input": [
-        {
-          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-          "script_sig": "02081501000c17fd0c0b0100000000000000086a44f2200bd4dc18085032506f6f6c7632",
-          "sequence": 4294967294,
-          "witness": []
-        }
-      ],
-      "output": [
-        {
-          "value": 3497695161,
-          "script_pubkey": "512072c6aa2cc4dc5ac3ee2a888d90094fc4d86480939310debc7061368111698c63"
-        },
-        {
-          "value": 1502304839,
-          "script_pubkey": "001436b2f44bc0f1b83fbcf874c3bcb33a76849aadda"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a290000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        },
-        {
-          "value": 0,
-          "script_pubkey": "6a205c7eff262893fd2f20750c5c395da7c9908db08dc1547dc72752f2d849a61d42"
-        }
-      ]
-    }
-  },
-  {
-    "prev_share_blockhash": "e67009ccdfc8c70c8b0a19b1237c5c198ab422c6fdc4a2892366c4482fc6961a",
-    "uncles": [],
-    "miner_bitcoin_address": "tb1pwtr25txym3dv8m323zxeqz20cnvxfqynjvgda0rsvymgzytf333spyc4rm",
-    "miner_address": "01205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf",
-    "bitcoin_header": {
-      "version": 537444352,
-      "prev_blockhash": "000000000021f02f41fc09db753e33728f92d5242acd55f6a3ba332bc6255bc0",
-      "merkle_root": "cbaf77bcd4a7815462ed769c9a11aed2a44b87a134816e9d75b075ce9cbe8ae7",
-      "time": 1791539896,
-      "bits": 503543726,
-      "nonce": 3318667510
-    },
-    "bits": 456674263,
-    "time": 1791539896,
-    "donation_address": null,
-    "donation": null,
-    "fee_address": null,
-    "fee": null,
-    "bitcoin_height": 5385,
-    "coinbase_proof": {
-      "midstate": [
-        198,
-        244,
-        247,
-        134,
-        162,
-        145,
-        163,
-        188,
-        248,
-        115,
-        99,
-        198,
-        54,
-        16,
-        77,
-        55,
-        79,
-        125,
-        68,
-        228,
-        247,
-        246,
-        171,
+        230,
+        71,
+        14,
         178,
-        45,
-        100,
-        37,
-        116,
-        227,
-        234,
-        202,
+        132,
+        23,
+        5,
+        115,
+        142,
+        114,
+        208,
+        57,
+        158,
+        120,
+        9,
+        176,
+        126,
+        237,
+        103,
+        187,
+        143,
+        52,
+        168,
+        146,
+        54,
+        68,
+        15,
         59
       ],
       "prefix_length": 256,
@@ -524,7 +170,7 @@
         "input": [
           {
             "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-            "script_sig": "200c496188b06a879a400b3ad77d2be60268d17076cd3e57d2e6e6170000000000",
+            "script_sig": "204c3c0cc5cdee91a2b7a08ae3dc16fc6157a3744410b91c19fb08000000000000",
             "sequence": 4294967295,
             "witness": [
               "0000000000000000000000000000000000000000000000000000000000000000"
@@ -534,7 +180,7 @@
         "output": [
           {
             "value": 100000000,
-            "script_pubkey": "51205bfbaf2a468a6a3adf5b70474b8c0f9b1fe560569d4558d48641a1470c3a11bf"
+            "script_pubkey": "512023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5"
           },
           {
             "value": 0,
@@ -546,23 +192,19 @@
     "template_merkle_branches": [],
     "bitcoin_coinbase": {
       "version": 2,
-      "lock_time": 5384,
+      "lock_time": 13379,
       "input": [
         {
           "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
-          "script_sig": "02091501000c17fd0c0b000000000000000008cb31b2530bd4dc18085032506f6f6c7632",
+          "script_sig": "02443401000c2ccaac6b7bd35dc68903000008efe213238173e318244842523178947650fae4ac4f62927a91594b309898a91df3afb974f554c6fe6dd0deb361",
           "sequence": 4294967294,
           "witness": []
         }
       ],
       "output": [
         {
-          "value": 3886991578,
-          "script_pubkey": "512072c6aa2cc4dc5ac3ee2a888d90094fc4d86480939310debc7061368111698c63"
-        },
-        {
-          "value": 1113008422,
-          "script_pubkey": "001436b2f44bc0f1b83fbcf874c3bcb33a76849aadda"
+          "value": 5000000000,
+          "script_pubkey": "00148e94e296efef1e4e6e2d9b6a110ca091df86a23e"
         },
         {
           "value": 0,
@@ -570,11 +212,374 @@
         },
         {
           "value": 0,
-          "script_pubkey": "6a290000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          "script_pubkey": "6a380000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "value": 0,
-          "script_pubkey": "6a209385fbd6203a2285f592a2b986e924c91bd849b550c8d587a222a5546c563afc"
+          "script_pubkey": "6a20d67dacb2cfc404aec0c709bea941e7f8292ec49a41a5145d0de126c14f2cab86"
+        }
+      ]
+    }
+  },
+  {
+    "prev_share_blockhash": "a60a141f3b60adae1fe74aeadb886f79a65c10c4d5ed9f9fe26ec39374b8f1ac",
+    "uncles": [],
+    "miner_bitcoin_address": "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k",
+    "miner_address": "012023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5",
+    "bitcoin_header": {
+      "version": 679739392,
+      "prev_blockhash": "00000000000008fb191cb9104474a35761fc16dce38aa0b7a291eecdc50c3c4c",
+      "merkle_root": "a72cc564a7dc85f24985d8e15ca10aab1ab1c780e215dc28a196fd6ab88b5d9c",
+      "time": 1793404094,
+      "bits": 486596075,
+      "nonce": 3460198497
+    },
+    "bits": 456674263,
+    "time": 1793404094,
+    "donation_address": null,
+    "donation": null,
+    "fee_address": null,
+    "fee": null,
+    "hub_ledger_root": "ef9b466b914f19403b98405cc51615206059e1a14b21605679a06e8b37adc084",
+    "bitcoin_height": 13381,
+    "coinbase_proof": {
+      "midstate": [
+        207,
+        55,
+        86,
+        133,
+        66,
+        196,
+        60,
+        89,
+        69,
+        244,
+        86,
+        17,
+        252,
+        204,
+        104,
+        146,
+        242,
+        169,
+        97,
+        196,
+        222,
+        60,
+        211,
+        176,
+        61,
+        9,
+        16,
+        90,
+        126,
+        139,
+        70,
+        146
+      ],
+      "prefix_length": 256,
+      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "transactions": [
+      {
+        "version": 2,
+        "lock_time": 0,
+        "input": [
+          {
+            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+            "script_sig": "205d4c8ba70077d0c4ec2887e0658149087f25fdda6c7ed7ae4801000000000000",
+            "sequence": 4294967295,
+            "witness": [
+              "0000000000000000000000000000000000000000000000000000000000000000"
+            ]
+          }
+        ],
+        "output": [
+          {
+            "value": 100000000,
+            "script_pubkey": "512023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5"
+          },
+          {
+            "value": 0,
+            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+          }
+        ]
+      }
+    ],
+    "template_merkle_branches": [],
+    "bitcoin_coinbase": {
+      "version": 2,
+      "lock_time": 13380,
+      "input": [
+        {
+          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+          "script_sig": "02453401000c2ccaac6b7bd35dc6d603000008a7c585ae8573e3182448425231ef9b466b914f19403b98405cc51615206059e1a14b21605679a06e8b37adc084",
+          "sequence": 4294967294,
+          "witness": []
+        }
+      ],
+      "output": [
+        {
+          "value": 2310418960,
+          "script_pubkey": "00148e94e296efef1e4e6e2d9b6a110ca091df86a23e"
+        },
+        {
+          "value": 2689581040,
+          "script_pubkey": "0014dc62b57cff325ee70f22ce21b167493d2b4cbe01"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a1900000000000000000000000000000000000000000000000000"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a20f0dd399a85099f7920cbdf186f972ed9583c8c2f851635c7d32efab3b674e06d"
+        }
+      ]
+    }
+  },
+  {
+    "prev_share_blockhash": "e10b01361fd8fe57f40195a5a07c8897de29f7a7f5e13500d8eef185fc7c7973",
+    "uncles": [],
+    "miner_bitcoin_address": "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k",
+    "miner_address": "012023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5",
+    "bitcoin_header": {
+      "version": 624820224,
+      "prev_blockhash": "0000000000000148aed77e6cdafd257f08498165e08728ecc4d07700a78b4c5d",
+      "merkle_root": "c78f3da8e829cea0872ba78f831ad4c432ebaa10bdfb1b040145f30bf4ce3ecc",
+      "time": 1793404149,
+      "bits": 486596075,
+      "nonce": 1237233815
+    },
+    "bits": 456674263,
+    "time": 1793404149,
+    "donation_address": null,
+    "donation": null,
+    "fee_address": null,
+    "fee": null,
+    "hub_ledger_root": "e78a45176903c68f508610d48e6fda535ee044db77c28239156362e8e1fe8cf3",
+    "bitcoin_height": 13382,
+    "coinbase_proof": {
+      "midstate": [
+        183,
+        34,
+        210,
+        225,
+        183,
+        9,
+        96,
+        178,
+        2,
+        182,
+        79,
+        37,
+        253,
+        79,
+        72,
+        138,
+        26,
+        183,
+        246,
+        130,
+        138,
+        140,
+        55,
+        249,
+        72,
+        100,
+        70,
+        160,
+        40,
+        232,
+        249,
+        182
+      ],
+      "prefix_length": 256,
+      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "transactions": [
+      {
+        "version": 2,
+        "lock_time": 0,
+        "input": [
+          {
+            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+            "script_sig": "200307ce7f5169dea14557cffb6cc0b6cf6f0b11f69ef6a0be9c0f000000000000",
+            "sequence": 4294967295,
+            "witness": [
+              "0000000000000000000000000000000000000000000000000000000000000000"
+            ]
+          }
+        ],
+        "output": [
+          {
+            "value": 100000000,
+            "script_pubkey": "512023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5"
+          },
+          {
+            "value": 0,
+            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+          }
+        ]
+      }
+    ],
+    "template_merkle_branches": [],
+    "bitcoin_coinbase": {
+      "version": 2,
+      "lock_time": 13381,
+      "input": [
+        {
+          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+          "script_sig": "02463401000c2ccaac6b7bd35dc6d3120000081f09bb6e9273e3182448425231e78a45176903c68f508610d48e6fda535ee044db77c28239156362e8e1fe8cf3",
+          "sequence": 4294967294,
+          "witness": []
+        }
+      ],
+      "output": [
+        {
+          "value": 1502304838,
+          "script_pubkey": "00148e94e296efef1e4e6e2d9b6a110ca091df86a23e"
+        },
+        {
+          "value": 3497695162,
+          "script_pubkey": "0014dc62b57cff325ee70f22ce21b167493d2b4cbe01"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a1900000000000000000000000000000000000000000000000000"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a2024146ff3d91b757fd3cbb2923ec9ab382cdec9c1d7e448174a6d902d2905939d"
+        }
+      ]
+    }
+  },
+  {
+    "prev_share_blockhash": "a49d1125e90563256b9bff889b9bd5014c59f49c31544b94d98f1523774fe3fc",
+    "uncles": [],
+    "miner_bitcoin_address": "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k",
+    "miner_address": "012023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5",
+    "bitcoin_header": {
+      "version": 553394176,
+      "prev_blockhash": "0000000000000f9cbea0f69ef6110b6fcfb6c06cfbcf5745a1de69517fce0703",
+      "merkle_root": "347d5c0e29d94d4bc46d44319e555725e196790cd09e176ca4d8c542d30ba538",
+      "time": 1793404151,
+      "bits": 486596075,
+      "nonce": 3876463401
+    },
+    "bits": 456674263,
+    "time": 1793404151,
+    "donation_address": null,
+    "donation": null,
+    "fee_address": null,
+    "fee": null,
+    "hub_ledger_root": "4ca8caf5329939b8f3c2f1718af9d2f51c2855eb85093fd4ccde611042db499c",
+    "bitcoin_height": 13383,
+    "coinbase_proof": {
+      "midstate": [
+        11,
+        165,
+        34,
+        185,
+        61,
+        240,
+        160,
+        60,
+        214,
+        204,
+        179,
+        255,
+        130,
+        144,
+        178,
+        66,
+        84,
+        20,
+        98,
+        3,
+        184,
+        223,
+        135,
+        190,
+        208,
+        169,
+        220,
+        50,
+        199,
+        32,
+        143,
+        132
+      ],
+      "prefix_length": 256,
+      "share_witness_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "transactions": [
+      {
+        "version": 2,
+        "lock_time": 0,
+        "input": [
+          {
+            "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+            "script_sig": "20631f9cc6bcd28e4ec06eb3ff314a2115e28b22330266a8658911000000000000",
+            "sequence": 4294967295,
+            "witness": [
+              "0000000000000000000000000000000000000000000000000000000000000000"
+            ]
+          }
+        ],
+        "output": [
+          {
+            "value": 100000000,
+            "script_pubkey": "512023b15c4fcf6d3cb8f1cb5e9b8d2f15d9c88b48e22bb529b88d6bcb3e5b8123c5"
+          },
+          {
+            "value": 0,
+            "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+          }
+        ]
+      }
+    ],
+    "template_merkle_branches": [],
+    "bitcoin_coinbase": {
+      "version": 2,
+      "lock_time": 13382,
+      "input": [
+        {
+          "previous_output": "0000000000000000000000000000000000000000000000000000000000000000:4294967295",
+          "script_sig": "02473401000c2ccaac6b7bd35dc6230000000820b5bce39273e31824484252314ca8caf5329939b8f3c2f1718af9d2f51c2855eb85093fd4ccde611042db499c",
+          "sequence": 4294967294,
+          "witness": []
+        }
+      ],
+      "output": [
+        {
+          "value": 1113008421,
+          "script_pubkey": "00148e94e296efef1e4e6e2d9b6a110ca091df86a23e"
+        },
+        {
+          "value": 3886991579,
+          "script_pubkey": "0014dc62b57cff325ee70f22ce21b167493d2b4cbe01"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf9"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a1900000000000000000000000000000000000000000000000000"
+        },
+        {
+          "value": 0,
+          "script_pubkey": "6a20c74c6fce7273c915f4977f387f84dfb84d9b62487742e0cdc9976f40af38b233"
         }
       ]
     }
