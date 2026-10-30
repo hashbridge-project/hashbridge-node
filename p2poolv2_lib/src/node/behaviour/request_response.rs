@@ -36,9 +36,12 @@ fn genesis_tag(genesis_hash: BlockHash) -> String {
 /// derive different protocol strings and therefore fail to negotiate a shared
 /// protocol. Centralizing construction here keeps the string consistent across
 /// the request-response protocol, Identify, and the Noise prologue.
+///
+/// The `hashbridge` prefix keeps this fork's nodes apart from P2Poolv2's even
+/// if a genesis tag ever collided (ADR-006).
 pub fn protocol_string(network: bitcoin::Network, genesis_hash: BlockHash) -> String {
     format!(
-        "/p2pool/{}/{}/1.0.0",
+        "/hashbridge/{}/{}/1.0.0",
         network.to_core_arg(),
         genesis_tag(genesis_hash)
     )
@@ -51,7 +54,7 @@ pub fn protocol_string(network: bitcoin::Network, genesis_hash: BlockHash) -> St
 /// in step.
 pub fn kad_protocol_string(network: bitcoin::Network, genesis_hash: BlockHash) -> String {
     format!(
-        "/p2pool/{}/{}/kad/1.0.0",
+        "/hashbridge/{}/{}/kad/1.0.0",
         network.to_core_arg(),
         genesis_tag(genesis_hash)
     )
@@ -220,7 +223,7 @@ mod tests {
 
         assert_eq!(
             protocol_string(bitcoin::Network::Signet, genesis_hash),
-            format!("/p2pool/signet/{expected_tag}/1.0.0")
+            format!("/hashbridge/signet/{expected_tag}/1.0.0")
         );
     }
 
@@ -253,7 +256,7 @@ mod tests {
         let expected_tag = &genesis_hash.to_string()[..GENESIS_TAG_LEN];
 
         let kad = kad_protocol_string(bitcoin::Network::Signet, genesis_hash);
-        assert_eq!(kad, format!("/p2pool/signet/{expected_tag}/kad/1.0.0"));
+        assert_eq!(kad, format!("/hashbridge/signet/{expected_tag}/kad/1.0.0"));
         assert_ne!(kad, protocol_string(bitcoin::Network::Signet, genesis_hash));
     }
 }

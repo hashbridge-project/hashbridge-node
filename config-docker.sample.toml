@@ -4,6 +4,8 @@ dial_peers = []
 # Resolve the built-in DNS seeds for this network at startup and dial the
 # returned nodes. Set false to rely only on dial_peers.
 # dns_seed = true
+# Keeps the peer ID across restarts; created on first start.
+node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10
 max_pending_outgoing = 10
 max_established_incoming = 50

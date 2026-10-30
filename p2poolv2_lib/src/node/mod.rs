@@ -7,6 +7,7 @@ pub mod behaviour;
 pub mod connection_tracker;
 mod dns_seeds;
 pub mod emission_worker;
+pub mod node_key;
 pub mod organise_worker;
 pub mod p2p_health;
 pub mod peer_reconnector;
@@ -140,7 +141,13 @@ impl Node {
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
         response_worker_tx: ResponseWorkerSender,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let id_keys = libp2p::identity::Keypair::generate_ed25519();
+        let id_keys = match &config.network.node_key_file {
+            Some(path) => node_key::load_or_create(std::path::Path::new(path))?,
+            None => {
+                warn!("network.node_key_file is not set: the peer ID changes on every start");
+                libp2p::identity::Keypair::generate_ed25519()
+            }
+        };
 
         let genesis_hash = ShareBlock::build_genesis_for_network(config.stratum.network)
             .map_err(|error| -> Box<dyn Error> { error })?
@@ -166,7 +173,9 @@ impl Node {
             }
         };
 
-        let transport = libp2p::tcp::Transport::<libp2p::tcp::tokio::Tcp>::new(tcp_config.clone())
+        // DNS in front of TCP, so dial_peers can name hosts (/dns4/, /dns/).
+        let tcp = libp2p::tcp::Transport::<libp2p::tcp::tokio::Tcp>::new(tcp_config);
+        let transport = libp2p::dns::tokio::Transport::system(tcp)?
             .upgrade(libp2p::core::upgrade::Version::V1)
             .authenticate(noise_config)
             .multiplex(libp2p::yamux::Config::default())
@@ -751,6 +760,7 @@ mod tests {
             blocked_ips: vec![],
             external_address: None,
             dns_seed: false,
+            node_key_file: None,
         };
         network_config.dial_peers = vec![unreachable_peer];
         network_config.dial_timeout_secs = 2;
@@ -870,6 +880,7 @@ mod tests {
                 blocked_ips: vec![],
                 external_address,
                 dns_seed: false,
+                node_key_file: None,
             },
             bitcoinrpc: BitcoinRpcConfig {
                 url: "http://localhost:8332".to_string(),

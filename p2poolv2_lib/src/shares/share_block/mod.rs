@@ -709,7 +709,7 @@ mod tests {
 
         assert!(share.header.uncles.is_empty());
         // Verify the genesis address is derived from the known pubkey
-        let expected_pubkey = "02ac493f2130ca56cb5c3a559860cef9a84f90b5a85dfe4ec6e6067eeee17f4d2d"
+        let expected_pubkey = "020ca7b3091c87dbe6804352953f8a078de281058f58bc73859dd6e49e51cb0afb"
             .parse::<CompressedPublicKey>()
             .unwrap();
         let expected_bitcoin_address = Address::p2wpkh(&expected_pubkey, bitcoin::Network::Signet);

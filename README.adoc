@@ -2,6 +2,25 @@ image:https://github.com/p2poolv2/p2poolv2/actions/workflows/rust.yml/badge.svg[
 image:https://codecov.io/gh/p2poolv2/p2poolv2/graph/badge.svg?token=Xeu4GFdASS[Codecov, link=https://codecov.io/gh/p2poolv2/p2poolv2]
 image:https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg[License: MIT OR Apache-2.0, link=#license]
 
+== HashBridge node
+
+This repository is HashBridge's fork of P2Poolv2 v0.16.2 (`de1c1c73`), the
+federation node behind HashBridge hubs. The decision and its reasons are in
+HashBridge's ADR-006 and the code map in its TDR 04. It runs its own share
+chains (a different genesis and the `/hashbridge/` protocol prefix), so it
+never peers with P2Poolv2 nodes. It keeps P2Poolv2's licence, MIT OR
+Apache-2.0, and its authors' copyright. Changes made here carry
+`SPDX-FileCopyrightText: 2026 HashBridge contributors`.
+
+Differences from upstream so far:
+
+* `mining.set_pool_signature`, a per-session coinbase signature for hubs.
+* A new genesis key on every network, and the `/hashbridge/` protocol prefix.
+* `network.node_key_file`: a peer ID that survives restarts.
+* DNS names in `dial_peers` (`/dns4/host/tcp/6884`).
+
+The upstream README follows.
+
 == P2Poolv2
 
 ****

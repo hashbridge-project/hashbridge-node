@@ -360,6 +360,11 @@ pub struct NetworkConfig {
     // to rely only on dial_peers.
     #[serde(default = "default_dns_seed")]
     pub dns_seed: bool,
+    /// File holding this node's libp2p identity key, created on first start.
+    /// With it set the peer ID survives restarts, so peers can pin it. Without
+    /// it the node makes a new key, and so a new peer ID, every start.
+    #[serde(default)]
+    pub node_key_file: Option<String>,
 }
 
 fn default_dns_seed() -> bool {
@@ -391,6 +396,7 @@ impl Default for NetworkConfig {
             blocked_ips: vec![],
             external_address: None,
             dns_seed: true,
+            node_key_file: None,
         }
     }
 }

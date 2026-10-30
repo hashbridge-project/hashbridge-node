@@ -26,10 +26,21 @@ pub struct GenesisData {
     pub timestamp: u32,
 }
 
+/// The HashBridge share chains' genesis key, in place of P2Poolv2's. A
+/// different key gives every network a different genesis share, so the
+/// protocol string differs too (`node::behaviour::request_response`) and
+/// these nodes never negotiate with P2Poolv2's.
+///
+/// Nothing up my sleeve: the x coordinate is SHA256("HashBridge sharechain
+/// genesis NUMS" || 0x00000001), the first counter from 0 that gives a curve
+/// point, with even y. Nobody knows its private key.
+const HASHBRIDGE_GENESIS_KEY: &str =
+    "020ca7b3091c87dbe6804352953f8a078de281058f58bc73859dd6e49e51cb0afb";
+
 // Bitcoin signet genesis block (height 0), hash
 // 00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6.
 const SIGNET_GENESIS_DATA: GenesisData = GenesisData {
-    public_key: "02ac493f2130ca56cb5c3a559860cef9a84f90b5a85dfe4ec6e6067eeee17f4d2d",
+    public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("signet.dat"),
     bitcoin_height: 0,
     timestamp: 1776855600,
@@ -38,7 +49,7 @@ const SIGNET_GENESIS_DATA: GenesisData = GenesisData {
 // Testnet4 block hash 0000000000a57b6dd9b7340a2e2cbb7069a0ccdf28f3db69070ea89d7287444b,
 // mined on previousblockhash 0000000000652fb23ade2b38f96257dc2b7d2cb487cc2344cac2d2546e5ceec5.
 const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
-    public_key: "02ac493f2130ca56cb5c3a559860cef9a84f90b5a85dfe4ec6e6067eeee17f4d2d",
+    public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("testnet4.dat"),
     bitcoin_height: 157012,
     timestamp: 1792472400, // 10-20-2026T0500
@@ -47,7 +58,7 @@ const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
 // Mainnet block hash 000000000000000000006fa29653a523d531657ad20d6f946d0fef88c97cd935,
 // mined on previousblockhash 00000000000000000001414ee2ca686bd8dc13a40f02d94ff96cb1279dac64aa.
 const MAINNET_GENESIS_DATA: GenesisData = GenesisData {
-    public_key: "02ac493f2130ca56cb5c3a559860cef9a84f90b5a85dfe4ec6e6067eeee17f4d2d",
+    public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("main.dat"),
     bitcoin_height: 920527,
     timestamp: 1776855600,
@@ -58,7 +69,7 @@ const MAINNET_GENESIS_DATA: GenesisData = GenesisData {
 // Used only as a fixed anchor for the share chain on regtest; it does
 // not need to match the connected bitcoind's current tip.
 const REGTEST_GENESIS_DATA: GenesisData = GenesisData {
-    public_key: "02ac493f2130ca56cb5c3a559860cef9a84f90b5a85dfe4ec6e6067eeee17f4d2d",
+    public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("regtest.dat"),
     bitcoin_height: 0,
     timestamp: 1776855600,
@@ -93,6 +104,20 @@ mod tests {
                 .unwrap()
         );
         assert!(block.check_merkle_root());
+    }
+
+    #[test]
+    fn test_genesis_key_is_the_hashbridge_nums_point() {
+        use bitcoin::hashes::{Hash, sha256};
+        let mut preimage = b"HashBridge sharechain genesis NUMS".to_vec();
+        preimage.extend_from_slice(&1u32.to_be_bytes());
+        let x = sha256::Hash::hash(&preimage).to_byte_array();
+        assert_eq!(&HASHBRIDGE_GENESIS_KEY[2..], hex::encode(x));
+        assert!(
+            HASHBRIDGE_GENESIS_KEY
+                .parse::<bitcoin::CompressedPublicKey>()
+                .is_ok()
+        );
     }
 
     #[test]

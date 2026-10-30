@@ -8,6 +8,8 @@ listen_address = "/ip4/127.0.0.1/tcp/6884"
 # after startup when dial_peers are set but none connected. Set false
 # to rely only on dial_peers.
 # dns_seed = true
+# Keeps the peer ID across restarts; created on first start.
+node_key_file = "./node_key"
 max_pending_incoming = 10
 max_pending_outgoing = 10
 max_established_incoming = 50
