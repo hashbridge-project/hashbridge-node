@@ -514,6 +514,7 @@ where
                     commitment_address,
                     share_address,
                     session.pool_signature.as_deref(),
+                    None,
                     &ctx.tracker_handle,
                 ) {
                     Ok(notify_json) => {
@@ -563,7 +564,7 @@ where
                     } else {
                         (session.parsed_address.as_ref(), session.miner_address.as_ref())
                     };
-                    match build_notify_with_signature(&prepared, commitment_address, share_address, session.pool_signature.as_deref(), &ctx.tracker_handle) {
+                    match build_notify_with_signature(&prepared, commitment_address, share_address, session.pool_signature.as_deref(), None, &ctx.tracker_handle) {
                         Ok(notify_json) => {
                             debug!("Send notify in reponse to new template");
                             if let Err(e) = writer.write_all(format!("{notify_json}\n").as_bytes()).await {

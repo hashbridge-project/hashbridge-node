@@ -71,6 +71,10 @@ pub struct ShareCommitment {
     pub fee_address: Option<Address>,
     /// Fee in basis points
     pub fee: Option<u16>,
+    /// The hub's snapshot root (ADR-006 4.1), all zeros for a share no hub
+    /// mined. Committed, so the proof of work fixes it like every other field.
+    #[serde(with = "crate::shares::hex32_serde")]
+    pub hub_ledger_root: [u8; 32],
 }
 
 /// Bytes the timestamp contributes to the commitment encoding.
@@ -138,6 +142,7 @@ pub(crate) fn build_commitment_suffix(
     donation: Option<u16>,
     fee_address: &Option<Address>,
     fee: Option<u16>,
+    hub_ledger_root: &[u8; 32],
     share_witness_root: WitnessMerkleNode,
 ) -> Vec<u8> {
     let mut suffix = Vec::with_capacity(128);
@@ -152,6 +157,7 @@ pub(crate) fn build_commitment_suffix(
     fee.unwrap_or(0)
         .consensus_encode(&mut suffix)
         .expect("encoding fee should never fail");
+    suffix.extend_from_slice(hub_ledger_root);
     share_witness_root
         .consensus_encode(&mut suffix)
         .expect("encoding share witness root should never fail");
@@ -228,6 +234,7 @@ impl ShareCommitment {
             self.donation,
             &self.fee_address,
             self.fee,
+            &self.hub_ledger_root,
             self.share_witness_root,
         );
         commitment_digest(
@@ -281,6 +288,7 @@ impl ShareCommitment {
             donation: header.donation,
             fee_address: header.fee_address.clone(),
             fee: header.fee,
+            hub_ledger_root: header.hub_ledger_root,
         }
     }
 }

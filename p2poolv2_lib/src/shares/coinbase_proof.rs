@@ -273,6 +273,13 @@ mod tests {
     //* here to pass.
 
     #[test]
+    fn test_coinbase_proof_rejects_changed_hub_ledger_root() {
+        let mut header = non_genesis_share_header();
+        header.hub_ledger_root = [0x7c; 32];
+        assert!(CoinbaseProof::verify(&header, &[]).is_err());
+    }
+
+    #[test]
     fn test_coinbase_proof_rejects_changed_prev_share_blockhash() {
         let mut header = non_genesis_share_header();
         header.prev_share_blockhash = BlockHash::from_byte_array([0x7a; 32]);

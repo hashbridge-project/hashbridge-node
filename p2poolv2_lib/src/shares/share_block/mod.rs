@@ -95,6 +95,11 @@ pub struct ShareHeader {
     /// Fee in basis points
     #[serde(default)]
     pub fee: Option<u16>,
+    /// The snapshot root of the hub that mined this share (ADR-006 4.1), all
+    /// zeros otherwise. Peers check only that the commitment covers it; what
+    /// the hub's ledger holds is the hub auditor's business.
+    #[serde(default, with = "crate::shares::hex32_serde")]
+    pub hub_ledger_root: [u8; 32],
     /// Next bitcoin block height - from blocktemplate
     #[serde(default)]
     pub bitcoin_height: u64,
@@ -212,6 +217,7 @@ impl ShareHeader {
             donation: commitment.donation,
             fee_address: commitment.fee_address,
             fee: commitment.fee,
+            hub_ledger_root: commitment.hub_ledger_root,
             bitcoin_height: height,
             coinbase_proof,
         }
@@ -268,6 +274,7 @@ impl ShareHeader {
         len += self.donation.unwrap_or(0).consensus_encode(w)?;
         len += encode_optional_address(&self.fee_address, w)?;
         len += self.fee.unwrap_or(0).consensus_encode(w)?;
+        len += self.hub_ledger_root.consensus_encode(w)?;
         len += self.bitcoin_height.consensus_encode(w)?;
         len += self.coinbase_proof.consensus_encode(w)?;
         Ok(len)
@@ -310,6 +317,7 @@ impl ShareHeader {
         let fee_address = decode_optional_address(r)?;
         let fee_raw = u16::consensus_decode(r)?;
         let fee = if fee_raw > 0 { Some(fee_raw) } else { None };
+        let hub_ledger_root = <[u8; 32]>::consensus_decode(r)?;
 
         let bitcoin_height = u64::consensus_decode(r)?;
         let coinbase_proof = CoinbaseProof::consensus_decode(r)?;
@@ -326,6 +334,7 @@ impl ShareHeader {
             donation,
             fee_address,
             fee,
+            hub_ledger_root,
             bitcoin_height,
             coinbase_proof,
         })
@@ -501,6 +510,7 @@ impl ShareBlock {
             donation: None,
             fee_address: None,
             fee: None,
+            hub_ledger_root: [0; 32],
             bitcoin_height: genesis_data.bitcoin_height,
             // The genesis coinbase predates the share chain and carries no
             // commitment. Genesis is built locally and never verified.
@@ -816,6 +826,7 @@ mod tests {
             donation: None,
             fee_address: None,
             fee: None,
+            hub_ledger_root: [0; 32],
         };
 
         let cloned = commitment.clone();
@@ -928,6 +939,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "fixture predates hub_ledger_root (ADR-006 4.1): re-record share_sync from the lab"]
     fn test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

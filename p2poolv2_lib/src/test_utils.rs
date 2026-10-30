@@ -432,6 +432,7 @@ pub fn create_test_commitment() -> ShareCommitment {
         donation: None,
         fee_address: None,
         fee: None,
+        hub_ledger_root: [0; 32],
     }
 }
 
@@ -588,6 +589,7 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         donation: None,
         fee_address: None,
         fee: None,
+        hub_ledger_root: [0; 32],
     };
     let commitment_hash = share_commitment.hash();
 
@@ -645,6 +647,7 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         donation: None,
         fee_address: None,
         fee: None,
+        hub_ledger_root: [0; 32],
         bitcoin_height: template.height as u64,
         coinbase_proof,
     };
@@ -875,6 +878,7 @@ fn test_share_block(
                 donation: None,
                 fee_address: None,
                 fee: None,
+                hub_ledger_root: [0; 32],
             };
 
             let bitcoin_coinbase = build_bitcoin_coinbase_transaction(
@@ -944,6 +948,7 @@ fn test_share_block(
         donation: None,
         fee_address: None,
         fee: None,
+        hub_ledger_root: [0; 32],
         bitcoin_height: 1,
         coinbase_proof,
     };
@@ -1027,6 +1032,7 @@ impl TestShareHeaderBuilder {
             donation: None,
             fee_address: None,
             fee: None,
+            hub_ledger_root: [0; 32],
             bitcoin_height: 1,
             coinbase_proof: CoinbaseProof::default(),
         }

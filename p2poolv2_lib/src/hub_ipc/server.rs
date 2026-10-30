@@ -230,11 +230,17 @@ async fn send_work<W: AsyncWrite + Unpin>(
     let Some(prepared) = ctx.template_rx.borrow().clone() else {
         return Ok(());
     };
+    // The root goes in the share header (ADR-006 4.1) and, until the hub's
+    // auditor reads it there, in the coinbase scriptSig too.
+    let root: [u8; 32] = signature[ROOT_TAG.len()..]
+        .try_into()
+        .expect("SetRoot checked the root is 32 bytes");
     let notify = build_notify_with_signature(
         &prepared,
         Some(&session.payout),
         Some(&session.miner_address),
         Some(signature),
+        Some(&root),
         &ctx.tracker,
     )
     .map_err(|error| LinkError::Refused(format!("building work: {}", error.message)))?;

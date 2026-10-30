@@ -54,6 +54,9 @@ pub struct ShareLookupOutput {
     pub miner_bitcoin_address: String,
     pub miner_address: String,
     pub share_witness_root: String,
+    /// The hub's snapshot root the share commits (ADR-006 4.1), hex; all
+    /// zeros for a share no hub mined.
+    pub hub_ledger_root: String,
     pub bits: String,
     pub time: String,
     pub bitcoin_header: BitcoinHeaderOutput,
@@ -158,6 +161,7 @@ fn build_share_output(
         miner_bitcoin_address: share_header.miner_bitcoin_address.to_string(),
         miner_address: to_address_string(&share_header.miner_address, network),
         share_witness_root: share_header.coinbase_proof.share_witness_root.to_string(),
+        hub_ledger_root: hex::encode(share_header.hub_ledger_root),
         bits: format!("{:#x}", share_header.bits.to_consensus()),
         time: format_timestamp(share_header.time as u64),
         bitcoin_header: bitcoin_header_output,

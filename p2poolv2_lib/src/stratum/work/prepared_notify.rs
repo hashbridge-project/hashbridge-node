@@ -381,6 +381,7 @@ impl PreparedNotifyParamsBuilder {
             self.donation,
             &self.fee_address,
             self.fee,
+            &[0; 32],
             compute_witness_root(&[]),
         );
 
@@ -479,6 +480,7 @@ pub(crate) fn build_notify_from_prepared(
         miner_bitcoin_address,
         miner_address,
         None,
+        None,
         tracker_handle,
     )
 }
@@ -511,8 +513,10 @@ pub(crate) fn build_notify_with_signature(
     miner_bitcoin_address: Option<&Address>,
     miner_address: Option<&P2PoolAddress>,
     pool_signature: Option<&[u8]>,
+    hub_ledger_root: Option<&[u8; 32]>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
+    let root = hub_ledger_root.copied().unwrap_or([0; 32]);
     let fresh_time = SystemTimeProvider.seconds_since_epoch() as u32;
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
@@ -532,6 +536,7 @@ pub(crate) fn build_notify_with_signature(
             donation: prepared.donation,
             fee_address: prepared.fee_address.clone(),
             fee: prepared.fee,
+            hub_ledger_root: root,
         }),
         _ => None,
     };
@@ -539,10 +544,21 @@ pub(crate) fn build_notify_with_signature(
     // The hash the miner embeds in its bitcoin coinbase must be the hash of the
     // commitment we store, so derive one from the other rather than building
     // the same digest twice.
+    // The prepared suffix commits an all-zeros root; a hub's session rebuilds it.
+    let hub_suffix = hub_ledger_root.map(|root| {
+        build_commitment_suffix(
+            &prepared.donation_address,
+            prepared.donation,
+            &prepared.fee_address,
+            prepared.fee,
+            root,
+            compute_witness_root(&[]),
+        )
+    });
     let commitment_hash_hex = get_commitment_hex(
         &prepared.commitment_prefix,
         fresh_time,
-        &prepared.commitment_suffix,
+        hub_suffix.as_deref().unwrap_or(&prepared.commitment_suffix),
         miner_bitcoin_address,
         miner_address.map(|address| address.witness_program()),
     );
@@ -679,6 +695,7 @@ mod tests {
             Some(&address),
             Some(&share),
             Some(signature),
+            None,
             &tracker_handle,
         )
         .unwrap();
@@ -698,11 +715,50 @@ mod tests {
             Some(&address),
             Some(&share),
             Some(b"too long for the slot"),
+            None,
             &tracker_handle,
         )
         .unwrap();
         let (sent, _) = coinbase2_of(&notify_json, &tracker_handle);
         assert!(sent.contains(&hex::encode(b"test_pool")));
+    }
+
+    /// A hub's root (ADR-006 4.1) lands in the stored commitment, and the
+    /// commitment hash in the coinbase is that commitment's hash, so the proof
+    /// of work covers the root.
+    #[tokio::test]
+    async fn test_hub_ledger_root_is_committed() {
+        let template = Arc::new(test_template());
+        let tracker_handle = start_tracker_actor();
+        let prepared = test_notify_params_builder(template, false).build().unwrap();
+        let address = test_address();
+        let share = make_test_share_address(1, bitcoin::Network::Signet);
+        let root = [0x5a; 32];
+
+        let mut sent = Vec::new();
+        for hub_ledger_root in [None, Some(&root)] {
+            let notify_json = build_notify_with_signature(
+                &prepared,
+                Some(&address),
+                Some(&share),
+                None,
+                hub_ledger_root,
+                &tracker_handle,
+            )
+            .unwrap();
+            let (coinbase2, _) = coinbase2_of(&notify_json, &tracker_handle);
+            let parsed: serde_json::Value = serde_json::from_str(&notify_json).unwrap();
+            let job_id = u64::from_str_radix(parsed["params"][0].as_str().unwrap(), 16).unwrap();
+            let job = tracker_handle.get_job(JobId(job_id)).unwrap();
+            let commitment = job.share_commitment.unwrap();
+            assert_eq!(
+                commitment.hub_ledger_root,
+                *hub_ledger_root.unwrap_or(&[0; 32])
+            );
+            assert!(coinbase2.contains(&hex::encode(commitment.hash().as_byte_array())));
+            sent.push(commitment.hash());
+        }
+        assert_ne!(sent[0], sent[1], "the root changes the commitment");
     }
 
     #[tokio::test]
@@ -792,6 +848,7 @@ mod tests {
             donation: None,
             fee_address: None,
             fee: None,
+            hub_ledger_root: [0; 32],
         };
 
         assert_eq!(commitment.hash(), direct_commitment.hash());
@@ -878,6 +935,7 @@ mod tests {
             donation: prepared.donation,
             fee_address: prepared.fee_address.clone(),
             fee: prepared.fee,
+            hub_ledger_root: [0; 32],
         };
         let from_struct = hex::encode(commitment.hash().as_byte_array());
 
