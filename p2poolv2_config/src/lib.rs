@@ -56,7 +56,9 @@ pub fn parse_share_address(address: &str, network: Network) -> Result<ShareAddre
 }
 
 /// Max length for pool signature P2Poolv2 + 8 more bytes for users to add
-const MAX_POOL_SIGNATURE_LENGTH: usize = 16;
+/// Room for a 4-byte tag and a 32-byte commitment, which a stratum client may
+/// set per session with `mining.set_pool_signature`.
+const MAX_POOL_SIGNATURE_LENGTH: usize = 40;
 
 /// Pool operating mode.
 ///
@@ -1063,9 +1065,14 @@ mod tests {
             Some("MyPool/1.0".to_string())
         );
 
+        // A 36-byte signature fits: room for a 4-byte tag and a 32-byte commitment.
+        let mut config_with_sig = StratumConfig::<Raw>::new_for_test_default();
+        config_with_sig.pool_signature = Some("HBR1".to_string() + &"x".repeat(32));
+        assert!(config_with_sig.parse().is_ok());
+
         // Test sig length limit
         let mut config_with_sig = StratumConfig::<Raw>::new_for_test_default();
-        config_with_sig.pool_signature = Some("MyPool/1.0 and some more bytes....".to_string());
+        config_with_sig.pool_signature = Some("x".repeat(41));
         assert_err!(config_with_sig.parse());
     }
 

@@ -60,6 +60,9 @@ pub struct Session<D: DifficultyAdjusterTrait> {
     pub auth_failed_once: bool,
     /// Set after authorization to trigger the first notify from the watch channel
     pub needs_first_notify: bool,
+    /// Pool signature for this session's coinbases, set by the client with
+    /// `mining.set_pool_signature`. Same length as the configured signature.
+    pub pool_signature: Option<Vec<u8>>,
 }
 
 impl<D: DifficultyAdjusterTrait> Session<D> {
@@ -93,6 +96,7 @@ impl<D: DifficultyAdjusterTrait> Session<D> {
             last_share_time: None,
             auth_failed_once: false,
             needs_first_notify: false,
+            pool_signature: None,
         }
     }
 

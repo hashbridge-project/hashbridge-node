@@ -465,10 +465,52 @@ fn build_per_miner_coinbase2(
 /// When either address is None (solo or Hydrapool mode), a commitment hash is
 /// still computed from whatever is available, but no `ShareCommitment` is built:
 /// a share needs both a bitcoin payout identity and a share chain owner.
+// Kept for the tests, the sim and test-utils; the server passes the session's
+// pool signature through build_notify_with_signature.
+#[allow(dead_code)]
 pub(crate) fn build_notify_from_prepared(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
     miner_address: Option<&P2PoolAddress>,
+    tracker_handle: &JobTracker,
+) -> Result<String, WorkError> {
+    build_notify_with_signature(
+        prepared,
+        miner_bitcoin_address,
+        miner_address,
+        None,
+        tracker_handle,
+    )
+}
+
+/// coinbase2's static middle with the pool signature push replaced by
+/// `signature`, which must be as long as the one the template was built with.
+fn middle_with_signature(middle: &str, signature: &[u8]) -> Result<String, WorkError> {
+    let push_len = hex::encode([signature.len() as u8]);
+    let end = HEX_PER_BYTE * (1 + signature.len());
+    if signature.len() > 75 || middle.len() < end || middle[..HEX_PER_BYTE] != push_len {
+        return Err(WorkError {
+            message: format!(
+                "session pool signature is {} bytes; the configured one differs",
+                signature.len()
+            ),
+        });
+    }
+    let mut out = String::with_capacity(middle.len());
+    out.push_str(&push_len);
+    out.push_str(&hex::encode(signature));
+    out.push_str(&middle[end..]);
+    Ok(out)
+}
+
+/// [`build_notify_from_prepared`] with an optional per-session pool signature
+/// (`mining.set_pool_signature`). A signature whose length differs from the
+/// configured one is ignored with an error log, so the session keeps getting work.
+pub(crate) fn build_notify_with_signature(
+    prepared: &PreparedNotifyParams,
+    miner_bitcoin_address: Option<&Address>,
+    miner_address: Option<&P2PoolAddress>,
+    pool_signature: Option<&[u8]>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
     let fresh_time = SystemTimeProvider.seconds_since_epoch() as u32;
@@ -505,11 +547,20 @@ pub(crate) fn build_notify_from_prepared(
         miner_address.map(|address| address.witness_program()),
     );
 
-    // Build per-miner coinbase2
+    // Build per-miner coinbase2, with the session's pool signature if it set one.
+    let middle = match pool_signature.map(|s| middle_with_signature(&prepared.coinbase2_middle, s))
+    {
+        Some(Ok(middle)) => middle,
+        Some(Err(error)) => {
+            tracing::error!("{}; using the configured pool signature", error.message);
+            prepared.coinbase2_middle.clone()
+        }
+        None => prepared.coinbase2_middle.clone(),
+    };
     let coinbase2 = build_per_miner_coinbase2(
         &commitment_hash_hex,
         nsecs,
-        &prepared.coinbase2_middle,
+        &middle,
         &prepared.coinbase2_locktime,
     );
 
@@ -602,6 +653,56 @@ mod tests {
             prepared.coinbase2_offset + prepared.coinbase2_placeholder_len
                 <= prepared.json_template.len()
         );
+    }
+
+    /// coinbase2 of a notify, and of the job the tracker stored for it.
+    fn coinbase2_of(notify_json: &str, tracker_handle: &JobTracker) -> (String, String) {
+        let parsed: serde_json::Value = serde_json::from_str(notify_json).unwrap();
+        let params = parsed["params"].as_array().unwrap();
+        let job_id = JobId(u64::from_str_radix(params[0].as_str().unwrap(), 16).unwrap());
+        let stored = tracker_handle.get_job(job_id).unwrap().coinbase2.clone();
+        (params[3].as_str().unwrap().to_string(), stored)
+    }
+
+    #[tokio::test]
+    async fn test_session_pool_signature_replaces_the_configured_one() {
+        let template = Arc::new(test_template());
+        let tracker_handle = start_tracker_actor();
+        let prepared = test_notify_params_builder(template, false).build().unwrap();
+        let address = test_address();
+        let share = make_test_share_address(1, bitcoin::Network::Signet);
+
+        // Same length as b"test_pool" (9 bytes).
+        let signature = b"HBR1\x01\x02\x03\x04\x05";
+        let notify_json = build_notify_with_signature(
+            &prepared,
+            Some(&address),
+            Some(&share),
+            Some(signature),
+            &tracker_handle,
+        )
+        .unwrap();
+        let (sent, stored) = coinbase2_of(&notify_json, &tracker_handle);
+        assert_eq!(sent, stored, "the tracker validates against what was sent");
+        assert!(sent.contains(&format!("09{}", hex::encode(signature))));
+        assert!(!sent.contains(&hex::encode(b"test_pool")));
+        assert_eq!(
+            sent.len(),
+            prepared.coinbase2_placeholder_len,
+            "coinbase2 keeps its length"
+        );
+
+        // A wrong-length signature is ignored: the session keeps the configured one.
+        let notify_json = build_notify_with_signature(
+            &prepared,
+            Some(&address),
+            Some(&share),
+            Some(b"too long for the slot"),
+            &tracker_handle,
+        )
+        .unwrap();
+        let (sent, _) = coinbase2_of(&notify_json, &tracker_handle);
+        assert!(sent.contains(&hex::encode(b"test_pool")));
     }
 
     #[tokio::test]
