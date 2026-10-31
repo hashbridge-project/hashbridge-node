@@ -8,15 +8,8 @@ use bitcoin::BlockHash;
 use libp2p::connection_limits;
 use libp2p::ping;
 use libp2p::request_response::ProtocolSupport;
-use libp2p::{
-    Multiaddr, PeerId, identify,
-    identity::Keypair,
-    kad::{self, store::MemoryStore},
-    swarm::NetworkBehaviour,
-};
-use request_response::{
-    ConsensusCodec, P2PoolRequestResponseProtocol, kad_protocol_string, protocol_string,
-};
+use libp2p::{identify, identity::Keypair, swarm::NetworkBehaviour};
+use request_response::{ConsensusCodec, P2PoolRequestResponseProtocol, protocol_string};
 use request_response::{RequestResponseBehaviour, RequestResponseEvent};
 use std::convert::Infallible;
 use std::error::Error;
@@ -29,7 +22,6 @@ const PING_INTERVAL_SECS: u64 = 30;
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "P2PoolBehaviourEvent")]
 pub struct P2PoolBehaviour {
-    pub kademlia: kad::Behaviour<MemoryStore>,
     pub identify: identify::Behaviour,
     pub ping: ping::Behaviour,
     pub request_response: RequestResponseBehaviour,
@@ -43,7 +35,6 @@ pub struct P2PoolBehaviour {
 // force an allocation on every swarm event.
 #[allow(clippy::large_enum_variant)]
 pub enum P2PoolBehaviourEvent {
-    Kademlia(kad::Event),
     Identify(identify::Event),
     Ping(ping::Event),
     RequestResponse(RequestResponseEvent),
@@ -59,17 +50,6 @@ impl P2PoolBehaviour {
         config: &Config,
         genesis_hash: BlockHash,
     ) -> Result<Self, Box<dyn Error>> {
-        // Initialise Kademlia
-        let store = MemoryStore::new(local_key.public().to_peer_id());
-        let mut kad_config = kad::Config::new(libp2p::StreamProtocol::try_from_owned(
-            kad_protocol_string(config.stratum.network, genesis_hash),
-        )?);
-        kad_config.set_query_timeout(tokio::time::Duration::from_secs(60));
-
-        let mut kademlia_behaviour =
-            kad::Behaviour::with_config(local_key.public().to_peer_id(), store, kad_config);
-        kademlia_behaviour.set_mode(Some(kad::Mode::Server));
-
         let identify_config = identify::Config::new(
             protocol_string(config.stratum.network, genesis_hash),
             local_key.public(),
@@ -91,7 +71,6 @@ impl P2PoolBehaviour {
         let ping_behaviour = ping::Behaviour::new(ping_config);
 
         let behaviour = P2PoolBehaviour {
-            kademlia: kademlia_behaviour,
             identify: identify_behaviour,
             ping: ping_behaviour,
             request_response: RequestResponseBehaviour::with_codec(
@@ -106,23 +85,6 @@ impl P2PoolBehaviour {
         };
 
         Ok(behaviour)
-    }
-
-    /// Add a peer's address to Kademlia's routing table and get the closest peers so the peer availablility propagates across the network
-    pub fn add_address(&mut self, peer_id: PeerId, addr: Multiaddr) {
-        // Add the peer's address to Kademlia's routing table
-        self.kademlia.add_address(&peer_id, addr);
-    }
-
-    pub fn remove_peer(&mut self, peer_id: &PeerId) {
-        // Remove the peer from Kademlia's routing table
-        self.kademlia.remove_peer(peer_id);
-    }
-}
-
-impl From<kad::Event> for P2PoolBehaviourEvent {
-    fn from(event: kad::Event) -> Self {
-        P2PoolBehaviourEvent::Kademlia(event)
     }
 }
 

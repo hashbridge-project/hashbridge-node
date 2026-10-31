@@ -47,19 +47,6 @@ pub fn protocol_string(network: bitcoin::Network, genesis_hash: BlockHash) -> St
     )
 }
 
-/// Build the Kademlia protocol string for a bitcoin network and share chain.
-///
-/// Kademlia uses a distinct protocol name from [`protocol_string`] but shares
-/// the same network and genesis segments, so it is derived here to keep both
-/// in step.
-pub fn kad_protocol_string(network: bitcoin::Network, genesis_hash: BlockHash) -> String {
-    format!(
-        "/hashbridge/{}/{}/kad/1.0.0",
-        network.to_core_arg(),
-        genesis_tag(genesis_hash)
-    )
-}
-
 // Protocol name for our request-response protocol
 #[derive(Debug, Clone)]
 pub struct P2PoolRequestResponseProtocol(String);
@@ -211,7 +198,7 @@ pub enum RequestResponseError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GENESIS_TAG_LEN, kad_protocol_string, protocol_string};
+    use super::{GENESIS_TAG_LEN, protocol_string};
     use crate::shares::share_block::ShareBlock;
 
     #[test]
@@ -244,19 +231,5 @@ mod tests {
             protocol_string(bitcoin::Network::Testnet4, genesis_hash),
             protocol_string(bitcoin::Network::Testnet4, other_genesis_hash)
         );
-    }
-
-    /// Kademlia negotiates a distinct protocol name, but must isolate on the
-    /// same genesis so a peer cannot join the DHT of a chain it is not on.
-    #[test]
-    fn test_kad_protocol_string_is_distinct_but_carries_same_genesis_tag() {
-        let genesis_hash = ShareBlock::build_genesis_for_network(bitcoin::Network::Signet)
-            .unwrap()
-            .block_hash();
-        let expected_tag = &genesis_hash.to_string()[..GENESIS_TAG_LEN];
-
-        let kad = kad_protocol_string(bitcoin::Network::Signet, genesis_hash);
-        assert_eq!(kad, format!("/hashbridge/signet/{expected_tag}/kad/1.0.0"));
-        assert_ne!(kad, protocol_string(bitcoin::Network::Signet, genesis_hash));
     }
 }

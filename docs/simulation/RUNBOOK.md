@@ -305,9 +305,9 @@ Received 160 ShareHeaders
 ```
 
 The `partition` scenario kills `DIAL_FANOUT` consecutive nodes at once, cutting
-the `dial_peers` chain. Whether that is a real partition is an open question at
-runtime — Kademlia dials peers that were never in `dial_peers` — so the summary
-counts outbound connections crossing the cut and reports what actually happened:
+the `dial_peers` chain. Nodes dial only their `dial_peers`, so that is a real
+partition; the summary counts outbound connections crossing the cut to confirm
+it:
 
 ```sh
 ./load-tests/sim/failures.sh partition
@@ -328,7 +328,7 @@ The whole thing runs end to end, with the usual pass/fail verdict, via:
    away the promotion history every log-based metric is computed from.
 3. **A restarted node has a new PeerId.** The libp2p keypair is generated per
    process start and never persisted, so a rejoin looks like a new node to its
-   peers. The Kademlia routing table is in-memory too, so it starts empty.
+   peers.
 4. **Mid-run tip readings come from logs or the API, never the store.** RocksDB
    holds an exclusive lock while a node runs, which is why `nightly.sh` only
    does its store-based convergence check after `stop-swarm.sh`.

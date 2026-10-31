@@ -5,7 +5,6 @@
 mod address_filter;
 pub mod behaviour;
 pub mod connection_tracker;
-mod dns_seeds;
 pub mod emission_worker;
 pub mod node_key;
 pub mod organise_worker;
@@ -45,11 +44,7 @@ use libp2p::identify;
 use libp2p::ping::Failure;
 use libp2p::request_response::ResponseChannel;
 use libp2p::tcp::Config as TcpConfig;
-use libp2p::{
-    Multiaddr, Swarm,
-    kad::{Event as KademliaEvent, QueryResult},
-    swarm::SwarmEvent,
-};
+use libp2p::{Multiaddr, Swarm, swarm::SwarmEvent};
 use std::collections::HashSet;
 use std::error::Error;
 use std::net::IpAddr;
@@ -88,9 +83,6 @@ pub enum SwarmSend<C> {
     /// subsequent broadcasts of the same block are suppressed.
     BroadcastBlock(ShareBlock),
     Disconnect(PeerId),
-    /// Dial an address once, without reconnect tracking. Used for
-    /// addresses returned by DNS seeds.
-    Dial(Multiaddr),
 }
 
 use connection_tracker::{ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
@@ -119,11 +111,6 @@ struct Node {
     external_address_confirmed: bool,
     /// Cached TCP listen port extracted from config
     listen_port: Option<u16>,
-    /// Whether kademlia bootstrap has been triggered at least once
-    has_bootstrapped_kad: bool,
-    /// DNS seeds to fall back on, or None when disabled in config or the
-    /// network has none.
-    dns_seeds: Option<dns_seeds::DnsSeeds>,
 }
 
 impl Node {
@@ -259,12 +246,6 @@ impl Node {
 
         let (swarm_tx, swarm_rx) = mpsc::channel(100);
 
-        let dns_seeds = if config.network.dns_seed {
-            dns_seeds::dns_seeds_for_network(config.stratum.network)
-        } else {
-            None
-        };
-
         let request_response_handler = RequestResponseHandler::new(
             config.network.clone(),
             chain_store_handle.clone(),
@@ -306,26 +287,7 @@ impl Node {
             connection_tracker: ConnectionTracker::new(blocked_ips),
             external_address_confirmed,
             listen_port,
-            has_bootstrapped_kad: false,
-            dns_seeds,
         })
-    }
-
-    /// Queries the DNS seeds and dials the returned addresses, unless a peer
-    /// is already connected. The actor calls this once, after
-    /// dns_seeds::dns_seed_delay.
-    fn query_dns_seeds_if_isolated(&self) {
-        let connected_peer_count = self.connection_tracker.connected_peer_count();
-        match self.dns_seeds {
-            Some(seeds) if connected_peer_count == 0 => {
-                info!("No peers connected, querying DNS seeds");
-                dns_seeds::spawn_dns_seed_dials(seeds, self.swarm_tx.clone());
-            }
-            Some(_) => {
-                info!("Skipping DNS seeds, {connected_peer_count} peers already connected");
-            }
-            None => {}
-        }
     }
 
     /// Returns a Vec of peer IDs that are currently connected to this node
@@ -481,7 +443,6 @@ impl Node {
                     return Ok(());
                 }
                 info!("Disconnected from peer: {peer_id} on connection {connection_id}");
-                self.swarm.behaviour_mut().remove_peer(&peer_id);
                 self.request_response_handler.remove_peer(&peer_id);
                 Ok(())
             }
@@ -498,10 +459,6 @@ impl Node {
             SwarmEvent::Behaviour(event) => match event {
                 P2PoolBehaviourEvent::Identify(identify_event) => {
                     self.handle_identify_event(identify_event);
-                    Ok(())
-                }
-                P2PoolBehaviourEvent::Kademlia(kad_event) => {
-                    self.handle_kademlia_event(kad_event);
                     Ok(())
                 }
                 P2PoolBehaviourEvent::Ping(ping_event) => {
@@ -528,41 +485,10 @@ impl Node {
                     "Identified Peer {} on connection {} with protocol version {}",
                     peer_id, connection_id, info.protocol_version
                 );
-                // Add the peer's routable advertised addresses to Kademlia
-                for addr in info.listen_addrs {
-                    if address_filter::is_routable_multiaddr(&addr) {
-                        self.swarm
-                            .behaviour_mut()
-                            .kademlia
-                            .add_address(&peer_id, addr.clone());
-                    } else {
-                        debug!(
-                            "Skipping non-routable address {} from peer {}",
-                            addr, peer_id
-                        );
-                    }
-                }
                 self.try_confirm_external_address(&info.observed_addr);
-                if !self.has_bootstrapped_kad {
-                    self.attempt_kademlia_bootstrap();
-                }
             }
             _ => {
                 debug!("Other identify event: {:?}", event);
-            }
-        }
-    }
-
-    /// Triggers a kademlia bootstrap query to discover peers in the DHT.
-    /// Called once on first identify event and periodically thereafter.
-    fn attempt_kademlia_bootstrap(&mut self) {
-        match self.swarm.behaviour_mut().kademlia.bootstrap() {
-            Ok(_) => {
-                debug!("Started Kademlia bootstrap");
-                self.has_bootstrapped_kad = true;
-            }
-            Err(error) => {
-                warn!("Failed to bootstrap Kademlia: {error}");
             }
         }
     }
@@ -631,33 +557,6 @@ impl Node {
                     self.swarm.close_connection(event.connection);
                 }
             }
-        }
-    }
-
-    /// Handle kademlia events, these are events that are generated by the kademlia protocol
-    fn handle_kademlia_event(&mut self, event: KademliaEvent) {
-        match event {
-            KademliaEvent::RoutingUpdated {
-                peer,
-                is_new_peer,
-                addresses,
-                bucket_range,
-                old_peer,
-            } => {
-                debug!(
-                    "Routing updated for peer: {peer}, is_new_peer: {is_new_peer}, addresses: {addresses:?}, bucket_range: {bucket_range:?}, old_peer: {old_peer:?}"
-                );
-            }
-            KademliaEvent::OutboundQueryProgressed { result, .. } => match result {
-                QueryResult::GetClosestPeers(Ok(ok)) => {
-                    debug!("Got closest peers: {:?}", ok.peers);
-                }
-                QueryResult::GetClosestPeers(Err(err)) => {
-                    error!("Failed to get closest peers: {err}");
-                }
-                _ => debug!("Other query result: {:?}", result),
-            },
-            _ => debug!("Other Kademlia event: {:?}", event),
         }
     }
 }
@@ -729,7 +628,6 @@ mod tests {
             dial_timeout_secs: 2,
             blocked_ips: vec![],
             external_address: None,
-            dns_seed: false,
             node_key_file: None,
         };
         network_config.dial_peers = vec![unreachable_peer];
@@ -846,7 +744,6 @@ mod tests {
                 dial_timeout_secs: 2,
                 blocked_ips: vec![],
                 external_address,
-                dns_seed: false,
                 node_key_file: None,
             },
             bitcoinrpc: BitcoinRpcConfig {
@@ -911,26 +808,6 @@ mod tests {
             "Expected external address {expected} not found in {external_addrs:?}"
         );
         assert!(node.external_address_confirmed);
-    }
-
-    #[tokio::test]
-    async fn test_dns_seeds_enabled_on_network_with_seeds() {
-        let mut config = build_test_config("", None);
-        config.stratum.network = bitcoin::Network::Testnet4;
-        config.network.dns_seed = true;
-        let node = build_test_node(config);
-
-        assert!(node.dns_seeds.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_dns_seeds_disabled_by_config() {
-        let mut config = build_test_config("", None);
-        config.stratum.network = bitcoin::Network::Testnet4;
-        config.network.dns_seed = false;
-        let node = build_test_node(config);
-
-        assert!(node.dns_seeds.is_none());
     }
 
     /// A node that does not listen still dials its configured peers.

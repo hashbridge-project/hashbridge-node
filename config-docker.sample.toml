@@ -1,9 +1,9 @@
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
+# Peers to dial and keep reconnecting to, by IP or DNS name
+# ("/dns4/node.example.org/tcp/6884"). There is no peer discovery: a node
+# talks only to these and to the nodes that dial it.
 dial_peers = []
-# Resolve the built-in DNS seeds for this network at startup and dial the
-# returned nodes. Set false to rely only on dial_peers.
-# dns_seed = true
 # Keeps the peer ID across restarts; created on first start.
 node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10

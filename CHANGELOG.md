@@ -106,6 +106,12 @@ and a store written before it holds another chain: start from a new one.
   remain. Opening a store drops the `share`, `user`, `user_index` and
   never-written `metadata` column families, so an existing store keeps
   working. The node no longer exposes port 3333.
+- Peer discovery (HashBridge ADR-006 §2): the Kademlia DHT, its
+  `/hashbridge/<network>/<tag>/kad/1.0.0` protocol and the libp2p `kad`
+  feature, and the DNS seeds (`seed.testnet4.p2poolv2.org`) with the
+  `network.dns_seed` key (a config that still sets it loads, and the key is
+  ignored). A node talks only to its `dial_peers`, which it redials with
+  backoff when they drop, and to the nodes that dial it.
 
 ## [v0.16.2] - 2026-10-21
 

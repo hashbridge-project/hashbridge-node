@@ -1,13 +1,10 @@
 [network]
 listen_address = "/ip4/127.0.0.1/tcp/6884"
-# Peers to dial at startup and keep reconnecting to. Optional: leave it
-# out to find peers through the DNS seeds alone.
-# dial_peers = ["/ip4/203.0.113.1/tcp/6884"]
-# Fall back to the built-in DNS seeds for this network when no peer is
-# connected. Seeds are queried at startup without dial_peers, or 10s
-# after startup when dial_peers are set but none connected. Set false
-# to rely only on dial_peers.
-# dns_seed = true
+# Peers to dial at startup and keep reconnecting to, by IP or DNS name.
+# There is no peer discovery: a node talks only to these and to the
+# nodes that dial it. Optional: leave it out to only accept inbound
+# connections.
+# dial_peers = ["/ip4/203.0.113.1/tcp/6884", "/dns4/node.example.org/tcp/6884"]
 # Keeps the peer ID across restarts; created on first start.
 node_key_file = "./node_key"
 max_pending_incoming = 10

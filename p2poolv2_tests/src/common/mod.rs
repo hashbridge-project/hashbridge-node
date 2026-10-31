@@ -30,7 +30,6 @@ pub fn default_test_config() -> Config {
             dial_timeout_secs: 30,
             blocked_ips: vec![],
             external_address: None,
-            dns_seed: false,
             node_key_file: None,
         },
         bitcoinrpc: BitcoinRpcConfig {

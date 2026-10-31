@@ -19,8 +19,8 @@
 #                     300s tip-age threshold, so the node rejoins "not current"
 #                     and must bulk-sync via getheaders rather than inv gossip
 #   partition         DIAL_FANOUT consecutive nodes fail at once, cutting the
-#                     dial chain, then all come back. Kademlia may keep the two
-#                     sides connected; the summary reports which happened
+#                     dial chain, then all come back. With no peer discovery
+#                     nothing crosses the cut; the summary counts the links
 #   all               the three above in sequence (local use, not CI)
 #   late-miner        payout maturity: node LATE_MINER, launched by run-swarm.sh
 #                     with its emitter off, starts mining once the chain is past
@@ -86,8 +86,8 @@ Scenarios:
                     300s tip-age threshold, so the node rejoins "not current"
                     and must bulk-sync via getheaders rather than inv gossip
   partition         DIAL_FANOUT consecutive nodes fail at once, cutting the
-                    dial chain, then all come back. Kademlia may keep the two
-                    sides connected; the summary reports which happened
+                    dial chain, then all come back. With no peer discovery
+                    nothing crosses the cut; the summary counts the links
   all               the three above in sequence (local use, not CI)
   late-miner        payout maturity: node LATE_MINER, launched by run-swarm.sh
                     with its emitter off, starts mining once the chain is past
@@ -387,9 +387,9 @@ scenario_restart_delayed() {
 }
 
 # Kill the nodes that bridge the dial chain, so nodes below and above the cut
-# have no configured path to each other, then bring them back. Whether this is
-# a real partition depends on Kademlia, which discovers and dials peers that
-# were never in dial_peers; the observation lines record what actually happened.
+# have no configured path to each other, then bring them back. Nodes only dial
+# their dial_peers, so this is a real partition; the observation lines record
+# the cross-side links to confirm it.
 scenario_partition() {
   local killed="" lower="" upper="" index links_down links_up elapsed sample
   for index in $(seq "$PARTITION_START" $((PARTITION_START + PARTITION_WIDTH - 1))); do

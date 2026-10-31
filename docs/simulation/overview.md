@@ -184,11 +184,11 @@ run is reproducible), `FAILURE_WARMUP`, `FAILURE_FAST_DOWN`,
 `FAILURE_SLOW_DOWN`, `FAILURE_PARTITION_DOWN`, `FAILURE_CATCHUP_TIMEOUT`.
 
 Two things to know about `partition`. First, it is a *topology* cut: it removes
-the nodes that bridge the `dial_peers` chain, but Kademlia discovers and dials
-peers that were never in `dial_peers`, so the two sides may well stay connected.
-The summary records which happened, by counting outbound connections that cross
-the cut (`cross-side links at +15s: lower_to_upper=0 upper_to_lower=0` means it
-really was a partition). Second, a restarted node comes back with a **new
+the nodes that bridge the `dial_peers` chain, and nodes have no peer discovery,
+so the two sides lose touch until the killed nodes return. The summary confirms
+it by counting outbound connections that cross the cut
+(`cross-side links at +15s: lower_to_upper=0 upper_to_lower=0`). Second, a
+restarted node comes back with a **new
 PeerId** — the libp2p keypair is generated per process start, not persisted — so
 rejoining looks to its peers like a new node arriving.
 

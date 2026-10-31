@@ -194,8 +194,9 @@ where
 #[derive(Debug, Deserialize, Clone)]
 pub struct NetworkConfig {
     pub listen_address: String,
-    /// Peers to dial at startup and reconnect to with backoff. Optional;
-    /// when absent the node finds peers through DNS seeds alone.
+    /// Peers to dial at startup and reconnect to with backoff. The node has
+    /// no peer discovery: these and the peers that dial it are all it talks
+    /// to. Optional; without it the node only accepts inbound connections.
     #[serde(default)]
     pub dial_peers: Vec<String>,
     pub max_pending_incoming: u32,
@@ -219,21 +220,11 @@ pub struct NetworkConfig {
     /// Format: Multiaddr string, e.g. "/ip4/203.0.113.1/tcp/6884"
     #[serde(default)]
     pub external_address: Option<String>,
-    // Fall back to the built-in DNS seeds for this network when no peer is
-    // connected. Seeds are queried at startup without dial_peers, or 10s
-    // after startup when dial_peers are set but none connected. Set false
-    // to rely only on dial_peers.
-    #[serde(default = "default_dns_seed")]
-    pub dns_seed: bool,
     /// File holding this node's libp2p identity key, created on first start.
     /// With it set the peer ID survives restarts, so peers can pin it. Without
     /// it the node makes a new key, and so a new peer ID, every start.
     #[serde(default)]
     pub node_key_file: Option<String>,
-}
-
-fn default_dns_seed() -> bool {
-    true
 }
 
 impl Default for NetworkConfig {
@@ -260,7 +251,6 @@ impl Default for NetworkConfig {
             dial_timeout_secs: 30,
             blocked_ips: vec![],
             external_address: None,
-            dns_seed: true,
             node_key_file: None,
         }
     }
@@ -594,8 +584,8 @@ mod tests {
     }
 
     /// A config written for a node that ran the stratum server, Hydrapool
-    /// accounting and the dashboard still loads: their keys are ignored, and
-    /// the keys the node still reads keep their values.
+    /// accounting, the dashboard and DNS seeds still loads: their keys are
+    /// ignored, and the keys the node still reads keep their values.
     #[test]
     fn a_config_with_the_removed_keys_still_loads() {
         let directory =
@@ -604,6 +594,7 @@ mod tests {
         let path = directory.join("old-config.toml");
         let old_config = std::fs::read_to_string("../config.sample.toml")
             .unwrap()
+            .replace("[network]\n", "[network]\ndns_seed = true\n")
             .replace("[store]\n", "[store]\npplns_ttl_days = 7\n")
             .replace(
                 "[stratum]\n",
@@ -624,11 +615,13 @@ mod tests {
             )
             .replace("[logging]\n", "[logging]\nstats_dir = \"./logs/stats\"\n");
         assert!(old_config.contains("mode = \"hydrapool\""));
+        assert!(old_config.contains("dns_seed = true"));
         std::fs::write(&path, old_config).unwrap();
 
         let config = Config::load(path.to_str().unwrap()).unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
 
+        assert_eq!(config.network.listen_address, "/ip4/127.0.0.1/tcp/6884");
         assert_eq!(config.store.path, "./store.db");
         assert_eq!(config.stratum.network, bitcoin::Network::Signet);
         assert_eq!(config.stratum.zmqpubhashblock, "tcp://127.0.0.1:28332");
@@ -746,26 +739,11 @@ mod tests {
     }
 
     /// dial_peers is optional, so it can be commented out of the config and
-    /// the node relies on DNS seeds alone.
+    /// the node only accepts inbound connections.
     #[test]
     fn dial_peers_defaults_to_empty_when_absent() {
         let config = Config::load("../config.sample.toml").unwrap();
         assert!(config.network.dial_peers.is_empty());
-    }
-
-    /// DNS seeds are on unless the operator turns them off.
-    #[test]
-    fn dns_seed_defaults_to_true_when_absent() {
-        let config = Config::load("../config.sample.toml").unwrap();
-        assert!(config.network.dns_seed);
-    }
-
-    #[test]
-    fn env_override_disables_dns_seed() {
-        with_var("P2POOL_NETWORK__DNS_SEED", Some("false"), || {
-            let config = Config::load("../config.sample.toml").unwrap();
-            assert!(!config.network.dns_seed);
-        });
     }
 
     /// A single-underscore key no longer resolves, so an operator carrying the

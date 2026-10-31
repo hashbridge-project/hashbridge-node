@@ -12,7 +12,6 @@ use crate::command::Command;
 use crate::config::Config;
 use crate::node::Node;
 use crate::node::SwarmSend;
-use crate::node::dns_seeds;
 use crate::node::emission_worker::EmissionWorker;
 use crate::node::messages::Message;
 use crate::node::organise_worker::{OrganiseWorker, create_organise_channel};
@@ -487,19 +486,6 @@ impl NodeActor {
         sync_retry_interval.tick().await;
         self.last_retry_confirmed_tip = self.chain_store_handle.get_chain_tip().ok();
 
-        const KADEMLIA_BOOTSTRAP_INTERVAL_SECS: u64 = 300;
-        let mut kademlia_bootstrap_interval = tokio::time::interval(
-            std::time::Duration::from_secs(KADEMLIA_BOOTSTRAP_INTERVAL_SECS),
-        );
-        kademlia_bootstrap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        kademlia_bootstrap_interval.tick().await;
-
-        let dns_seed_timer = tokio::time::sleep(dns_seeds::dns_seed_delay(
-            self.node.peer_reconnector.has_peers(),
-        ));
-        tokio::pin!(dns_seed_timer);
-        let mut dns_seed_pending = self.node.dns_seeds.is_some();
-
         let stop_reason = loop {
             tokio::select! {
                 buf = self.node.swarm_rx.recv() => {
@@ -546,13 +532,6 @@ impl NodeActor {
                 }
                 _ = sync_retry_interval.tick(), if !self.chain_store_handle.is_current() => {
                     self.on_sync_retry_tick();
-                }
-                _ = kademlia_bootstrap_interval.tick() => {
-                    self.node.attempt_kademlia_bootstrap();
-                }
-                () = &mut dns_seed_timer, if dns_seed_pending => {
-                    dns_seed_pending = false;
-                    self.node.query_dns_seeds_if_isolated();
                 }
             }
         };
@@ -626,11 +605,6 @@ impl NodeActor {
                     debug!("Disconnected peer: {peer_id}");
                 }
             }
-            // Event sent from dns seed resolution
-            SwarmSend::Dial(address) => match self.node.swarm.dial(address.clone()) {
-                Ok(_) => info!("Dialed {address}"),
-                Err(error) => debug!("Failed to dial {address}: {error}"),
-            },
         }
     }
 
