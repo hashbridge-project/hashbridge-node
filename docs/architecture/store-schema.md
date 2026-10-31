@@ -89,7 +89,11 @@ header's `CoinbaseProof` gives.
 |------------------------|----------------------------------------|-------|
 | `blockhash` (32 bytes) | `Transaction` (consensus serialized)   | Written with a full block only; a header held without its body has none, and `get_share` returns `None` without it |
 
-Body data: deleted by the pruner below the prune target.
+`share_block_exists` and `missing_share_blocks` key off this entry, so a block
+with no entry is held header-only. Only `add_share_block` writes it and only
+the pruner deletes it; `TemplateMerkleBranches` cannot serve as the marker,
+since header sync writes it too. Body data: deleted by the pruner below the
+prune target.
 
 ---
 
@@ -116,96 +120,14 @@ for it and only the `h:` keys use it.
 
 ---
 
-### 4. `BlockTxids` - Block→Transaction IDs
+### Dropped column families
 
-Maps share blocks to their sharechain transaction IDs.
-
-| Key                    | Value                          |
-|------------------------|--------------------------------|
-| `blockhash` + `_txids` | `Txids` (Vec<Txid> serialized) |
-
-`share_block_exists` keys off this entry, so a block with no entry is held
-header-only. Body data: deleted by the pruner below the prune target.
-
----
-
-### 5. `BitcoinTxids` - Block→Bitcoin Transaction IDs
-
-Maps share blocks to their Bitcoin transaction IDs (separate from sharechain txs).
-
-| Key                            | Value                          |
-|--------------------------------|--------------------------------|
-| `blockhash` + `_bitcoin_txids` | `Txids` (Vec<Txid> serialized) |
-
-Nothing writes this column family yet. The pruner still deletes its key for
-every pruned block, so a future writer cannot leak data.
-
----
-
-### 6. `Tx` - Transaction Metadata
-
-Stores transaction metadata (not full tx data).
-
-| Key               | Value                     |
-|-------------------|---------------------------|
-| `txid` (32 bytes) | `TxMetadata` (serialized) |
-
-**TxMetadata Structure:**
-```rust
-pub struct TxMetadata {
-    pub txid: Txid,
-    pub version: transaction::Version,
-    pub lock_time: absolute::LockTime,
-    pub input_count: u32,
-    pub output_count: u32,
-    pub validated: bool,              // Script validation passed
-}
-```
-
----
-
-### 7. `Inputs` - Transaction Inputs
-
-Stores individual transaction inputs.
-
-| Key                       | Value               |
-|---------------------------|---------------------|
-| `{txid}:{index}` (string) | `TxIn` (serialized) |
-
----
-
-### 8. `Outputs` - Transaction Outputs
-
-Stores individual transaction outputs.
-
-| Key                       | Value                |
-|---------------------------|----------------------|
-| `{txid}:{index}` (string) | `TxOut` (serialized) |
-
----
-
-### 9. `TxidsBlocks` - Transaction→Blocks Index
-
-The blocks that include a transaction. Uses the merge operator for appends.
-The pruner reads it to keep a transaction that a kept block still includes,
-and rewrites the list without the pruned blocks.
-
-| Key               | Value                         |
-|-------------------|-------------------------------|
-| `txid` (32 bytes) | `Vec<BlockHash>` (serialized) |
-
----
-
-### 9b. `SpendsIndex` - Outpoint→Spending Input
-
-Records which input on the confirmed chain spends an outpoint. Written only
-from the confirmation path (`put_confirmed_entry`) and cleared on reorg-out,
-so presence means "spent on the confirmed chain". This replaces the old
-`UnspentOutputs` set.
-
-| Key                       | Value                                              |
-|---------------------------|----------------------------------------------------|
-| `{txid}:{index}` (string) | spending `txid` (32 bytes) + input index (4 bytes) |
+Shares no longer carry transactions of their own, so the sharechain
+transaction layer's column families are gone: `block_txids`, `bitcoin_txids`,
+`tx`, `inputs`, `outputs`, `txids_blocks` and `spends_index`. A writable
+`Store::new` drops them from a store an earlier version wrote
+(`OBSOLETE_COLUMN_FAMILIES`), since RocksDB only opens a store when every
+column family it holds is named.
 
 ---
 
@@ -221,12 +143,10 @@ The blocks that declare a block as an uncle. Uses the merge operator.
 
 ### Pruning
 
-`Tx`, `Inputs`, `Outputs`, `TxidsBlocks` and `SpendsIndex` rows are deleted
-with a pruned block unless a kept block still includes the transaction.
-`BlockTxids`, `BitcoinTxids`, `BitcoinCoinbase` and candidate `BlockHeight`
-entries are deleted below the prune target. Headers, metadata, the block
-index, `h:` and confirmed height entries, `TemplateMerkleBranches`, `Uncles`
-and `FoundBlocks` are kept forever. See `pruning.md`.
+`BitcoinCoinbase` and candidate `BlockHeight` entries are deleted below the
+prune target. Headers, metadata, the block index, `h:` and confirmed height
+entries, `TemplateMerkleBranches`, `Uncles` and `FoundBlocks` are kept
+forever. See `pruning.md`.
 
 ---
 
@@ -329,15 +249,13 @@ see `pruning.md`.
 
 ### Adding a Share
 
-1. Store transactions in `Inputs`, `Outputs` and `Tx`, and append the block to
-   each transaction's `TxidsBlocks` list
-2. Store `blockhash → txids` in `BlockTxids`
-3. Store the bitcoin coinbase in `BitcoinCoinbase`
-4. Update `BlockIndex` (parent→child relationship)
-5. Update `BlockHeight` (height→blockhash mapping)
-6. Store `BlockMetadata` (height + chain_work)
-7. Store `ShareHeader` in `Header`
-8. Handle reorg if new chain has more work
+1. Store the coinbase merkle branch in `TemplateMerkleBranches`
+2. Store the bitcoin coinbase in `BitcoinCoinbase`, marking the body stored
+3. Update `BlockIndex` (parent→child relationship)
+4. Update `BlockHeight` (height→blockhash mapping)
+5. Store `BlockMetadata` (height + chain_work)
+6. Store `ShareHeader` in `Header`
+7. Handle reorg if new chain has more work
 
 ### Reorg Logic
 
@@ -354,10 +272,9 @@ see `pruning.md`.
 |--------------------|---------------------------------------------------|------------------------------------------|
 | Store (main)       | `p2poolv2_lib/src/store/mod.rs`                   | Core Store struct, chain state, genesis  |
 | Column Families    | `p2poolv2_lib/src/store/column_families.rs`       | ColumnFamily enum definitions            |
-| Block/Tx Metadata  | `p2poolv2_lib/src/store/block_tx_metadata.rs`     | BlockMetadata, TxMetadata structs        |
+| Block Metadata     | `p2poolv2_lib/src/store/block_tx_metadata.rs`     | BlockMetadata, Status, ChainMembership   |
 | DAG Store          | `p2poolv2_lib/src/store/dag_store.rs`             | DAG traversal, common ancestor, locators |
 | Share Store        | `p2poolv2_lib/src/store/share_store.rs`           | Share block storage and retrieval        |
-| Transaction Store  | `p2poolv2_lib/src/store/transaction_store.rs`     | Transaction storage, inputs, outputs     |
 | User Store         | `p2poolv2_lib/src/store/user.rs`                  | User CRUD operations                     |
 | StoredUser         | `p2poolv2_lib/src/store/stored_user.rs`           | StoredUser struct definition             |
 | PPLNS Shares       | `p2poolv2_lib/src/store/pplns_shares.rs`          | PPLNS share storage and filtering        |

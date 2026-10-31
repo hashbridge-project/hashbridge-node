@@ -49,7 +49,7 @@ Display confirmed shares and their uncles for a height range.
 p2poolv2_cli shares                 # last 10 shares up to chain tip
 p2poolv2_cli shares --num 20        # last 20 shares
 p2poolv2_cli shares --to 500 --num 5  # 5 shares ending at height 500
-p2poolv2_cli shares --num 5 --share-block-transactions  # include transactions (API mode)
+p2poolv2_cli shares --num 5 --template-merkle-branches  # include merkle branches (API mode)
 ```
 
 Use `--dot` with `--db-path` to output shares as a Graphviz DOT DAG:
@@ -81,7 +81,7 @@ Look up a single share by blockhash or height.
 ```sh
 p2poolv2_cli share --hash <blockhash>
 p2poolv2_cli share --height 42
-p2poolv2_cli share --height 42 --full   # include transaction list
+p2poolv2_cli share --height 42 --full   # include the bitcoin coinbase txid
 ```
 
 ### pplns-shares

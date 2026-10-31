@@ -187,9 +187,12 @@ impl BlockReceiver {
         }
     }
 
-    /// Whether the block's parent and uncles have the data validation needs.
+    /// Whether the block's parent and uncles have their bodies stored.
     ///
-    /// Each must have its block body stored, not merely its header.
+    /// Each must have its block body stored, not merely its header. This is
+    /// policy: it keeps a block from validating ahead of its ancestry, so
+    /// bodies arrive and are judged parent first, and the PPLNS window and the
+    /// uncle body check find what they read.
     ///
     /// Blocks below `prune_height` are exempt because their bodies are never
     /// fetched; requiring one would stall the chain at the prune boundary.
@@ -619,8 +622,8 @@ mod tests {
 
     /// A parent that has its header but not its body holds the block back.
     /// Header sync marks a whole range HeaderValid before any body is fetched,
-    /// so header status alone would let a block validate while the Outputs CF
-    /// is still missing its parent's transactions.
+    /// so header status alone would let a block validate ahead of its
+    /// parent's body.
     #[test]
     fn test_ancestry_not_ready_when_parent_body_missing() {
         let parent_hash = BlockHash::from_byte_array([0x55; 32]);

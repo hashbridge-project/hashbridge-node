@@ -14,9 +14,7 @@ use crate::accounting::payout::payout_distribution::{
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 #[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-use crate::accounting::payout::sharechain_pplns::pplns_window::{
-    COINBASE_MATURITY, PAYOUT_DEPTH, WindowError,
-};
+use crate::accounting::payout::sharechain_pplns::pplns_window::{PAYOUT_DEPTH, WindowError};
 #[cfg(test)]
 #[mockall_double::double]
 use crate::pool_difficulty::PoolDifficulty;
@@ -28,18 +26,11 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::coinbase_proof::CoinbaseProof;
-use crate::shares::share_block::{
-    ShareBlock, ShareTransaction, SpendingPrevouts, extract_spending_prevouts,
-    is_terminal_blockhash,
-};
-use crate::shares::share_commitment::ShareCommitment;
-use crate::shares::transactions::coinbase::{
-    build_sharechain_coinbase_for_witness_root, compute_witness_root,
-};
+use crate::shares::share_block::{ShareBlock, is_terminal_blockhash};
+use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
 use crate::sim_overrides;
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::MAX_UNCLES_DEPTH;
-use crate::store::transaction_store::PrevoutCheck;
 use crate::store::writer::StoreError;
 use crate::stratum::work::coinbase::{
     build_bitcoin_coinbase_transaction, parse_bitcoin_coinbase_fields,
@@ -163,14 +154,10 @@ pub const MAX_UNCLES: usize = 3;
 pub const MAX_FUTURE_TIME_SECS: u64 = 120;
 /// Number of ancestor share headers used to compute median time past.
 pub const MTP_WINDOW: usize = 11;
-/// Maximum size of a share block's body, limited to 200kB: its share
-/// transactions plus the bitcoin coinbase it carries. The header and the
-/// coinbase merkle branch are bounded by their decoders.
+/// Maximum size of a share block's body, limited to 200kB: the bitcoin
+/// coinbase it carries. The header and the coinbase merkle branch are bounded
+/// by their decoders.
 pub const BLOCK_TXS_SIZE_LIMIT: u32 = 200 * 1024;
-/// Maximum number of transactions allowed in a share block
-pub const TXS_COUNT_LIMIT: u32 = 100;
-/// Maximum total sigop cost allowed in a share block (matches Bitcoin consensus).
-pub const MAX_BLOCK_SIGOPS_COST: usize = 80_000;
 
 /// Total value the bitcoin coinbase pays out, in satoshis.
 ///
@@ -278,9 +265,9 @@ pub trait ShareValidator {
 
     /// Validate a share block that is below the PPLNS depth (in the
     /// prune zone). Only checks the coinbase proof, that the body matches
-    /// the header, PoW, uncles, block size, and transaction count. Skips
-    /// the bitcoin payout, transaction structure, and script validation
-    /// since these blocks will not participate in PPLNS accounting.
+    /// the header, PoW, uncles and block size. Skips the bitcoin payout and
+    /// the uncle bodies, since these blocks will not participate in PPLNS
+    /// accounting.
     fn validate_below_pplns_depth(
         &self,
         share: &ShareBlock,
@@ -314,20 +301,6 @@ pub trait ShareValidator {
         share: &ShareBlock,
         chain_store_handle: &ChainStoreHandle,
         time_provider: &dyn TimeProvider,
-    ) -> Result<(), ValidationError>;
-
-    /// Validate the block's inputs against the rules fixed by the block
-    /// itself: no outpoint spent twice within the block, every outpoint
-    /// present in the `Outputs` column family, every coinbase root within
-    /// `PAYOUT_DEPTH` of this block, and every coinbase output mature at this
-    /// block's height.
-    ///
-    /// Rules whose answer depends on which branch is confirmed are not checked
-    /// here. See the implementation for why.
-    fn validate_prevouts(
-        &self,
-        share: &ShareBlock,
-        chain_store_handle: &ChainStoreHandle,
     ) -> Result<(), ValidationError>;
 
     /// Run validations that depend on the chain context.
@@ -372,26 +345,26 @@ pub trait ShareValidator {
 
     /// Validate that the block's body is the one its header binds.
     ///
-    /// The header binds the share transactions through its proof's
-    /// `share_witness_root`, which the proof of work commits to: the
-    /// non-coinbase transactions must each appear once and have that witness
-    /// root, and the share coinbase must be the one the header implies
-    /// (`build_sharechain_coinbase_for_witness_root`). The bitcoin coinbase
-    /// must have the txid the header's proof gives and no witness, which the
-    /// txid does not cover.
+    /// Shares carry no transactions of their own, so the header's proof must
+    /// carry `empty_share_witness_root()`. The bitcoin coinbase must have the
+    /// txid the header's proof gives and no witness, which the txid does not
+    /// cover.
     ///
     /// Part of the ddos prevention gate alongside
     /// `validate_header_minimum_difficulty` and `validate_block_size`: a block's
-    /// identity is its header hash, so without this a peer can attach arbitrary
-    /// transactions -- up to `BLOCK_TXS_SIZE_LIMIT` of them -- to a block whose
-    /// hash says nothing about them, and have the result buffered and stored.
+    /// identity is its header hash, so without this a peer can attach an
+    /// arbitrary bitcoin coinbase -- up to `BLOCK_TXS_SIZE_LIMIT` of it -- to a
+    /// block whose hash says nothing about it, and have the result buffered and
+    /// stored.
     /// It reads only the block itself, so it runs before the block is buffered
     /// or stored. A failure there means a bad copy of the block, not a bad
-    /// block: the copy is dropped and the hash stays fetchable.
+    /// block: the copy is dropped and the hash stays fetchable. The one
+    /// exception is a non-empty share witness root, which is in the header,
+    /// so every copy fails it.
     fn validate_body_matches_header(&self, share: &ShareBlock) -> Result<(), ValidationError>;
 
-    /// Validate that the total size of the share's transactions and its
-    /// bitcoin coinbase is within `BLOCK_TXS_SIZE_LIMIT`.
+    /// Validate that the size of the share's bitcoin coinbase is within
+    /// `BLOCK_TXS_SIZE_LIMIT`.
     ///
     /// The bitcoin coinbase counts because it is carried and buffered with
     /// the block, and a miner can make it as large as a message allows.
@@ -446,9 +419,9 @@ impl DefaultShareValidator {
     /// Require the block body of every uncle to be stored.
     ///
     /// Only the in-zone tier needs this. A block below the PPLNS zone is
-    /// validated on PoW alone -- its own transactions are never read -- so
-    /// demanding its uncles' transactions would hold it to a stricter standard
-    /// than the block itself.
+    /// validated on PoW alone -- its own payout is never checked -- so
+    /// demanding its uncles' bodies would hold it to a stricter standard than
+    /// the block itself.
     ///
     /// Tiering it is also what keeps this in step with the BlockReceiver's
     /// admission gate, which exempts uncles below `prune_height` because their
@@ -608,259 +581,6 @@ impl DefaultShareValidator {
             steps += 1;
         }
         Ok((ancestors, uncles_listed_by_ancestors))
-    }
-
-    /// Validate that the total number of transactions does not exceed TXS_COUNT_LIMIT.
-    fn validate_transaction_count(&self, share: &ShareBlock) -> Result<(), ValidationError> {
-        let count = share.transactions.len() as u32;
-        if count > TXS_COUNT_LIMIT {
-            return Err(ValidationError::consensus(format!(
-                "Transaction count {count} exceeds limit of {TXS_COUNT_LIMIT}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Validate scripts and signatures for all non-coinbase transactions.
-    ///
-    /// Iterates over each non-coinbase transaction, collects spent outputs
-    /// from the chain store, and verifies each input script using
-    /// libbitcoinconsensus. Coinbase transactions are skipped since they
-    /// have no inputs to validate.
-    /// Validate scripts, input/output values, and sigop cost for all
-    /// transactions in the share block.
-    ///
-    /// Collects spent outputs once per non-coinbase transaction and runs
-    /// script verification, input-vs-output value checks, and sigop cost
-    /// accumulation in a single pass. The coinbase contributes sigop cost
-    /// but is exempt from script and value validation.
-    fn validate_scripts_values_and_sigops(
-        &self,
-        share: &ShareBlock,
-        chain_store_handle: &ChainStoreHandle,
-    ) -> Result<(), ValidationError> {
-        let mut total_sigop_cost: usize = 0;
-
-        for (index, transaction) in share.transactions.iter().enumerate() {
-            if index == 0 {
-                let coinbase_sigop_cost = transaction.0.total_sigop_cost(|_outpoint| None);
-                total_sigop_cost = total_sigop_cost.saturating_add(coinbase_sigop_cost);
-            } else {
-                let txid = transaction.compute_txid();
-                let spent_outputs =
-                    Self::collect_spent_outputs(transaction, chain_store_handle, &txid)?;
-                Self::validate_scripts_for_tx(transaction, &spent_outputs, &txid)?;
-                Self::validate_input_output_values(transaction, &spent_outputs, &txid)?;
-                let tx_sigop_cost =
-                    Self::compute_transaction_sigop_cost(transaction, &spent_outputs);
-                total_sigop_cost = total_sigop_cost.saturating_add(tx_sigop_cost);
-            }
-        }
-
-        if total_sigop_cost > MAX_BLOCK_SIGOPS_COST {
-            return Err(ValidationError::consensus(format!(
-                "Block sigop cost {total_sigop_cost} exceeds maximum {MAX_BLOCK_SIGOPS_COST}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Collect all spent outputs for a transaction from the chain store.
-    ///
-    /// Uses a batch query to fetch all previous outputs in a single
-    /// store call. Taproot verification requires the full set of spent
-    /// outputs for signature hashing, so all outputs are collected
-    /// upfront. Returns (input_index, TxOut) pairs in input order.
-    ///
-    /// A prevout absent from the Outputs column family is a fact about the
-    /// block's inputs, so it is a consensus failure and the block is marked
-    /// Invalid. The BlockReceiver only admits a block once its parent's body
-    /// is stored, and that holds inductively for every ancestor above the
-    /// prune floor, so every output those blocks created is already in the
-    /// Outputs CF by the time this runs: a missing one exists in no block
-    /// this node holds. This is the same verdict validate_prevouts reaches
-    /// for the same condition through PrevoutCheck::Rejected. Every other
-    /// StoreError means the read itself failed, which says nothing about the
-    /// block, so it must never invalidate it.
-    fn collect_spent_outputs(
-        transaction: &ShareTransaction,
-        chain_store_handle: &ChainStoreHandle,
-        txid: &bitcoin::Txid,
-    ) -> Result<Vec<(usize, bitcoin::TxOut)>, ValidationError> {
-        chain_store_handle
-            .get_all_prevouts(&transaction.0)
-            .map_err(|error| match error {
-                StoreError::NotFound(_) => ValidationError::consensus(format!(
-                    "Failed to look up spent outputs for transaction {txid}: {error}"
-                )),
-                _ => ValidationError::store_access(format!(
-                    "Failed to read spent outputs for transaction {txid}: {error}"
-                )),
-            })
-    }
-
-    /// Verify all input scripts for a single transaction.
-    ///
-    /// Builds the bitcoinconsensus Utxo slice from the spent outputs and
-    /// calls the consensus script verifier for each input. The Utxo
-    /// struct holds raw pointers into the TxOut data, so spent_outputs
-    /// must remain alive for the duration of verification.
-    fn validate_scripts_for_tx(
-        transaction: &ShareTransaction,
-        spent_outputs: &[(usize, bitcoin::TxOut)],
-        txid: &bitcoin::Txid,
-    ) -> Result<(), ValidationError> {
-        let serialized_tx = bitcoin::consensus::serialize(&transaction.0);
-
-        let utxos: Vec<bitcoinconsensus::Utxo> = spent_outputs
-            .iter()
-            .map(|(_index, txout)| bitcoinconsensus::Utxo {
-                script_pubkey: txout.script_pubkey.as_bytes().as_ptr(),
-                script_pubkey_len: txout.script_pubkey.len() as u32,
-                value: txout.value.to_sat() as i64,
-            })
-            .collect();
-
-        for (input_index, spent_output) in spent_outputs {
-            bitcoinconsensus::verify(
-                spent_output.script_pubkey.as_bytes(),
-                spent_output.value.to_sat(),
-                &serialized_tx,
-                Some(&utxos),
-                *input_index,
-            )
-            .map_err(|error| {
-                ValidationError::consensus(format!(
-                    "Script verification failed for transaction {txid} input {input_index}: {error:?}"
-                ))
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Check that total input value is at least total output value for a
-    /// single non-coinbase transaction.
-    fn validate_input_output_values(
-        transaction: &ShareTransaction,
-        spent_outputs: &[(usize, bitcoin::TxOut)],
-        txid: &bitcoin::Txid,
-    ) -> Result<(), ValidationError> {
-        let mut total_input = Amount::ZERO;
-        for (_index, txout) in spent_outputs {
-            total_input = total_input.checked_add(txout.value).ok_or_else(|| {
-                ValidationError::consensus(format!("Transaction {txid} total input value overflow"))
-            })?;
-        }
-        if total_input > Amount::MAX_MONEY {
-            return Err(ValidationError::consensus(format!(
-                "Transaction {txid} total input value {total_input} exceeds maximum"
-            )));
-        }
-
-        let mut total_output = Amount::ZERO;
-        for output in &transaction.output {
-            total_output = total_output.checked_add(output.value).ok_or_else(|| {
-                ValidationError::consensus(format!(
-                    "Transaction {txid} total output value overflow"
-                ))
-            })?;
-        }
-
-        if total_input < total_output {
-            return Err(ValidationError::consensus(format!(
-                "Transaction {txid} outputs {total_output} exceed inputs {total_input}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Compute the BIP141 sigop cost for a single transaction given its
-    /// spent outputs. Uses `Transaction::total_sigop_cost` which applies
-    /// the correct weighting (legacy sigops * 4, witness sigops * 1).
-    fn compute_transaction_sigop_cost(
-        transaction: &ShareTransaction,
-        spent_outputs: &[(usize, bitcoin::TxOut)],
-    ) -> usize {
-        let mut lookup: HashMap<bitcoin::OutPoint, &bitcoin::TxOut> =
-            HashMap::with_capacity(spent_outputs.len());
-        for (position, (_input_index, txout)) in spent_outputs.iter().enumerate() {
-            let outpoint = transaction.input[position].previous_output;
-            lookup.insert(outpoint, txout);
-        }
-        transaction
-            .0
-            .total_sigop_cost(|outpoint| lookup.get(outpoint).map(|txout| (*txout).clone()))
-    }
-
-    /// Validate each transaction in the share block (context-free checks).
-    ///
-    /// Checks performed on the block:
-    /// - No duplicate transactions
-    ///
-    /// Checks performed per transaction:
-    /// - Has at least one output
-    /// - Non-coinbase transactions have at least one input
-    /// - No duplicate inputs (non-coinbase only)
-    /// - Each output value does not exceed MAX_MONEY
-    /// - Total output value does not overflow or exceed MAX_MONEY
-    ///
-    /// Script validation and signature verification are not performed here
-    /// as rust-bitcoin does not provide a script execution engine.
-    fn validate_transactions(&self, share: &ShareBlock) -> Result<(), ValidationError> {
-        let mut seen_txids = HashSet::with_capacity(share.transactions.len());
-        for transaction in &share.transactions {
-            let txid = transaction.compute_txid();
-            if !seen_txids.insert(txid) {
-                return Err(ValidationError::consensus(format!(
-                    "Duplicate transaction {txid} in block"
-                )));
-            }
-            if transaction.output.is_empty() {
-                return Err(ValidationError::consensus(format!(
-                    "Transaction {txid} has no outputs",
-                )));
-            }
-
-            if !transaction.is_coinbase() && transaction.input.is_empty() {
-                return Err(ValidationError::consensus(format!(
-                    "Non-coinbase transaction {txid} has no inputs",
-                )));
-            }
-
-            if !transaction.is_coinbase() {
-                let capacity = transaction.input.len();
-                let mut seen_outpoints = HashSet::with_capacity(capacity);
-                for input in &transaction.input {
-                    if !seen_outpoints.insert(input.previous_output) {
-                        return Err(ValidationError::consensus(format!(
-                            "Transaction {txid} has duplicate input {}",
-                            input.previous_output
-                        )));
-                    }
-                }
-            }
-
-            let mut total_output = Amount::ZERO;
-            for output in &transaction.output {
-                if output.value > Amount::MAX_MONEY {
-                    return Err(ValidationError::consensus(format!(
-                        "Transaction {txid} output value {} exceeds maximum",
-                        output.value
-                    )));
-                }
-                total_output = total_output.checked_add(output.value).ok_or_else(|| {
-                    ValidationError::consensus(format!(
-                        "Transaction {txid} total output value overflow",
-                    ))
-                })?;
-            }
-            if total_output > Amount::MAX_MONEY {
-                return Err(ValidationError::consensus(format!(
-                    "Transaction {txid} total output value {total_output} exceeds maximum",
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Validate the miner address is a P2TR witness program.
@@ -1050,49 +770,13 @@ impl ShareValidator for DefaultShareValidator {
     }
 
     fn validate_body_matches_header(&self, share: &ShareBlock) -> Result<(), ValidationError> {
+        // Shares carry no transactions, so the only root a share may commit
+        // is the empty one.
         let share_witness_root = share.header.coinbase_proof.share_witness_root;
-        let (coinbase, other_share_transactions) = share
-            .transactions
-            .split_first()
-            .ok_or_else(|| ValidationError::consensus("Share block has no transactions"))?;
-
-        // A merkle tree pairs the last node of an odd level with itself, so
-        // repeating trailing transactions keeps the root (CVE-2012-2459). Any
-        // repeat makes the copy a bad copy here, before the root is compared.
-        let mut seen_wtxids = HashSet::with_capacity(other_share_transactions.len());
-        if let Some(repeated) = other_share_transactions
-            .iter()
-            .map(|transaction| transaction.compute_wtxid())
-            .find(|wtxid| !seen_wtxids.insert(*wtxid))
-        {
+        if share_witness_root != empty_share_witness_root() {
             return Err(ValidationError::consensus(format!(
-                "Share transaction {repeated} appears more than once"
+                "Share witness root {share_witness_root} is not the empty root; shares carry no transactions"
             )));
-        }
-
-        let computed_root = compute_witness_root(other_share_transactions);
-        if computed_root != share_witness_root {
-            return Err(ValidationError::consensus(format!(
-                "Share transactions witness root {computed_root} does not match the header's {share_witness_root}"
-            )));
-        }
-
-        // Rebuild the coinbase this share must carry and compare, rather than
-        // checking its fields one at a time. That proves it is the canonical
-        // coinbase, not merely a well shaped one, which is what the share unit
-        // accounting needs: its txid has to be a function of the share alone.
-        // Every input is bound to the proof of work: `miner_address` and the
-        // witness root through the share commitment, and the weak block hash
-        // is the proof of work itself.
-        let expected = build_sharechain_coinbase_for_witness_root(
-            &share.header.miner_address,
-            share.header.bitcoin_header.block_hash(),
-            share_witness_root,
-        );
-        if coinbase.0 != expected {
-            return Err(ValidationError::consensus(
-                "Share coinbase is not the coinbase this share's header implies",
-            ));
         }
 
         // The bitcoin coinbase is not in the block hash. Its txid has to be the
@@ -1127,11 +811,10 @@ impl ShareValidator for DefaultShareValidator {
     }
 
     fn validate_block_size(&self, share: &ShareBlock) -> Result<(), ValidationError> {
-        let transactions_size: usize = share.transactions.iter().map(|tx| tx.total_size()).sum();
-        let total_size = transactions_size + share.bitcoin_coinbase.total_size();
+        let total_size = share.bitcoin_coinbase.total_size();
         if total_size > BLOCK_TXS_SIZE_LIMIT as usize {
             return Err(ValidationError::consensus(format!(
-                "Block transactions and bitcoin coinbase size {total_size} exceeds limit of {BLOCK_TXS_SIZE_LIMIT}"
+                "Bitcoin coinbase size {total_size} exceeds limit of {BLOCK_TXS_SIZE_LIMIT}"
             )));
         }
         Ok(())
@@ -1249,9 +932,6 @@ impl ShareValidator for DefaultShareValidator {
         self.validate_uncles(&share.header, chain_store_handle)?;
         self.validate_uncle_bodies_present(share, chain_store_handle)?;
         self.validate_block_size(share)?;
-        self.validate_transaction_count(share)?;
-        self.validate_transactions(share)?;
-        self.validate_scripts_values_and_sigops(share, chain_store_handle)?;
         Ok(())
     }
 
@@ -1268,7 +948,6 @@ impl ShareValidator for DefaultShareValidator {
         self.validate_with_pool_difficulty(&share.header, chain_store_handle)?;
         self.validate_uncles(&share.header, chain_store_handle)?;
         self.validate_block_size(share)?;
-        self.validate_transaction_count(share)?;
         Ok(())
     }
 
@@ -1351,10 +1030,6 @@ impl ShareValidator for DefaultShareValidator {
 
     /// Validation run before promotion, in sequence, as these need the chain
     /// context.
-    ///
-    /// The prevout rules that depend on which branch is confirmed are not run
-    /// here; `recheck_block_prevouts_with_overlay` runs those inside the
-    /// confirmation batch. See `validate_prevouts`.
     fn validate_with_chain_context(
         &self,
         share: &ShareBlock,
@@ -1362,77 +1037,7 @@ impl ShareValidator for DefaultShareValidator {
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(), ValidationError> {
         self.validate_timestamp(share, chain_store_handle, self.time_provider.as_ref())?;
-        self.validate_bitcoin_coinbase(share, chain_store_handle, pplns_window)?;
-        self.validate_prevouts(share, chain_store_handle)
-    }
-
-    /// Validate every input of every non-coinbase transaction in the share
-    /// block against the rules that depend only on the block itself:
-    ///
-    /// 1. No outpoint is spent by more than one input in this block.
-    /// 2. Every outpoint exists in the `Outputs` column family.
-    /// 3. Every outpoint's coinbase root is within `PAYOUT_DEPTH` of this
-    ///    block, so an output stays spendable for a full PPLNS window after
-    ///    it matures.
-    /// 4. A coinbase output is mature relative to this block's own height.
-    ///
-    /// Each answer is fixed by the block and by data stamped on the outputs
-    /// when they were stored, so a failure is a permanent verdict and the
-    /// caller marks the block Invalid.
-    ///
-    /// Two rules are deliberately absent: whether a prevout's source
-    /// transaction is on the confirmed chain, and whether the prevout is
-    /// already spent. Both are answered against whichever branch this node has
-    /// currently confirmed, and a reorg changes both answers -- a fork block
-    /// spending an output the winning branch also spent would be rejected here,
-    /// and a permanent Invalid then bars that fork from ever being adopted, no
-    /// matter how much work it accumulates. `recheck_block_prevouts_with_overlay`
-    /// asks both at confirmation time instead, where `ConfirmationOverlay`
-    /// makes the answer relative to the branch actually being adopted, and
-    /// `extend_confirmed` / `reorg_confirmed` mark the block Invalid there. This
-    /// is the same rule `validate_with_chain_context` states: these checks read
-    /// the share's own ancestry rather than assuming a confirmed ancestor window.
-    fn validate_prevouts(
-        &self,
-        share: &ShareBlock,
-        chain_store_handle: &ChainStoreHandle,
-    ) -> Result<(), ValidationError> {
-        let SpendingPrevouts { all_outpoints, .. } = extract_spending_prevouts(&share.transactions)
-            .map_err(|duplicate| ValidationError::consensus(duplicate.to_string()))?;
-        if all_outpoints.is_empty() {
-            return Ok(());
-        }
-        let parent_hash = share.header.prev_share_blockhash;
-        let block_height = chain_store_handle
-            .get_block_metadata(&parent_hash)
-            .map_err(|error| {
-                ValidationError::store_access(format!(
-                    "Failed to read validated parent {parent_hash} metadata for prevout checks: {error}"
-                ))
-            })?
-            .expected_height
-            .ok_or_else(|| {
-                ValidationError::store_access(format!(
-                    "Validated parent {parent_hash} has no expected height for prevout checks"
-                ))
-            })?
-            + 1;
-        let min_coinbase_root_height = block_height.saturating_sub(PAYOUT_DEPTH as u32);
-        match chain_store_handle
-            .check_prevouts(
-                &all_outpoints,
-                block_height,
-                min_coinbase_root_height,
-                COINBASE_MATURITY,
-            )
-            .map_err(|error| {
-                ValidationError::store_access(format!("Prevout check failed: {error}"))
-            })? {
-            PrevoutCheck::Accepted => Ok(()),
-            PrevoutCheck::Rejected(rejection) => {
-                Err(ValidationError::consensus(rejection.to_string()))
-            }
-        }
+        self.validate_bitcoin_coinbase(share, chain_store_handle, pplns_window)
     }
 }
 
@@ -1480,12 +1085,6 @@ mockall::mock! {
             time_provider: &dyn TimeProvider,
         ) -> Result<(), ValidationError>;
 
-        fn validate_prevouts(
-            &self,
-            share: &ShareBlock,
-            chain_store_handle: &ChainStoreHandle,
-        ) -> Result<(), ValidationError>;
-
         fn validate_with_chain_context(
             &self,
             share: &ShareBlock,
@@ -1516,11 +1115,9 @@ mockall::mock! {
 mod tests {
     use super::*;
     use crate::accounting::payout::sharechain_pplns::pplns_window::PPLNS_WINDOW_SHARES;
-    use crate::shares::share_block::ShareTransaction;
     use crate::shares::share_commitment::ShareCommitment;
     use crate::shares::witness_commitment::WitnessCommitment;
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership};
-    use crate::store::transaction_store::PrevoutRejection;
     use crate::store::writer::StoreError;
     use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
     use crate::stratum::work::block_template::BlockTemplate;
@@ -1528,13 +1125,13 @@ mod tests {
     use crate::test_utils::{
         TEST_COINBASE_NSECS, TestShareBlockBuilder, build_block_from_work_components,
         genesis_for_tests, load_share_headers_test_data, make_test_address,
-        setup_pool_difficulty_mocks, test_coinbase_transaction,
+        setup_pool_difficulty_mocks,
     };
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoin::pow::Work;
     use bitcoin::script::PushBytesBuf;
     use bitcoin::transaction::Version;
-    use bitcoin::{BlockHash, ScriptBuf, TxOut, WitnessMerkleNode, hashes::Hash};
+    use bitcoin::{BlockHash, ScriptBuf, WitnessMerkleNode, hashes::Hash};
     use mockall::predicate::*;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
@@ -2470,20 +2067,18 @@ mod tests {
         assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
     }
 
-    /// Below the PPLNS depth the body is still checked against the
-    /// `share_witness_root` its proof commits to: a block whose header proof
-    /// verifies but whose body carries other transactions is rejected.
+    /// Below the PPLNS depth the body check still runs: a block whose
+    /// header proof verifies but commits a non-empty share witness root is
+    /// rejected.
     #[test]
-    fn test_validate_below_pplns_depth_rejects_body_not_matching_proof_root() {
+    fn test_validate_below_pplns_depth_rejects_non_empty_share_witness_root() {
         let mut chain_store_handle = ChainStoreHandle::default();
-        let mut share_block = TestShareBlockBuilder::new()
+        let share_block = TestShareBlockBuilder::new()
             .prev_share_blockhash(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb5".to_string(),
             )
+            .share_witness_root(WitnessMerkleNode::from_byte_array([0x11; 32]))
             .build();
-        share_block
-            .transactions
-            .push(ShareTransaction(test_coinbase_transaction(1)));
 
         chain_store_handle
             .expect_has_status()
@@ -2543,20 +2138,24 @@ mod tests {
         assert!(error.to_string().contains("Invalid coinbase proof"));
     }
 
-    /// The `share_witness_root` a header's proof carries must be the root of
-    /// the block's own non-coinbase transactions.
+    /// Shares carry no transactions, so the `share_witness_root` a header's
+    /// proof carries must be the empty root. A share mined committing another
+    /// root has a proof that verifies, and is rejected by the body check.
     #[test]
-    fn test_validate_body_matches_header_rejects_root_not_matching_transactions() {
-        let mut share_block = TestShareBlockBuilder::new()
+    fn test_validate_body_matches_header_rejects_non_empty_share_witness_root() {
+        let share_block = TestShareBlockBuilder::new()
             .prev_share_blockhash(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb5".to_string(),
             )
+            .share_witness_root(WitnessMerkleNode::from_byte_array([0x11; 32]))
             .build();
         let validator = validator();
-        assert!(validator.validate_body_matches_header(&share_block).is_ok());
+        assert!(
+            validator
+                .validate_coinbase_proof(&share_block.header, &share_block.template_merkle_branches)
+                .is_ok()
+        );
 
-        share_block.header.coinbase_proof.share_witness_root =
-            WitnessMerkleNode::from_byte_array([0x11; 32]);
         let error = validator
             .validate_body_matches_header(&share_block)
             .unwrap_err();
@@ -2667,20 +2266,6 @@ mod tests {
         assert!(result.is_ok(), "Expected Ok but got: {:?}", result.err());
     }
 
-    /// Build a transaction with a large script to produce a specific serialized size.
-    fn build_large_transaction(target_size: usize) -> bitcoin::Transaction {
-        let script = ScriptBuf::from_bytes(vec![0u8; target_size]);
-        bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![TxOut {
-                value: bitcoin::Amount::ZERO,
-                script_pubkey: script,
-            }],
-        }
-    }
-
     #[test]
     fn test_validate_block_size_succeeds_for_small_block() {
         let share = TestShareBlockBuilder::new()
@@ -2691,23 +2276,9 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_validate_block_size_fails_when_exceeding_limit() {
-        let large_tx = build_large_transaction(BLOCK_TXS_SIZE_LIMIT as usize);
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(large_tx)
-            .build();
-
-        let result = validator().validate_block_size(&share);
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("exceeds limit of"));
-    }
-
-    /// The bitcoin coinbase travels and is buffered with the block, so it
-    /// counts toward the size limit. A miner can make it as large as a
-    /// message allows; uncounted, a block of small share transactions could
-    /// still pin close to `MAX_P2P_MESSAGE_SIZE` in every buffered slot.
+    /// The bitcoin coinbase travels and is buffered with the block, so it is
+    /// bounded. A miner can make it as large as a message allows; unbounded,
+    /// it could pin close to `MAX_P2P_MESSAGE_SIZE` in every buffered slot.
     #[test]
     fn test_validate_block_size_fails_when_bitcoin_coinbase_exceeds_limit() {
         let mut share = TestShareBlockBuilder::new()
@@ -2725,36 +2296,21 @@ mod tests {
 
     #[test]
     fn test_validate_block_size_succeeds_at_exactly_limit() {
-        let share = TestShareBlockBuilder::new()
+        let mut share = TestShareBlockBuilder::new()
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
             .build();
-        let base_size: usize = share
-            .transactions
-            .iter()
-            .map(|tx| tx.total_size())
-            .sum::<usize>()
-            + share.bitcoin_coinbase.total_size();
-        let remaining = BLOCK_TXS_SIZE_LIMIT as usize - base_size;
+        let limit = BLOCK_TXS_SIZE_LIMIT as usize;
+        let script_length = share.bitcoin_coinbase.output[0].script_pubkey.len();
+        let remaining = limit - share.bitcoin_coinbase.total_size();
 
-        // Use a two-pass approach: build a candidate transaction, measure its
-        // total size, then adjust the script size to hit the exact target.
-        let candidate_tx = build_large_transaction(remaining);
-        let overshoot = candidate_tx.total_size() - remaining;
-        let fill_size = remaining - overshoot;
-
-        let fill_tx = build_large_transaction(fill_size);
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(fill_tx)
-            .build();
-
-        let total_size: usize = share
-            .transactions
-            .iter()
-            .map(|tx| tx.total_size())
-            .sum::<usize>()
-            + share.bitcoin_coinbase.total_size();
-        assert_eq!(total_size, BLOCK_TXS_SIZE_LIMIT as usize);
+        // Grow the script by what remains, then take back what its longer
+        // length prefix added.
+        share.bitcoin_coinbase.output[0].script_pubkey =
+            ScriptBuf::from_bytes(vec![0u8; script_length + remaining]);
+        let overshoot = share.bitcoin_coinbase.total_size() - limit;
+        share.bitcoin_coinbase.output[0].script_pubkey =
+            ScriptBuf::from_bytes(vec![0u8; script_length + remaining - overshoot]);
+        assert_eq!(share.bitcoin_coinbase.total_size(), limit);
 
         let result = validator().validate_block_size(&share);
         assert!(result.is_ok());
@@ -2768,52 +2324,6 @@ mod tests {
 
         let result = validator().validate_body_matches_header(&share);
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_succeeds_with_share_transactions() {
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(build_large_transaction(100))
-            .build();
-
-        let result = validator().validate_body_matches_header(&share);
-        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_fails_when_transaction_removed() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(build_large_transaction(100))
-            .build();
-
-        // Remove the last transaction so the witness root diverges from the header's
-        share.transactions.pop();
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(error.to_string().contains("witness root"));
-    }
-
-    /// A transaction's witness is bound by the header: a copy of the block
-    /// with an altered witness, the same txids, does not match.
-    #[test]
-    fn test_validate_body_matches_header_fails_when_witness_altered() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(test_coinbase_transaction(1))
-            .build();
-        let txid_before = share.transactions[1].compute_txid();
-
-        share.transactions[1].0.input[0].witness.push([0x42u8; 4]);
-
-        assert_eq!(share.transactions[1].compute_txid(), txid_before);
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(error.to_string().contains("witness root"));
     }
 
     /// The bitcoin coinbase is not in the block hash, so a copy of the block
@@ -2862,1035 +2372,6 @@ mod tests {
             error.to_string().contains("witness"),
             "unexpected error: {error}"
         );
-    }
-
-    /// A merkle tree pairs the last node of an odd level with itself, so
-    /// repeating the last transaction leaves the witness root unchanged
-    /// (CVE-2012-2459). Such a copy must be rejected at the gate: stored, it
-    /// would fail transaction validation and mark the real block Invalid.
-    #[test]
-    fn test_validate_body_matches_header_fails_when_last_transaction_repeated() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(test_coinbase_transaction(1))
-            .add_transaction(test_coinbase_transaction(2))
-            .build();
-        let root_before = compute_witness_root(&share.transactions[1..]);
-
-        let last = share.transactions.last().unwrap().clone();
-        share.transactions.push(last);
-
-        assert_eq!(compute_witness_root(&share.transactions[1..]), root_before);
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(
-            error.to_string().contains("more than once"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_fails_without_transactions() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share.transactions.clear();
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(error.to_string().contains("no transactions"));
-    }
-
-    #[test]
-    fn test_validate_transaction_count_succeeds_for_small_block() {
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        let result = validator().validate_transaction_count(&share);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_transaction_count_succeeds_at_exactly_limit() {
-        let mut builder = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202");
-
-        // Builder already includes 1 coinbase tx, so add TXS_COUNT_LIMIT - 1 more
-        for _ in 0..(TXS_COUNT_LIMIT - 1) {
-            builder = builder.add_transaction(build_large_transaction(10));
-        }
-        let share = builder.build();
-
-        assert_eq!(share.transactions.len() as u32, TXS_COUNT_LIMIT);
-        let result = validator().validate_transaction_count(&share);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_transaction_count_fails_when_exceeding_limit() {
-        let mut builder = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202");
-
-        // Builder already includes 1 coinbase tx, so add TXS_COUNT_LIMIT more to exceed
-        for _ in 0..TXS_COUNT_LIMIT {
-            builder = builder.add_transaction(build_large_transaction(10));
-        }
-        let share = builder.build();
-
-        assert!(share.transactions.len() as u32 > TXS_COUNT_LIMIT);
-        let error = validator().validate_transaction_count(&share).unwrap_err();
-        assert!(error.to_string().contains("exceeds limit of"));
-    }
-
-    #[test]
-    fn test_validate_transactions_succeeds_for_valid_block() {
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        let result = validator().validate_transactions(&share);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_empty_outputs() {
-        let empty_output_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn::default()],
-            output: Vec::new(),
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share.transactions.push(ShareTransaction(empty_output_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(error.to_string().contains("has no outputs"));
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_empty_inputs_non_coinbase() {
-        let no_input_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share.transactions.push(ShareTransaction(no_input_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(error.to_string().contains("has no inputs"));
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_duplicate_inputs() {
-        let outpoint = bitcoin::OutPoint {
-            txid: bitcoin::Txid::all_zeros(),
-            vout: 0,
-        };
-        let duplicate_input_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![
-                bitcoin::TxIn {
-                    previous_output: outpoint,
-                    ..Default::default()
-                },
-                bitcoin::TxIn {
-                    previous_output: outpoint,
-                    ..Default::default()
-                },
-            ],
-            output: vec![TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share
-            .transactions
-            .push(ShareTransaction(duplicate_input_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(error.to_string().contains("has duplicate input"));
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_output_exceeding_max_money() {
-        let over_max_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn::default()],
-            output: vec![TxOut {
-                value: bitcoin::Amount::MAX_MONEY + bitcoin::Amount::from_sat(1),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share.transactions.push(ShareTransaction(over_max_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(error.to_string().contains("output value"));
-        assert!(error.to_string().contains("exceeds maximum"));
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_total_output_overflow() {
-        let near_max = bitcoin::Amount::MAX_MONEY;
-        let overflow_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn::default()],
-            output: vec![
-                TxOut {
-                    value: near_max,
-                    script_pubkey: ScriptBuf::new(),
-                },
-                TxOut {
-                    value: bitcoin::Amount::from_sat(1),
-                    script_pubkey: ScriptBuf::new(),
-                },
-            ],
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share.transactions.push(ShareTransaction(overflow_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(
-            error.to_string().contains("exceeds maximum") || error.to_string().contains("overflow")
-        );
-    }
-
-    #[test]
-    fn test_validate_transactions_fails_for_duplicate_transactions() {
-        let duplicate_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn::default()],
-            output: vec![TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        share
-            .transactions
-            .push(ShareTransaction(duplicate_tx.clone()));
-        share.transactions.push(ShareTransaction(duplicate_tx));
-
-        let error = validator().validate_transactions(&share).unwrap_err();
-        assert!(error.to_string().contains("Duplicate transaction"));
-    }
-
-    #[test]
-    fn test_validate_scripts_succeeds_for_coinbase_only() {
-        let chain_store_handle = ChainStoreHandle::default();
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        let result = validator().validate_scripts_values_and_sigops(&share, &chain_store_handle);
-        assert!(
-            result.is_ok(),
-            "Coinbase-only block should pass script validation"
-        );
-    }
-
-    /// Build a spending transaction that uses OP_TRUE as redeem script via P2SH.
-    ///
-    /// The scriptPubKey is P2SH `hash160 OP_TRUE equal`, and the scriptSig pushes
-    /// the OP_TRUE redeem script. This creates a valid spend without needing
-    /// real signatures.
-    fn build_p2sh_op_true_spent_output_and_spending_tx() -> (bitcoin::TxOut, bitcoin::Transaction) {
-        // Redeem script: OP_TRUE (0x51)
-        let redeem_script = bitcoin::Script::builder()
-            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_1)
-            .into_script();
-
-        // P2SH scriptPubKey: OP_HASH160 <hash(redeem_script)> OP_EQUAL
-        let script_pubkey = redeem_script.to_p2sh();
-
-        let spent_output = bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_000),
-            script_pubkey,
-        };
-
-        // scriptSig pushes the redeem script.
-        // Build the push manually: <length> <redeem_script_bytes>
-        let mut script_sig_bytes = Vec::with_capacity(1 + redeem_script.len());
-        script_sig_bytes.push(redeem_script.len() as u8);
-        script_sig_bytes.extend_from_slice(redeem_script.as_bytes());
-        let script_sig = ScriptBuf::from(script_sig_bytes);
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig,
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        (spent_output, spending_tx)
-    }
-
-    #[test]
-    fn test_validate_scripts_succeeds_for_valid_p2sh_script() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        let (spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-
-        let spent_output_clone = spent_output.clone();
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(move |_tx| Ok(vec![(0, spent_output_clone.clone())]));
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let result = validator().validate_scripts_values_and_sigops(&share, &chain_store_handle);
-        assert!(
-            result.is_ok(),
-            "Valid P2SH OP_TRUE spend should pass: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    fn test_validate_scripts_fails_for_invalid_script() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        // Build a spent output with P2SH wrapping OP_TRUE
-        let redeem_script = bitcoin::Script::builder()
-            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_1)
-            .into_script();
-        let script_pubkey = redeem_script.to_p2sh();
-
-        let spent_output = bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_000),
-            script_pubkey,
-        };
-
-        // Spending tx with EMPTY scriptSig -- does not push the redeem script
-        let invalid_spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let spent_output_clone = spent_output.clone();
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(move |_tx| Ok(vec![(0, spent_output_clone.clone())]));
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(invalid_spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Script verification failed"),
-            "Expected script verification failure, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_scripts_fails_for_missing_utxo() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(|_tx| Err(StoreError::NotFound("Output not found".to_string())));
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to look up spent outputs"),
-            "Expected UTXO lookup failure, got: {error}"
-        );
-        assert_eq!(
-            error.kind(),
-            FailureKind::Consensus,
-            "A prevout absent from the Outputs CF is a fact about the block"
-        );
-    }
-
-    /// A RocksDB read failure says nothing about the block, so it must not
-    /// mark it Invalid. Consensus here would let one transient disk fault
-    /// permanently fork this node off a valid chain.
-    #[test]
-    fn test_validate_scripts_store_read_failure_is_store_access() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(|_tx| {
-                Err(StoreError::Database(
-                    "IO error: No space left on device".to_string(),
-                ))
-            });
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            FailureKind::StoreAccess,
-            "A RocksDB failure must never mark the block Invalid, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_succeeds_for_coinbase_only() {
-        // No non-coinbase inputs means no outpoints to check, so the store is
-        // never read. Every expectation is left unset: any call would panic.
-        let chain_store_handle = ChainStoreHandle::default();
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_prevouts_missing_output_is_a_consensus_failure() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        let (_spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-        let missing = spending_tx.input[0].previous_output;
-
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-        chain_store_handle.expect_check_prevouts().returning(
-            move |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Ok(PrevoutCheck::Rejected(PrevoutRejection::MissingOutput(
-                    missing,
-                )))
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        // A peer block spending an output this node does not have is invalid,
-        // not a local fault: StoreAccess here would stop the node.
-        assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(
-            error.to_string().contains("Output not found"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_expired_coinbase_root_is_a_consensus_failure() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        let (_spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-        let outpoint = spending_tx.input[0].previous_output;
-
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-        chain_store_handle.expect_check_prevouts().returning(
-            move |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Ok(PrevoutCheck::Rejected(
-                    PrevoutRejection::CoinbaseRootTooOld {
-                        outpoint,
-                        coinbase_root_height: 1,
-                        minimum_height: 50,
-                    },
-                ))
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(
-            error.to_string().contains("coinbase_root_height"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_store_read_failure_is_store_access() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        let (_spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-        chain_store_handle.expect_check_prevouts().returning(
-            |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Err(StoreError::Database("rocksdb read failed".to_string()))
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert_eq!(error.kind(), FailureKind::StoreAccess);
-    }
-
-    #[test]
-    fn test_validate_prevouts_exist_succeeds_when_confirmed_present_and_unspent() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        let (_spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-        chain_store_handle.expect_check_prevouts().returning(
-            |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Ok(PrevoutCheck::Accepted)
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
-    }
-
-    #[test]
-    fn test_validate_prevouts_exist_fails_when_prevout_missing() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        let (_spent_output, spending_tx) = build_p2sh_op_true_spent_output_and_spending_tx();
-
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-        chain_store_handle.expect_check_prevouts().returning(
-            |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Err(StoreError::NotFound("Output not found".to_string()))
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Prevout check failed"),
-            "got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_exist_skips_in_block_source_tx() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-
-        let producing_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-        let producing_txid = producing_tx.compute_txid();
-
-        let in_block_spender = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: producing_txid,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        // The confirmation check sees only the producing tx's external
-        // prevout (Txid::all_zeros) — the in-block source txid is
-        // exempt. The existence and spent checks see *both* outpoints
-        // because in-block prevouts must still be checked against the
-        // Outputs CF (and harmlessly probed in SpendsIndex).
-        let producing_txid_for_check = producing_txid;
-        chain_store_handle
-            .expect_check_prevouts()
-            .withf(
-                move |outpoints,
-                      _spending_height,
-                      _min_coinbase_root_height,
-                      _coinbase_maturity| {
-                    outpoints.len() == 2
-                        && outpoints
-                            .iter()
-                            .any(|outpoint| outpoint.txid == bitcoin::Txid::all_zeros())
-                        && outpoints
-                            .iter()
-                            .any(|outpoint| outpoint.txid == producing_txid_for_check)
-                },
-            )
-            .returning(
-                |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                    Ok(PrevoutCheck::Accepted)
-                },
-            );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(producing_tx)
-            .add_transaction(in_block_spender)
-            .build();
-
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
-    }
-
-    #[test]
-    fn test_validate_prevouts_fails_when_in_block_spend_references_missing_vout() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-
-        let producing_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            // producer has only one output (vout 0).
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(50_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-        let producing_txid = producing_tx.compute_txid();
-
-        // spender references vout 5 — does not exist.
-        let in_block_spender = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: producing_txid,
-                    vout: 5,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(49_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        // Confirmation check passes for the external prevout.
-        // Existence check fails because the in-block spender references
-        // a non-existent vout.
-        chain_store_handle.expect_check_prevouts().returning(
-            |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Err(StoreError::NotFound("Output not found".to_string()))
-            },
-        );
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(producing_tx)
-            .add_transaction(in_block_spender)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Prevout check failed"),
-            "got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_fails_when_two_inputs_spend_same_prevout() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-
-        let shared_prevout = bitcoin::OutPoint {
-            txid: bitcoin::Txid::all_zeros(),
-            vout: 0,
-        };
-
-        let spender_a = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: shared_prevout,
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-        let spender_b = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: shared_prevout,
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(20_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        // No store mocks set: the duplicate-prevout check rejects the
-        // share before any chain_store_handle method is called.
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spender_a)
-            .add_transaction(spender_b)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Duplicate prevout"),
-            "got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_prevouts_rejects_immature_coinbase_spend() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-
-        let coinbase_outpoint = bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0);
-        chain_store_handle.expect_check_prevouts().returning(
-            move |_outpoints, spending_height, _min_coinbase_root_height, coinbase_maturity| {
-                Ok(PrevoutCheck::Rejected(PrevoutRejection::ImmatureCoinbase {
-                    outpoint: coinbase_outpoint,
-                    coinbase_root_height: 1,
-                    spending_height,
-                    required_depth: coinbase_maturity,
-                }))
-            },
-        );
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_prevouts(&share, &chain_store_handle)
-            .unwrap_err();
-        assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(error.to_string().contains("is not mature"), "got: {error}");
-    }
-
-    #[test]
-    fn test_validate_prevouts_accepts_mature_coinbase_spend() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(|_| Ok(metadata_at_height(99)));
-
-        chain_store_handle.expect_check_prevouts().returning(
-            |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                Ok(PrevoutCheck::Accepted)
-            },
-        );
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_prevouts_uses_block_own_height_for_maturity() {
-        // The maturity reference must be the spending block's OWN height
-        // (parent height + 1), not the confirmed tip, so the check is
-        // deterministic across nodes and stable across reorgs. The `withf`
-        // guard makes the mock match only that exact spending height; any
-        // other value would leave the call unmatched and panic.
-        let parent_height = 50u32;
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(move |_| Ok(metadata_at_height(parent_height)));
-        chain_store_handle
-            .expect_check_prevouts()
-            .withf(
-                move |_outpoints, spending_height, _min_root, coinbase_maturity| {
-                    *spending_height == parent_height + 1 && *coinbase_maturity == COINBASE_MATURITY
-                },
-            )
-            .returning(
-                |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                    Ok(PrevoutCheck::Accepted)
-                },
-            );
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok(), "got: {result:?}");
-    }
-
-    #[test]
-    fn test_validate_prevouts_expires_coinbase_roots_below_payout_depth() {
-        // An output stays spendable for a full PPLNS window after it matures,
-        // so the oldest allowed coinbase root is the spending height less
-        // `PAYOUT_DEPTH`. The `withf` guard makes the mock match only that
-        // exact minimum; any other value leaves the call unmatched and panics.
-        let parent_height = 200_000u32;
-        let spending_height = parent_height + 1;
-        let mut chain_store_handle = ChainStoreHandle::default();
-        chain_store_handle
-            .expect_get_block_metadata()
-            .returning(move |_| Ok(metadata_at_height(parent_height)));
-        chain_store_handle
-            .expect_check_prevouts()
-            .withf(
-                move |_outpoints,
-                      _spending_height,
-                      min_coinbase_root_height,
-                      _coinbase_maturity| {
-                    *min_coinbase_root_height == spending_height - PAYOUT_DEPTH as u32
-                },
-            )
-            .returning(
-                |_outpoints, _spending_height, _min_coinbase_root_height, _coinbase_maturity| {
-                    Ok(PrevoutCheck::Accepted)
-                },
-            );
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let result = validator().validate_prevouts(&share, &chain_store_handle);
-        assert!(result.is_ok(), "got: {result:?}");
     }
 
     #[test]
@@ -4709,301 +3190,6 @@ mod tests {
         let result = validator().validate_header_minimum_difficulty(&header);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Too many uncles"),);
-    }
-
-    #[test]
-    fn test_validate_input_output_values_fails_when_outputs_exceed_inputs() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        let redeem_script = bitcoin::Script::builder()
-            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_1)
-            .into_script();
-        let mut script_sig_bytes = Vec::with_capacity(1 + redeem_script.len());
-        script_sig_bytes.push(redeem_script.len() as u8);
-        script_sig_bytes.extend_from_slice(redeem_script.as_bytes());
-        let script_sig = ScriptBuf::from(script_sig_bytes);
-
-        let spent_output = bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_000),
-            script_pubkey: redeem_script.to_p2sh(),
-        };
-
-        // Output (100_000) exceeds the input (50_000)
-        let overspending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig,
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let spent_output_clone = spent_output.clone();
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(move |_tx| Ok(vec![(0, spent_output_clone.clone())]));
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(overspending_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("outputs") && error.to_string().contains("exceed inputs"),
-            "Expected output-exceeds-input error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_input_output_values_fails_when_total_input_exceeds_max_money() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        let redeem_script = bitcoin::Script::builder()
-            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_1)
-            .into_script();
-        let mut script_sig_bytes = Vec::with_capacity(1 + redeem_script.len());
-        script_sig_bytes.push(redeem_script.len() as u8);
-        script_sig_bytes.extend_from_slice(redeem_script.as_bytes());
-        let script_sig = ScriptBuf::from(script_sig_bytes);
-
-        // Two inputs each worth MAX_MONEY, so total input exceeds MAX_MONEY
-        let prevout_value = Amount::MAX_MONEY;
-        let spent_output_a = bitcoin::TxOut {
-            value: prevout_value,
-            script_pubkey: redeem_script.to_p2sh(),
-        };
-        let spent_output_b = bitcoin::TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: redeem_script.to_p2sh(),
-        };
-
-        let spending_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![
-                bitcoin::TxIn {
-                    previous_output: bitcoin::OutPoint {
-                        txid: bitcoin::Txid::all_zeros(),
-                        vout: 0,
-                    },
-                    script_sig: script_sig.clone(),
-                    sequence: bitcoin::Sequence::MAX,
-                    witness: bitcoin::Witness::new(),
-                },
-                bitcoin::TxIn {
-                    previous_output: bitcoin::OutPoint {
-                        txid: bitcoin::Txid::all_zeros(),
-                        vout: 1,
-                    },
-                    script_sig,
-                    sequence: bitcoin::Sequence::MAX,
-                    witness: bitcoin::Witness::new(),
-                },
-            ],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-
-        let spent_output_a_clone = spent_output_a.clone();
-        let spent_output_b_clone = spent_output_b.clone();
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(move |_tx| {
-                Ok(vec![
-                    (0, spent_output_a_clone.clone()),
-                    (1, spent_output_b_clone.clone()),
-                ])
-            });
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(spending_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("total input value")
-                && error.to_string().contains("exceeds maximum"),
-            "Expected MAX_MONEY input error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_sigop_cost_fails_when_exceeding_limit() {
-        let mut chain_store_handle = ChainStoreHandle::default();
-
-        // Build a non-coinbase transaction whose outputs contain enough
-        // OP_CHECKSIG opcodes to exceed MAX_BLOCK_SIGOPS_COST.
-        // Each OP_CHECKSIG in an output scriptPubKey costs 4 sigop units
-        // (legacy weight). MAX_BLOCK_SIGOPS_COST = 80_000, so
-        // 20_001 OP_CHECKSIGs = 80_004 cost.
-        let sigop_count = (MAX_BLOCK_SIGOPS_COST / 4) + 1;
-        let mut script_bytes = Vec::with_capacity(sigop_count);
-        for _ in 0..sigop_count {
-            script_bytes.push(bitcoin::opcodes::all::OP_CHECKSIG.to_u8());
-        }
-        let heavy_script = ScriptBuf::from(script_bytes);
-
-        // Use P2SH OP_TRUE so script validation passes; the heavy sigops
-        // are in the output scriptPubKey, not the spending script.
-        let redeem_script = bitcoin::Script::builder()
-            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_1)
-            .into_script();
-        let mut script_sig_bytes = Vec::with_capacity(1 + redeem_script.len());
-        script_sig_bytes.push(redeem_script.len() as u8);
-        script_sig_bytes.extend_from_slice(redeem_script.as_bytes());
-        let script_sig = ScriptBuf::from(script_sig_bytes);
-
-        let spent_output = bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(5_000_000_000),
-            script_pubkey: redeem_script.to_p2sh(),
-        };
-
-        let heavy_tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::all_zeros(),
-                    vout: 0,
-                },
-                script_sig,
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(4_999_000_000),
-                script_pubkey: heavy_script,
-            }],
-        };
-
-        let spent_output_clone = spent_output.clone();
-        chain_store_handle
-            .expect_get_all_prevouts()
-            .returning(move |_tx| Ok(vec![(0, spent_output_clone.clone())]));
-
-        let share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .add_transaction(heavy_tx)
-            .build();
-
-        let error = validator()
-            .validate_scripts_values_and_sigops(&share, &chain_store_handle)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("sigop cost")
-                && error.to_string().contains("exceeds maximum"),
-            "Expected sigop cost exceeded error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_rejects_share_coinbase_with_tampered_commitment() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        // Flip a byte inside the 32-byte commitment hash (after the 6-byte header).
-        let mut script_bytes = share.transactions[0].output[1]
-            .script_pubkey
-            .as_bytes()
-            .to_vec();
-        script_bytes[10] ^= 0xFF;
-        share.transactions[0].0.output[1].script_pubkey = ScriptBuf::from(script_bytes);
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("coinbase this share's header implies"),
-            "Expected share coinbase mismatch, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_rejects_share_coinbase_with_bad_bip141_header() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        // Corrupt the BIP141 magic bytes in the commitment output.
-        let mut script_bytes = share.transactions[0].output[1]
-            .script_pubkey
-            .as_bytes()
-            .to_vec();
-        script_bytes[2] = 0x00;
-        share.transactions[0].0.output[1].script_pubkey = ScriptBuf::from(script_bytes);
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("coinbase this share's header implies"),
-            "Expected share coinbase mismatch, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_rejects_share_coinbase_with_bad_reserved_value() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        // Replace the 32-byte reserved value with a 16-byte value.
-        let mut witness = bitcoin::Witness::new();
-        witness.push([0u8; 16]);
-        share.transactions[0].0.input[0].witness = witness;
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("coinbase this share's header implies"),
-            "Expected share coinbase mismatch, got: {error}"
-        );
-    }
-
-    #[test]
-    fn test_validate_body_matches_header_rejects_share_coinbase_with_non_zero_commitment_value() {
-        let mut share = TestShareBlockBuilder::new()
-            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
-            .build();
-
-        // Set a non-zero value on the commitment output (BIP141 requires
-        // zero value so miners cannot burn funds into an unspendable output).
-        share.transactions[0].0.output[1].value = bitcoin::Amount::from_sat(1);
-
-        let error = validator()
-            .validate_body_matches_header(&share)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("coinbase this share's header implies"),
-            "Expected share coinbase mismatch, got: {error}"
-        );
     }
 
     #[test]

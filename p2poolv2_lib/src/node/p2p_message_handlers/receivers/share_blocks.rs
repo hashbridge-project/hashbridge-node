@@ -90,10 +90,10 @@ pub async fn handle_share_block(
         return Err(format!("Oversized share block: {validation_error}").into());
     }
 
-    // Tie the transactions to the hash the block is buffered and stored under.
+    // Tie the body to the hash the block is buffered and stored under.
     // The block's identity is its header hash, so without this a peer can
-    // attach unrelated transactions -- including to a block we asked for by
-    // hash -- and have them buffered and stored. Runs after the size check so
+    // attach an unrelated bitcoin coinbase -- including to a block we asked
+    // for by hash -- and have it buffered and stored. Runs after the size check so
     // the work is bounded, and reads nothing but the block itself. A failure
     // is a bad copy of the block, never stored, so the hash stays fetchable.
     if let Err(validation_error) = share_validator.validate_body_matches_header(&share_block) {

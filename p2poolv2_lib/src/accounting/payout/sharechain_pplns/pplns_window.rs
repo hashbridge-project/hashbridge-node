@@ -30,9 +30,8 @@ use tracing::debug;
 /// A share count, not a difficulty target or a time span. At the 10 s share
 /// target that is 6 * 60 * 24 * 14 = 120,960 shares, about two weeks.
 ///
-/// The cache, its eviction buffer, `PRUNE_DEPTH`, the PPLNS zone and the
-/// prevout depth are all sized by it, together with `COINBASE_MATURITY`
-/// through `PAYOUT_DEPTH`.
+/// The cache, its eviction buffer, `PRUNE_DEPTH` and the PPLNS zone are all
+/// sized by it, together with `COINBASE_MATURITY` through `PAYOUT_DEPTH`.
 ///
 /// The sim build uses 80 shares instead, with the other sim depths below, so
 /// a fast sim chain reaches the prune depth and prunes often.
@@ -41,11 +40,12 @@ pub const PPLNS_WINDOW_SHARES: usize = 120960;
 #[cfg(feature = "sim")]
 pub const PPLNS_WINDOW_SHARES: usize = 80;
 
-/// Coinbase outputs cannot be spent until the containing block is this
-/// many blocks deep. 70% of blocks-per-day at 10s block time (0.70 * 86400 / 10).
+/// The payout maturity depth: a share is paid by a found block only once it
+/// is this many shares deep. 70% of blocks-per-day at 10s block time
+/// (0.70 * 86400 / 10).
 ///
-/// A share is paid by a found block only at the same depth, except that the
-/// first `COINBASE_MATURITY` shares of the chain are always mature for payout.
+/// The first `COINBASE_MATURITY` shares of the chain are always mature for
+/// payout.
 ///
 /// The sim build uses 20 shares, so a short run reaches the payout maturity
 /// skip.
@@ -57,8 +57,7 @@ pub const COINBASE_MATURITY: usize = 20;
 /// Shares from a paying share down to the oldest share it can pay: the
 /// coinbase maturity depth plus the PPLNS window.
 ///
-/// Sizes the full-validation zone, the expiry of share chain outputs, and,
-/// doubled, `PRUNE_DEPTH`.
+/// Sizes the full-validation zone and, doubled, `PRUNE_DEPTH`.
 pub const PAYOUT_DEPTH: usize = COINBASE_MATURITY + PPLNS_WINDOW_SHARES;
 
 /// Divisor for the retained eviction buffer beyond the window: the cache
@@ -300,8 +299,8 @@ impl PplnsWindow {
     /// share -- the share whose parent is `start_hash` -- and then pays the
     /// next `max_window_shares` shares, each weighted by its difficulty;
     /// bitcoin difficulty plays no part. A share at height `h` is mature for a
-    /// paying share at height `p` when `p - h >= maturity_skip`, the same
-    /// depth spending a coinbase needs, or when `h < maturity_skip`: the first
+    /// paying share at height `p` when `p - h >= maturity_skip`, or when
+    /// `h < maturity_skip`: the first
     /// `maturity_skip` shares are always mature for payout, so a young chain
     /// pays its shares instead of nothing (see `immature_share_count`).
     ///

@@ -25,7 +25,7 @@ pub struct ShareLookupQuery {
     pub hash: Option<String>,
     /// Height to look up shares at.
     pub height: Option<u32>,
-    /// Include full transaction list in the response.
+    /// Include the body: the txid of the bitcoin coinbase the share carries.
     pub full: Option<bool>,
 }
 
@@ -62,8 +62,8 @@ pub struct ShareLookupOutput {
     pub bitcoin_header: BitcoinHeaderOutput,
     pub template_merkle_branches_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub transactions: Option<Vec<String>>,
-    /// The body was pruned, so a full lookup has no transactions. Only
+    pub bitcoin_coinbase_txid: Option<String>,
+    /// The body was pruned, so a full lookup has no bitcoin coinbase. Only
     /// serialized when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pruned: bool,
@@ -126,16 +126,12 @@ fn build_share_output(
         .len();
 
     let below_prune_height = height.is_some_and(|height| height < prune_height);
-    let (transaction_ids, pruned) = if full {
+    let (bitcoin_coinbase_txid, pruned) = if full {
         match chain_store_handle.get_share(blockhash) {
-            Some(share_block) => {
-                let txids: Vec<String> = share_block
-                    .transactions
-                    .iter()
-                    .map(|transaction| transaction.compute_txid().to_string())
-                    .collect();
-                (Some(txids), false)
-            }
+            Some(share_block) => (
+                Some(share_block.bitcoin_coinbase.compute_txid().to_string()),
+                false,
+            ),
             None if below_prune_height => (None, true),
             None => {
                 return Err(ApiError::NotFound(format!(
@@ -166,7 +162,7 @@ fn build_share_output(
         time: format_timestamp(share_header.time as u64),
         bitcoin_header: bitcoin_header_output,
         template_merkle_branches_count,
-        transactions: transaction_ids,
+        bitcoin_coinbase_txid,
         pruned,
     })
 }
@@ -465,7 +461,7 @@ mod tests {
         .unwrap();
 
         assert!(output.pruned);
-        assert!(output.transactions.is_none());
+        assert!(output.bitcoin_coinbase_txid.is_none());
         assert_eq!(output.height, Some(1));
     }
 
@@ -489,7 +485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_full_lookup_of_kept_share_lists_transactions_and_is_not_pruned() {
+    async fn test_full_lookup_of_kept_share_gives_bitcoin_coinbase_txid_and_is_not_pruned() {
         let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
         let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
@@ -505,8 +501,8 @@ mod tests {
 
         assert!(!output.pruned);
         assert_eq!(
-            output.transactions.unwrap().len(),
-            blocks[3].transactions.len()
+            output.bitcoin_coinbase_txid,
+            Some(blocks[3].bitcoin_coinbase.compute_txid().to_string())
         );
     }
 }

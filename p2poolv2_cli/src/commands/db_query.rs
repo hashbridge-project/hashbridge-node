@@ -556,7 +556,7 @@ struct ShareLookupOutput {
     bitcoin_header: BitcoinHeaderOutput,
     template_merkle_branches_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    transactions: Option<Vec<String>>,
+    bitcoin_coinbase_txid: Option<String>,
 }
 
 fn build_share_output(
@@ -603,18 +603,12 @@ fn build_share_output(
         .unwrap_or_default()
         .len();
 
-    let transaction_ids = if full {
+    let bitcoin_coinbase_txid = if full {
         let share_block = store
             .get_share(blockhash)
             .ok_or_else(|| format!("Full share not found for blockhash {blockhash}"))?;
 
-        Some(
-            share_block
-                .transactions
-                .iter()
-                .map(|tx| tx.compute_txid().to_string())
-                .collect(),
-        )
+        Some(share_block.bitcoin_coinbase.compute_txid().to_string())
     } else {
         None
     };
@@ -637,7 +631,7 @@ fn build_share_output(
         time: format_timestamp(share_header.time as u64),
         bitcoin_header: bitcoin_header_output,
         template_merkle_branches_count,
-        transactions: transaction_ids,
+        bitcoin_coinbase_txid,
     })
 }
 

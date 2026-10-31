@@ -191,17 +191,12 @@ Bitcoin addresses must also be rejected, including
 - `ShareHeader.miner_address` (`shares/share_block/mod.rs`), stored as
   the witness program the address encodes and consensus encoded by
   `witness_program_codec` immediately after `miner_bitcoin_address`.
-- The share coinbase pays it: `build_sharechain_coinbase_for_witness_root`
-  (`shares/transactions/coinbase.rs`) puts
-  `miner_address.script_pubkey()` in output 0, valued at one share.
-- Validation enforces it: `validate_body_matches_header`
-  (`shares/validation/mod.rs`) rejects a block whose share coinbase is not
-  the one its header implies, payee included.
 - `ShareCommitment::hash()` (`shares/share_commitment.rs`) digests
-  `miner_address` directly, beside `share_witness_root`, the witness root
-  of the share's other transactions. The share coinbase carries the weak
-  block hash, so it cannot be in the commitment; with the payee and the
-  witness root bound, it follows from the header.
+  `miner_address` directly, beside `share_witness_root`, which is always
+  the empty root.
+- Shares no longer carry transactions of their own, so no share coinbase
+  pays `miner_address`; the rest of this document describes the design it
+  was chosen for.
 
 ## Obtaining an address
 

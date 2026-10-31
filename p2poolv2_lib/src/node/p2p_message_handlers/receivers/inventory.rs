@@ -48,12 +48,6 @@ pub async fn handle_inventory<C: Send + Sync>(
             request_headers_for_missing_blocks(&blockhashes, peer, chain_store_handle, swarm_tx)
                 .await?;
         }
-        InventoryMessage::TransactionHashes(transaction_hashes) => {
-            debug!(
-                "Received transaction hashes inventory: {:?}",
-                transaction_hashes
-            );
-        }
     }
 
     Ok(())
@@ -204,44 +198,6 @@ mod tests {
         assert!(
             swarm_rx.try_recv().is_err(),
             "No additional messages should be sent when no blocks are missing"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_handle_inventory_transaction_hashes_sends_ack() {
-        let chain_store_handle = ChainStoreHandle::default();
-        let peer_id = libp2p::PeerId::random();
-
-        let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<u32>>(10);
-        let response_channel = 4u32;
-
-        let tx_hashes = vec![
-            "0000000000000000000000000000000000000000000000000000000000000001"
-                .parse()
-                .unwrap(),
-        ];
-        let inventory =
-            InventoryMessage::TransactionHashes(crate::shares::share_block::Txids(tx_hashes));
-        let result = handle_inventory(
-            inventory,
-            peer_id,
-            chain_store_handle,
-            response_channel,
-            swarm_tx,
-        )
-        .await;
-
-        assert!(result.is_ok());
-
-        let ack_message = swarm_rx.recv().await.unwrap();
-        match ack_message {
-            SwarmSend::Response(_, Message::Ack) => {}
-            _ => panic!("Expected SwarmSend::Response with Ack"),
-        }
-
-        assert!(
-            swarm_rx.try_recv().is_err(),
-            "No additional messages should be sent for transaction inventory"
         );
     }
 }

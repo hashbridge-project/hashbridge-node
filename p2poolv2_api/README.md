@@ -114,7 +114,7 @@ Look up a single share by blockhash or by height.
 |-----------|-----------|--------------------------------------------------|
 | `hash`    | `string`  | Full blockhash of the share                      |
 | `height`  | `number`  | Height to look up (returns all shares at height) |
-| `full`    | `boolean` | Include full transaction list (default false)     |
+| `full`    | `boolean` | Include the bitcoin coinbase txid (default false) |
 
 **Response:** JSON array of share detail objects. Each object includes:
 
@@ -131,14 +131,15 @@ Look up a single share by blockhash or by height.
 | `time`                      | `string`        | Human-readable timestamp                  |
 | `bitcoin_header`            | `object`        | Embedded Bitcoin block header             |
 | `template_merkle_branches_count` | `number`   | Depth of the template merkle branch path  |
-| `transactions`              | `array\|null`   | Transaction IDs (only when `full=true`)   |
+| `bitcoin_coinbase_txid`     | `string\|null`  | Bitcoin coinbase txid (only when `full=true`) |
+| `pruned`                    | `boolean`       | Body pruned (only present when true)      |
 
 ### GET /share_headers
 
 Returns raw share headers for a confirmed height range, ordered
 ascending by height. Unlike `/shares`, this returns the raw
-`ShareHeader` structure and can optionally include share block
-transactions.
+`ShareHeader` structure and can optionally include each share's
+template merkle branches.
 
 **Query parameters:**
 
@@ -146,7 +147,7 @@ transactions.
 |----------------------------|-----------|------------|-------------------------------------------------------|
 | `to`                       | `number`  | chain tip  | Height to query up to (inclusive)                      |
 | `num`                      | `number`  | 10         | Number of headers going back from `to` (max 100)      |
-| `share_block_transactions` | `boolean` | false      | Include share block transactions in the response       |
+| `template_merkle_branches` | `boolean` | false      | Include template merkle branches in the response       |
 
 **Response fields:**
 
@@ -157,8 +158,8 @@ transactions.
 | `headers`     | `array`  | List of share header entry objects    |
 
 Each header entry contains the flattened `ShareHeader` fields and an
-optional `transactions` array (present only when
-`share_block_transactions=true`).
+optional `template_merkle_branches` array (present only when
+`template_merkle_branches=true`).
 
 ### GET /peers
 
@@ -278,7 +279,7 @@ Available CLI commands:
 | Command         | API Endpoint      | Description                                     |
 |-----------------|-------------------|-------------------------------------------------|
 | `info`          | `/chain_info`     | Display chain state information                 |
-| `shares`        | `/share_headers`  | Dump share headers (optionally with transactions)|
+| `shares`        | `/share_headers`  | Dump share headers                              |
 | `candidates`    | `/candidates`     | List candidate shares in a height range         |
 | `share`         | `/share`          | Look up a share by hash or height               |
 | `pplns-shares`  | `/pplns_shares`   | Get PPLNS accounting shares                     |
@@ -290,6 +291,5 @@ Example usage:
 ```sh
 p2poolv2_cli --config config.toml info
 p2poolv2_cli --config config.toml shares --num 20
-p2poolv2_cli --config config.toml shares --num 5 --share-block-transactions
 p2poolv2_cli --config config.toml share --height 42
 ```

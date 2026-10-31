@@ -9,16 +9,11 @@
 //! data; nothing is persisted. See `docs/architecture/pruning.md`.
 
 use crate::accounting::payout::sharechain_pplns::pplns_window::{PRUNE_DEPTH, PRUNE_INTERVAL};
-use crate::shares::share_block::Txids;
 use crate::store::Store;
 use crate::store::column_families::ColumnFamily;
-use crate::store::transaction_store::{
-    BITCOIN_TXIDS_SUFFIX, BLOCK_TXIDS_SUFFIX, outpoint_key, txids_key,
-};
 use crate::store::writer::StoreError;
-use bitcoin::consensus::{self, encode};
-use bitcoin::{BlockHash, Txid};
-use std::collections::{HashMap, HashSet};
+use bitcoin::BlockHash;
+use bitcoin::consensus;
 use std::ops::Range;
 
 /// Genesis is defined in code and kept whole, so pruning starts above it.
@@ -29,15 +24,12 @@ const FIRST_PRUNABLE_HEIGHT: u32 = 1;
 pub struct PruneStats {
     /// Blocks whose bodies were deleted.
     pub blocks: usize,
-    /// Transactions deleted because no kept block references them.
-    pub transactions: usize,
 }
 
 impl PruneStats {
     /// Add another chunk's counts to these.
     pub fn add(&mut self, other: PruneStats) {
         self.blocks += other.blocks;
-        self.transactions += other.transactions;
     }
 }
 
@@ -145,11 +137,9 @@ impl Store {
     /// Delete the bodies of every block at heights `[from, to)`, forks and
     /// uncles included, into `batch`.
     ///
-    /// Headers, metadata, merkle branches and found blocks are kept. A
-    /// transaction is deleted only when no block at or above `to` references
-    /// it; otherwise its `TxidsBlocks` list is rewritten without the pruned
-    /// blocks. The candidate index entries in the range are deleted too, so
-    /// the caller must only prune below the confirmed tip.
+    /// Headers, metadata, merkle branches and found blocks are kept. The
+    /// candidate index entries in the range are deleted too, so the caller
+    /// must only prune below the confirmed tip.
     pub(crate) fn prune_block_bodies_chunk(
         &self,
         from: u32,
@@ -167,14 +157,10 @@ impl Store {
             .into_iter()
             .flat_map(|(_height, blockhashes)| blockhashes)
             .collect();
-        let bodies = self.get_block_txids_present(&blockhashes)?;
-
-        //* Delete the transactions no kept block references
-        let deletable_txids = self.release_txids_of_pruned_blocks(&bodies, to, batch)?;
-        self.delete_transactions(&deletable_txids, batch)?;
+        let bodies = self.blocks_with_bodies(&blockhashes)?;
 
         //* Delete the per-block body keys and the candidate index entries
-        for (blockhash, _txids) in &bodies {
+        for blockhash in &bodies {
             self.delete_block_body_keys(blockhash, batch);
         }
         for height in from..to {
@@ -183,130 +169,33 @@ impl Store {
 
         Ok(PruneStats {
             blocks: bodies.len(),
-            transactions: deletable_txids.len(),
         })
     }
 
-    /// The sharechain txids of each block in `blockhashes` that has a body,
-    /// read with one `multi_get_cf`. Blocks held header-only are omitted.
-    fn get_block_txids_present(
-        &self,
-        blockhashes: &[BlockHash],
-    ) -> Result<Vec<(BlockHash, Vec<Txid>)>, StoreError> {
-        let block_txids_cf = self.db.cf_handle(&ColumnFamily::BlockTxids).unwrap();
+    /// The blocks in `blockhashes` that have a body, read with one
+    /// `multi_get_cf` on the BitcoinCoinbase CF, which marks a stored body.
+    /// Blocks held header-only are omitted.
+    fn blocks_with_bodies(&self, blockhashes: &[BlockHash]) -> Result<Vec<BlockHash>, StoreError> {
+        let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
         let keys: Vec<_> = blockhashes
             .iter()
-            .map(|blockhash| (&block_txids_cf, txids_key(blockhash, BLOCK_TXIDS_SUFFIX)))
+            .map(|blockhash| (&bitcoin_coinbase_cf, consensus::serialize(blockhash)))
             .collect();
         let results = self.db.multi_get_cf(keys);
         let mut bodies = Vec::with_capacity(blockhashes.len());
         for (blockhash, result) in blockhashes.iter().zip(results) {
-            if let Some(bytes) = result? {
-                let txids: Txids = encode::deserialize(&bytes).map_err(|error| {
-                    StoreError::Serialization(format!(
-                        "Failed to deserialize txids for block {blockhash}: {error}"
-                    ))
-                })?;
-                bodies.push((*blockhash, txids.0));
+            if result?.is_some() {
+                bodies.push(*blockhash);
             }
         }
         Ok(bodies)
     }
 
-    /// Drop the pruned blocks from the `TxidsBlocks` list of every txid they
-    /// hold, and return the txids no block at or above `to` references.
-    ///
-    /// A referencing block with no metadata or no height is treated as
-    /// kept, so a transaction is never deleted on missing information.
-    fn release_txids_of_pruned_blocks(
-        &self,
-        bodies: &[(BlockHash, Vec<Txid>)],
-        to: u32,
-        batch: &mut rocksdb::WriteBatch,
-    ) -> Result<Vec<Txid>, StoreError> {
-        let txid_count = bodies.iter().map(|(_blockhash, txids)| txids.len()).sum();
-        let mut seen = HashSet::with_capacity(txid_count);
-        let txids: Vec<Txid> = bodies
-            .iter()
-            .flat_map(|(_blockhash, txids)| txids.iter().copied())
-            .filter(|txid| seen.insert(*txid))
-            .collect();
-
-        let referencers = self.get_blockhashes_for_all_txids(&txids)?;
-        let referencing_blockhashes: Vec<BlockHash> =
-            referencers.iter().flatten().copied().collect();
-        let referencer_heights: HashMap<BlockHash, Option<u32>> = self
-            .get_block_metadata_batch(&referencing_blockhashes)?
-            .into_iter()
-            .map(|(blockhash, metadata)| (blockhash, metadata.expected_height))
-            .collect();
-
-        let txids_blocks_cf = self.db.cf_handle(&ColumnFamily::TxidsBlocks).unwrap();
-        let mut deletable = Vec::with_capacity(txids.len());
-        for (txid, blockhashes) in txids.iter().zip(referencers) {
-            let kept: Vec<BlockHash> = blockhashes
-                .iter()
-                .copied()
-                .filter(|blockhash| match referencer_heights.get(blockhash) {
-                    Some(Some(height)) => *height >= to,
-                    Some(None) | None => true,
-                })
-                .collect();
-            if kept.is_empty() {
-                deletable.push(*txid);
-            } else if kept.len() < blockhashes.len() {
-                batch.put_cf(
-                    &txids_blocks_cf,
-                    txid.as_ref() as &[u8],
-                    consensus::serialize(&kept),
-                );
-            }
-        }
-        Ok(deletable)
-    }
-
-    /// Delete each transaction's metadata, inputs, outputs, the spends
-    /// recorded against its outputs, and its `TxidsBlocks` entry.
-    fn delete_transactions(
-        &self,
-        txids: &[Txid],
-        batch: &mut rocksdb::WriteBatch,
-    ) -> Result<(), StoreError> {
-        let tx_cf = self.db.cf_handle(&ColumnFamily::Tx).unwrap();
-        let inputs_cf = self.db.cf_handle(&ColumnFamily::Inputs).unwrap();
-        let outputs_cf = self.db.cf_handle(&ColumnFamily::Outputs).unwrap();
-        let spends_index_cf = self.db.cf_handle(&ColumnFamily::SpendsIndex).unwrap();
-        let txids_blocks_cf = self.db.cf_handle(&ColumnFamily::TxidsBlocks).unwrap();
-
-        for metadata in self.get_metadata_for_txids(txids)? {
-            let txid = metadata.txid;
-            for index in 0..metadata.input_count {
-                batch.delete_cf(&inputs_cf, outpoint_key(&txid, index));
-            }
-            for index in 0..metadata.output_count {
-                let key = outpoint_key(&txid, index);
-                batch.delete_cf(&outputs_cf, &key);
-                batch.delete_cf(&spends_index_cf, &key);
-            }
-            batch.delete_cf(&tx_cf, txid.as_ref() as &[u8]);
-            batch.delete_cf(&txids_blocks_cf, txid.as_ref() as &[u8]);
-        }
-        Ok(())
-    }
-
-    /// Delete a block's txid lists and bitcoin coinbase.
-    ///
-    /// Nothing writes the `BitcoinTxids` CF yet; its key is deleted anyway so
-    /// a future writer cannot leak data.
+    /// Delete a block's bitcoin coinbase. The merkle branch is kept, since a
+    /// header is served with it, so the coinbase's absence is what marks the
+    /// body pruned.
     fn delete_block_body_keys(&self, blockhash: &BlockHash, batch: &mut rocksdb::WriteBatch) {
-        let block_txids_cf = self.db.cf_handle(&ColumnFamily::BlockTxids).unwrap();
-        let bitcoin_txids_cf = self.db.cf_handle(&ColumnFamily::BitcoinTxids).unwrap();
         let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
-        batch.delete_cf(&block_txids_cf, txids_key(blockhash, BLOCK_TXIDS_SUFFIX));
-        batch.delete_cf(
-            &bitcoin_txids_cf,
-            txids_key(blockhash, BITCOIN_TXIDS_SUFFIX),
-        );
         batch.delete_cf(&bitcoin_coinbase_cf, consensus::serialize(blockhash));
     }
 }
@@ -317,10 +206,8 @@ mod tests {
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
     use crate::test_utils::{
         TestShareBlockBuilder, build_confirmed_test_chain, confirm_test_block,
-        setup_test_chain_store_handle, test_funding_transaction,
+        setup_test_chain_store_handle,
     };
-    use bitcoin::OutPoint;
-    use bitcoin::hashes::Hash;
     use tempfile::tempdir;
 
     #[test]
@@ -517,123 +404,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prune_deletes_transaction_only_a_pruned_block_holds() {
-        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
-        let blocks = build_confirmed_test_chain(&chain_store_handle, 8).await;
-        let txid = test_funding_transaction(3).compute_txid();
-        let store = chain_store_handle.store_handle().store();
-        let inputs_cf = store.db.cf_handle(&ColumnFamily::Inputs).unwrap();
-        assert!(store.get_tx_metadata(&txid).is_ok());
-        assert!(
-            store
-                .db
-                .get_cf(&inputs_cf, outpoint_key(&txid, 0))
-                .unwrap()
-                .is_some()
-        );
-
-        chain_store_handle.prune_block_bodies(1, 6).await.unwrap();
-
-        assert!(store.get_tx_metadata(&txid).is_err());
-        assert!(store.get_output(&txid, 0).is_err());
-        assert!(
-            store
-                .db
-                .get_cf(&inputs_cf, outpoint_key(&txid, 0))
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.get_blockhashes_for_txid(&txid).unwrap().is_empty());
-        assert!(
-            store
-                .get_txids_for_blockhash(&blocks[3].block_hash())
-                .0
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_prune_keeps_transaction_a_kept_block_also_holds() {
-        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
-        let blocks = build_confirmed_test_chain(&chain_store_handle, 5).await;
-        let shared_transaction = test_funding_transaction(2);
-        let shared_txid = shared_transaction.compute_txid();
-        let kept_block = TestShareBlockBuilder::new()
-            .prev_share_blockhash(blocks[5].block_hash().to_string())
-            .time(1_700_000_006)
-            .add_transaction(shared_transaction)
-            .build();
-        confirm_test_block(&chain_store_handle, &kept_block).await;
-
-        chain_store_handle.prune_block_bodies(1, 6).await.unwrap();
-
-        let store = chain_store_handle.store_handle().store();
-        assert!(!store.share_block_exists(&blocks[2].block_hash()));
-        assert!(store.get_tx_metadata(&shared_txid).is_ok());
-        assert!(store.get_output(&shared_txid, 0).is_ok());
-        assert_eq!(
-            store.get_blockhashes_for_txid(&shared_txid).unwrap(),
-            vec![kept_block.block_hash()]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_prune_deletes_spends_recorded_against_pruned_outputs() {
-        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
-        let blocks = build_confirmed_test_chain(&chain_store_handle, 1).await;
-        let funding_txid = test_funding_transaction(1).compute_txid();
-        let spending_transaction = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: OutPoint::new(funding_txid, 0),
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: bitcoin::ScriptBuf::new(),
-            }],
-        };
-        let spending_block = TestShareBlockBuilder::new()
-            .prev_share_blockhash(blocks[1].block_hash().to_string())
-            .time(1_700_000_002)
-            .add_transaction(spending_transaction)
-            .build();
-        confirm_test_block(&chain_store_handle, &spending_block).await;
-        let store = chain_store_handle.store_handle().store();
-        assert!(store.is_spent(&funding_txid, 0).unwrap().is_some());
-
-        chain_store_handle.prune_block_bodies(1, 2).await.unwrap();
-
-        assert!(store.is_spent(&funding_txid, 0).unwrap().is_none());
-        assert!(store.share_block_exists(&spending_block.block_hash()));
-    }
-
-    #[tokio::test]
-    async fn test_prune_deletes_bitcoin_txids_and_bitcoin_coinbase_keys() {
+    async fn test_prune_deletes_bitcoin_coinbase_key() {
         let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
         let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
         let store = chain_store_handle.store_handle().store();
         let pruned_hash = blocks[2].block_hash();
-        let bitcoin_txids_cf = store.db.cf_handle(&ColumnFamily::BitcoinTxids).unwrap();
-        let bitcoin_txids_key = txids_key(&pruned_hash, BITCOIN_TXIDS_SUFFIX);
-        let mut batch = Store::get_write_batch();
-        batch.put_cf(&bitcoin_txids_cf, &bitcoin_txids_key, b"txids");
-        store.commit_batch(batch).unwrap();
         assert!(store.get_bitcoin_coinbase(&pruned_hash).unwrap().is_some());
 
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
 
         assert!(store.get_bitcoin_coinbase(&pruned_hash).unwrap().is_none());
-        assert!(
-            store
-                .db
-                .get_cf(&bitcoin_txids_cf, &bitcoin_txids_key)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[tokio::test]
@@ -759,23 +539,11 @@ mod tests {
 
     #[test]
     fn test_prune_stats_add_sums_counts() {
-        let mut stats = PruneStats {
-            blocks: 2,
-            transactions: 3,
-        };
+        let mut stats = PruneStats { blocks: 2 };
 
-        stats.add(PruneStats {
-            blocks: 5,
-            transactions: 7,
-        });
+        stats.add(PruneStats { blocks: 5 });
 
-        assert_eq!(
-            stats,
-            PruneStats {
-                blocks: 7,
-                transactions: 10
-            }
-        );
+        assert_eq!(stats, PruneStats { blocks: 7 });
     }
 
     #[tokio::test]
@@ -792,8 +560,6 @@ mod tests {
 
         let store = chain_store_handle.store_handle().store();
         assert_eq!(stats.blocks, chunk + 4);
-        // Each block holds its share coinbase and its funding transaction.
-        assert_eq!(stats.transactions, 2 * (chunk + 4));
         assert!(!store.share_block_exists(&blocks[1].block_hash()));
         assert!(!store.share_block_exists(&blocks[chunk].block_hash()));
         assert!(!store.share_block_exists(&blocks[chunk + 1].block_hash()));
@@ -828,53 +594,6 @@ mod tests {
 
         assert_eq!(stats, PruneStats::default());
         assert!(batch.is_empty());
-    }
-
-    /// A transaction is never deleted on missing information: a referencing
-    /// block with no metadata counts as kept.
-    #[tokio::test]
-    async fn test_prune_keeps_transaction_whose_other_referencer_has_no_metadata() {
-        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
-        build_confirmed_test_chain(&chain_store_handle, 8).await;
-        let store = chain_store_handle.store_handle().store();
-        let txid = test_funding_transaction(3).compute_txid();
-        let unknown_blockhash = BlockHash::from_byte_array([0x42; 32]);
-        let txids_blocks_cf = store.db.cf_handle(&ColumnFamily::TxidsBlocks).unwrap();
-        let mut batch = Store::get_write_batch();
-        batch.merge_cf(
-            &txids_blocks_cf,
-            txid.as_ref() as &[u8],
-            consensus::serialize(&unknown_blockhash),
-        );
-        store.commit_batch(batch).unwrap();
-
-        chain_store_handle.prune_block_bodies(1, 6).await.unwrap();
-
-        assert!(store.get_tx_metadata(&txid).is_ok());
-        assert_eq!(
-            store.get_blockhashes_for_txid(&txid).unwrap(),
-            vec![unknown_blockhash]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_prune_chunk_propagates_corrupt_block_txids_row() {
-        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
-        let blocks = build_confirmed_test_chain(&chain_store_handle, 8).await;
-        let store = chain_store_handle.store_handle().store();
-        let block_txids_cf = store.db.cf_handle(&ColumnFamily::BlockTxids).unwrap();
-        let mut corrupt = Store::get_write_batch();
-        corrupt.put_cf(
-            &block_txids_cf,
-            txids_key(&blocks[3].block_hash(), BLOCK_TXIDS_SUFFIX),
-            [0xff],
-        );
-        store.commit_batch(corrupt).unwrap();
-        let mut batch = Store::get_write_batch();
-
-        let result = store.prune_block_bodies_chunk(1, 6, &mut batch);
-
-        assert!(matches!(result, Err(StoreError::Serialization(_))));
     }
 
     /// With every confirmed body below the target pruned, a target above the

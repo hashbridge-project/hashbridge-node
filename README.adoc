@@ -18,6 +18,8 @@ Differences from upstream so far:
 * A new genesis key on every network, and the `/hashbridge/` protocol prefix.
 * `network.node_key_file`: a peer ID that survives restarts.
 * DNS names in `dial_peers` (`/dns4/host/tcp/6884`).
+* No sharechain transactions: a share block carries its header, bitcoin
+  coinbase and merkle branch only, and `bitcoinconsensus` is gone.
 
 The upstream README follows.
 

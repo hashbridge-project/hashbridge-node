@@ -15,7 +15,6 @@ use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::{BlockValidSearch, ShareDag, UncleInfo};
 use crate::store::found_block::FoundBlock;
 use crate::store::prune_blocks::{PruneStats, get_range_to_prune};
-use crate::store::transaction_store::PrevoutCheck;
 use crate::store::writer::{StoreError, StoreHandle};
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
@@ -122,35 +121,6 @@ impl ChainStoreHandle {
     // DIRECT READS - These delegate to StoreHandle (may block briefly)
     // ========================================================================
 
-    /// Retrieve all previous outputs spent by a transaction's inputs.
-    pub fn get_all_prevouts(
-        &self,
-        transaction: &bitcoin::Transaction,
-    ) -> Result<Vec<(usize, bitcoin::TxOut)>, StoreError> {
-        self.store_handle.get_all_prevouts(transaction)
-    }
-
-    /// Batch-read all outpoints from the Outputs CF and check every rule that
-    /// depends only on the spending block: the output exists, its coinbase root
-    /// is within the payout window, and a coinbase output is mature relative to
-    /// `spending_height`. A violation comes back as `PrevoutCheck::Rejected` so
-    /// the caller can treat it as a consensus violation; `Err` means the read
-    /// itself failed.
-    pub fn check_prevouts(
-        &self,
-        outpoints: &[bitcoin::OutPoint],
-        spending_height: u32,
-        min_coinbase_root_height: u32,
-        coinbase_maturity: usize,
-    ) -> Result<PrevoutCheck, StoreError> {
-        self.store_handle.check_prevouts(
-            outpoints,
-            spending_height,
-            min_coinbase_root_height,
-            coinbase_maturity,
-        )
-    }
-
     /// Return true when every listed block, and every uncle it references,
     /// either has its block body stored or sits below `prune_height`, where
     /// bodies are never fetched. Errors when a block has no metadata or no
@@ -162,15 +132,6 @@ impl ChainStoreHandle {
     ) -> Result<bool, StoreError> {
         self.store_handle
             .all_block_and_uncle_data_available(blockhashes, prune_height)
-    }
-
-    /// Retrieve a single transaction output by txid and output index.
-    pub fn get_output(
-        &self,
-        txid: &bitcoin::Txid,
-        vout: u32,
-    ) -> Result<bitcoin::TxOut, StoreError> {
-        self.store_handle.get_output(txid, vout)
     }
 
     /// Check whether a share block exists without deserializing it.
@@ -883,8 +844,8 @@ impl ChainStoreHandle {
         let stats = self.prune_block_bodies(range.start, range.end).await?;
         *next_prune_start = Some(range.end);
         info!(
-            "Pruned block bodies at heights {}..{}: {} blocks, {} transactions",
-            range.start, range.end, stats.blocks, stats.transactions
+            "Pruned block bodies at heights {}..{}: {} blocks",
+            range.start, range.end, stats.blocks
         );
 
         Ok(())
@@ -985,10 +946,7 @@ mockall::mock! {
         pub fn is_block_confirmed(&self, hash: &BlockHash) -> bool;
         pub fn get_blockhashes_for_height(&self, height: u32) -> Vec<BlockHash>;
         pub fn network(&self) -> bitcoin::Network;
-        pub fn get_all_prevouts(&self, transaction: &bitcoin::Transaction) -> Result<Vec<(usize, bitcoin::TxOut)>, StoreError>;
-        pub fn check_prevouts(&self, outpoints: &[bitcoin::OutPoint], spending_height: u32, min_coinbase_root_height: u32, coinbase_maturity: usize) -> Result<PrevoutCheck, StoreError>;
         pub fn all_block_and_uncle_data_available(&self, blockhashes: &[BlockHash], prune_height: u32) -> Result<bool, StoreError>;
-        pub fn get_output(&self, txid: &bitcoin::Txid, vout: u32) -> Result<bitcoin::TxOut, StoreError>;
         pub fn share_block_exists(&self, blockhash: &BlockHash) -> bool;
         pub fn first_existing_share_header(&self, blockhashes: &[BlockHash]) -> Option<BlockHash>;
         pub fn get_share(&self, share_hash: &BlockHash) -> Option<ShareBlock>;

@@ -13,8 +13,8 @@ use crate::accounting::OutputPair;
 use crate::address::Address as P2PoolAddress;
 use crate::shares::share_commitment::{
     ShareCommitment, build_commitment_prefix, build_commitment_suffix, commitment_digest,
+    empty_share_witness_root,
 };
-use crate::shares::transactions::coinbase::compute_witness_root;
 use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
@@ -382,7 +382,7 @@ impl PreparedNotifyParamsBuilder {
             &self.fee_address,
             self.fee,
             &[0; 32],
-            compute_witness_root(&[]),
+            empty_share_witness_root(),
         );
 
         Ok(PreparedNotifyParams {
@@ -521,15 +521,16 @@ pub(crate) fn build_notify_with_signature(
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
 
-    // Build ShareCommitment only when both addresses are available: the share
-    // chain coinbase needs an owner and the bitcoin coinbase needs a payee.
+    // Build ShareCommitment only when both addresses are available: the
+    // commitment binds the share chain address and the bitcoin coinbase needs
+    // a payee.
     let share_commitment = match (miner_bitcoin_address, miner_address) {
         (Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
             prev_share_blockhash: prepared.prev_share_blockhash,
             uncles: prepared.uncles.clone(),
             miner_bitcoin_address: bitcoin_address.clone(),
             miner_address: share_address.witness_program(),
-            share_witness_root: compute_witness_root(&[]),
+            share_witness_root: empty_share_witness_root(),
             bits: prepared.bits,
             time: fresh_time,
             donation_address: prepared.donation_address.clone(),
@@ -552,7 +553,7 @@ pub(crate) fn build_notify_with_signature(
             &prepared.fee_address,
             prepared.fee,
             root,
-            compute_witness_root(&[]),
+            empty_share_witness_root(),
         )
     });
     let commitment_hash_hex = get_commitment_hex(
@@ -841,7 +842,7 @@ mod tests {
             uncles: Vec::new(),
             miner_bitcoin_address: address,
             miner_address: make_test_share_program(1),
-            share_witness_root: compute_witness_root(&[]),
+            share_witness_root: empty_share_witness_root(),
             bits,
             time: commitment.time,
             donation_address: None,
@@ -912,7 +913,7 @@ mod tests {
 
         let bitcoin_address = test_address();
         let share_address = make_test_share_program(1);
-        let share_witness_root = compute_witness_root(&[]);
+        let share_witness_root = empty_share_witness_root();
         let time = 1_700_000_000;
 
         let from_notify = get_commitment_hex(

@@ -20,16 +20,12 @@ use crate::pool_difficulty::PoolDifficulty;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::shares::coinbase_proof::CoinbaseProof;
 #[cfg(any(test, feature = "test-utils"))]
-use crate::shares::share_block::{
-    ShareBlock, ShareHeader, ShareTransaction, empty_bitcoin_coinbase,
-};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::shares::transactions::coinbase::build_sharechain_coinbase_transaction;
+use crate::shares::share_block::{ShareBlock, ShareHeader, empty_bitcoin_coinbase};
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::hashes::Hash;
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::{
-    Address, Block, BlockHash, CompactTarget, CompressedPublicKey, Transaction, block::Header,
+    Address, Block, BlockHash, CompactTarget, CompressedPublicKey, WitnessMerkleNode, block::Header,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use std::str::FromStr;
@@ -43,8 +39,7 @@ use crate::address::Address as P2PoolAddress;
 use crate::pool_difficulty::MockPoolDifficulty;
 #[cfg(test)]
 use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
-use crate::shares::share_commitment::ShareCommitment;
-use crate::shares::transactions::coinbase::compute_witness_root;
+use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
 #[cfg(test)]
 use crate::shares::witness_commitment::WitnessCommitment;
 #[cfg(test)]
@@ -141,18 +136,27 @@ pub fn make_test_share_program(index: usize) -> bitcoin::WitnessProgram {
     make_test_share_address(index, bitcoin::Network::Signet).witness_program()
 }
 
-/// A share coinbase for a well known test miner.
-///
-/// The weak block hash is derived from `index` so that two miners get two
-/// distinct coinbases, and so that this helper keeps the property the real
-/// coinbase has: its txid is a function of the share, not of the miner alone.
+/// A coinbase-shaped transaction for a well known test miner, distinct for
+/// each `index`. Tests use it as a stand-in bitcoin coinbase where its
+/// contents do not matter.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn test_coinbase_transaction(index: usize) -> bitcoin::Transaction {
-    build_sharechain_coinbase_transaction(
-        &make_test_share_program(index),
-        BlockHash::from_byte_array([index as u8; 32]),
-        &[],
-    )
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::null(),
+            script_sig: bitcoin::script::Builder::new()
+                .push_slice([index as u8; 32])
+                .into_script(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_int_btc(1),
+            script_pubkey: bitcoin::ScriptBuf::new_witness_program(&make_test_share_program(index)),
+        }],
+    }
 }
 
 /// Setup returns both chain handle and tempdir (tempdir must stay alive)
@@ -201,34 +205,12 @@ pub async fn confirm_test_block(chain_store_handle: &ChainStoreHandle, block: &S
     chain_store_handle.organise_block().await.unwrap();
 }
 
-/// A coinbase-shaped transaction paying `value` sats, distinct for each
-/// value. Adding one to a block gives the block a transaction no other block
-/// holds, which `TestShareBlockBuilder` blocks otherwise lack.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn test_funding_transaction(value: u64) -> bitcoin::Transaction {
-    bitcoin::Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), u32::MAX),
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(value),
-            script_pubkey: bitcoin::ScriptBuf::new(),
-        }],
-    }
-}
-
 /// Set up `genesis_for_tests` and confirm a linear chain of `length` blocks
 /// above it.
 ///
-/// The block at height `h` carries `test_funding_transaction(h)`, so every
-/// block holds a transaction no other block has, and a one-node coinbase
-/// merkle branch of byte `h`, so every block's stored branch is distinct
-/// and non-empty. Returns the blocks indexed by height, genesis at 0.
+/// The block at height `h` carries a one-node coinbase merkle branch of byte
+/// `h`, so every block's stored branch is distinct and non-empty. Returns the
+/// blocks indexed by height, genesis at 0.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn build_confirmed_test_chain(
     chain_store_handle: &ChainStoreHandle,
@@ -245,7 +227,6 @@ pub async fn build_confirmed_test_chain(
         let mut block = TestShareBlockBuilder::new()
             .prev_share_blockhash(blocks[height - 1].block_hash().to_string())
             .time(1_700_000_000 + height as u32)
-            .add_transaction(test_funding_transaction(height as u64))
             .build();
         block.template_merkle_branches = vec![TxMerkleNode::from_byte_array([height as u8; 32])];
         confirm_test_block(chain_store_handle, &block).await;
@@ -422,7 +403,7 @@ pub fn create_test_commitment() -> ShareCommitment {
         uncles: vec![],
         miner_bitcoin_address: btcaddress,
         miner_address: make_test_share_program(1),
-        share_witness_root: compute_witness_root(&[]),
+        share_witness_root: empty_share_witness_root(),
         // Use signet-easy target so test bitcoin headers can meet pool difficulty.
         // In production, calculate_target_clamped ensures pool target is never
         // harder than bitcoin difficulty.
@@ -565,12 +546,10 @@ pub fn load_valid_stratum_work_components(
 pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
     let (template, _notify, submit, _authorize) = load_valid_stratum_work_components(path);
 
-    let share_coinbase = test_coinbase_transaction(1);
-
     let miner_bitcoin_address = make_test_address(1);
 
     // Build template (non-coinbase) bitcoin transactions
-    let template_transactions: Vec<Transaction> = template
+    let template_transactions: Vec<bitcoin::Transaction> = template
         .transactions
         .iter()
         .map(bitcoin::Transaction::from)
@@ -582,7 +561,7 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         uncles: vec![],
         miner_bitcoin_address: miner_bitcoin_address.clone(),
         miner_address: make_test_share_program(1),
-        share_witness_root: compute_witness_root(&[]),
+        share_witness_root: empty_share_witness_root(),
         bits: CompactTarget::from_consensus(0x1b4188f5),
         time: 1700000000u32,
         donation_address: None,
@@ -613,8 +592,9 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         Some(&[0u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE]),
     )
     .expect("Failed to build bitcoin coinbase for test");
-    let coinbase_proof = CoinbaseProof::from_coinbase(&bitcoin_coinbase, compute_witness_root(&[]))
-        .expect("Failed to build coinbase proof for test");
+    let coinbase_proof =
+        CoinbaseProof::from_coinbase(&bitcoin_coinbase, empty_share_witness_root())
+            .expect("Failed to build coinbase proof for test");
 
     let mut bitcoin_transactions = Vec::with_capacity(template_transactions.len() + 1);
     bitcoin_transactions.push(bitcoin_coinbase.clone());
@@ -659,7 +639,6 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
 
     ShareBlock {
         header: share_header,
-        transactions: vec![ShareTransaction(share_coinbase)],
         template_merkle_branches,
         bitcoin_coinbase,
     }
@@ -672,11 +651,11 @@ pub struct TestShareBlockBuilder {
     prev_share_blockhash: Option<String>,
     uncles: Vec<BlockHash>,
     miner_pubkey: Option<String>,
-    transactions: Vec<Transaction>,
     work: Option<u32>,
     nonce: Option<u32>,
     bits: Option<CompactTarget>,
     time: Option<u32>,
+    share_witness_root: Option<WitnessMerkleNode>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -710,11 +689,6 @@ impl TestShareBlockBuilder {
         self
     }
 
-    pub fn add_transaction(mut self, transaction: Transaction) -> Self {
-        self.transactions.push(transaction);
-        self
-    }
-
     pub fn work(mut self, work: u32) -> Self {
         self.work = Some(work);
         self
@@ -727,6 +701,14 @@ impl TestShareBlockBuilder {
 
     pub fn time(mut self, time: u32) -> Self {
         self.time = Some(time);
+        self
+    }
+
+    /// Commit `share_witness_root` instead of the empty root, for tests of
+    /// the rule that every share commits the empty root. The coinbase proof
+    /// carries it too, so the proof still verifies.
+    pub fn share_witness_root(mut self, share_witness_root: WitnessMerkleNode) -> Self {
+        self.share_witness_root = Some(share_witness_root);
         self
     }
 
@@ -751,14 +733,6 @@ impl TestShareBlockBuilder {
         .unwrap()
         .witness_program();
 
-        // The share coinbase is built inside test_share_block, not here: it
-        // carries the weak block hash, so it cannot exist until the bitcoin
-        // header does. Hand over the non-coinbase transactions only.
-        let other_share_transactions: Vec<ShareTransaction> = self
-            .transactions
-            .into_iter()
-            .map(ShareTransaction)
-            .collect();
         test_share_block(
             self.bitcoin_block,
             self.prev_share_blockhash
@@ -767,7 +741,7 @@ impl TestShareBlockBuilder {
             self.uncles,
             &btcaddress,
             &share_address,
-            other_share_transactions,
+            self.share_witness_root,
             self.work,
             self.nonce,
             self.bits,
@@ -800,12 +774,11 @@ pub fn share_header_batch_with_empty_branches(
     )
 }
 
-/// Build a ShareBlock from a header with empty transactions.
+/// Build a ShareBlock from a header with an empty body.
 #[cfg(test)]
 pub fn empty_share_block_from_header(header: ShareHeader) -> ShareBlock {
     ShareBlock {
         header,
-        transactions: Vec::new(),
         template_merkle_branches: vec![],
         bitcoin_coinbase: empty_bitcoin_coinbase(),
     }
@@ -818,7 +791,6 @@ pub fn valid_share_block_from_fixture() -> ShareBlock {
     let header: ShareHeader = serde_json::from_value(test_data["valid_header"].clone()).unwrap();
     ShareBlock {
         header,
-        transactions: Vec::new(),
         template_merkle_branches: vec![],
         bitcoin_coinbase: empty_bitcoin_coinbase(),
     }
@@ -837,7 +809,7 @@ fn test_share_block(
     uncles: Vec<BlockHash>,
     btcaddress: &Address,
     share_address: &bitcoin::WitnessProgram,
-    other_share_transactions: Vec<ShareTransaction>,
+    share_witness_root: Option<WitnessMerkleNode>,
     work: Option<u32>,
     nonce: Option<u32>,
     bits: Option<CompactTarget>,
@@ -848,6 +820,7 @@ fn test_share_block(
     ));
     let share_time = time.unwrap_or(1700000000u32);
     let prev_blockhash = BlockHash::from_str(prev_share_blockhash).unwrap();
+    let share_witness_root = share_witness_root.unwrap_or_else(empty_share_witness_root);
 
     let (bitcoin_header, coinbase_proof, bitcoin_coinbase) = match bitcoin_block {
         // A caller-supplied bitcoin block has no share commitment in its
@@ -861,17 +834,16 @@ fn test_share_block(
             (block.header, CoinbaseProof::default(), bitcoin_coinbase)
         }
         None => {
-            // Build a commitment matching the share header fields. Both the
-            // owner and the share witness root are taken from what this block
-            // actually carries: they are digested now, so a builder that
-            // hardcoded either would produce blocks that fail
-            // validate_bitcoin_coinbase for a reason unrelated to the test.
+            // Build a commitment matching the share header fields: they are
+            // digested, so a builder that hardcoded any of them would produce
+            // blocks that fail validate_bitcoin_coinbase for a reason
+            // unrelated to the test.
             let commitment = ShareCommitment {
                 prev_share_blockhash: prev_blockhash,
                 uncles: uncles.clone(),
                 miner_bitcoin_address: btcaddress.clone(),
                 miner_address: *share_address,
-                share_witness_root: compute_witness_root(&other_share_transactions),
+                share_witness_root,
                 bits: share_bits,
                 time: share_time,
                 donation_address: None,
@@ -896,11 +868,9 @@ fn test_share_block(
                 None,
             )
             .expect("Failed to build bitcoin coinbase for test");
-            let coinbase_proof = CoinbaseProof::from_coinbase(
-                &bitcoin_coinbase,
-                compute_witness_root(&other_share_transactions),
-            )
-            .expect("Failed to build coinbase proof for test");
+            let coinbase_proof =
+                CoinbaseProof::from_coinbase(&bitcoin_coinbase, share_witness_root)
+                    .expect("Failed to build coinbase proof for test");
 
             let template_merkle_root = bitcoin::merkle_tree::calculate_root(
                 [bitcoin_coinbase.clone()]
@@ -925,17 +895,6 @@ fn test_share_block(
         }
     };
 
-    // The coinbase can only be built now, once the bitcoin header exists,
-    // and the share merkle root only after that.
-    let share_coinbase = build_sharechain_coinbase_transaction(
-        share_address,
-        bitcoin_header.block_hash(),
-        &other_share_transactions,
-    );
-    let mut transactions = Vec::with_capacity(1 + other_share_transactions.len());
-    transactions.push(ShareTransaction(share_coinbase));
-    transactions.extend(other_share_transactions);
-
     let header = ShareHeader {
         prev_share_blockhash: prev_blockhash,
         uncles,
@@ -955,7 +914,6 @@ fn test_share_block(
 
     ShareBlock {
         header,
-        transactions,
         template_merkle_branches: vec![],
         bitcoin_coinbase,
     }
@@ -968,7 +926,6 @@ pub struct TestShareHeaderBuilder {
     prev_share_blockhash: Option<BlockHash>,
     uncles: Vec<BlockHash>,
     btcaddress: Option<Address>,
-    transactions: Vec<Transaction>,
 }
 
 #[cfg(test)]
@@ -994,11 +951,6 @@ impl TestShareHeaderBuilder {
 
     pub fn btcaddress(mut self, btcaddress: Address) -> Self {
         self.btcaddress = Some(btcaddress);
-        self
-    }
-
-    pub fn transactions(mut self, transactions: Vec<Transaction>) -> Self {
-        self.transactions = transactions;
         self
     }
 

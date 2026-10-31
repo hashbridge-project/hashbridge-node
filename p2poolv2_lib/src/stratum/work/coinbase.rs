@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::accounting::OutputPair;
-use crate::shares::transactions::coinbase::BIP141_COMMITMENT_HEADER;
-use crate::shares::witness_commitment::{WITNESS_COMMITMENT_LENGTH, WitnessCommitment};
+use crate::shares::witness_commitment::{
+    BIP141_COMMITMENT_HEADER, WITNESS_COMMITMENT_LENGTH, WitnessCommitment,
+};
 use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
 use crate::stratum::work::error::WorkError;
 use crate::utils::time_provider::TimeProvider;

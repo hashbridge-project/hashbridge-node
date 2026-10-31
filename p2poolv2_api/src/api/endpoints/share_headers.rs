@@ -12,7 +12,6 @@ use axum::{
 use bitcoin::TxMerkleNode;
 use p2poolv2_lib::address_display::render_header_addresses;
 use p2poolv2_lib::shares::share_block::ShareHeader;
-use p2poolv2_lib::shares::share_block::share_transaction::ShareTransaction;
 use p2poolv2_lib::store::writer::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,19 +24,15 @@ pub struct ShareHeadersQuery {
     pub to: Option<u32>,
     /// Number of headers going back from `to`. Defaults to 10.
     pub num: Option<u32>,
-    /// Include share block transactions in the response.
-    pub share_block_transactions: Option<bool>,
     /// Include template merkle branches in the response.
     pub template_merkle_branches: Option<bool>,
 }
 
-/// A share header entry with optional transaction and merkle branch data.
+/// A share header entry with optional merkle branch data.
 #[derive(Serialize)]
 pub struct ShareHeaderEntry {
     #[serde(flatten)]
     pub header: ShareHeader,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transactions: Option<Vec<ShareTransaction>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_merkle_branches: Option<Vec<TxMerkleNode>>,
 }
@@ -52,7 +47,7 @@ pub struct ShareHeadersResponse {
 
 /// Returns raw share headers for a confirmed height range, ordered ascending.
 ///
-/// This returns raw share headers and optional transactions.
+/// This returns raw share headers and optional merkle branches.
 ///
 /// The /shares response in contrast, includes height and blockhash,
 /// to be used by block explorers.
@@ -87,13 +82,11 @@ pub(crate) async fn share_headers(
 
     let from_height = to_height.saturating_sub(num.saturating_sub(1));
 
-    let include_share_txs = query.share_block_transactions.unwrap_or(false);
     let include_merkle_branches = query.template_merkle_branches.unwrap_or(false);
-    let need_full_blocks = include_share_txs || include_merkle_branches;
 
     let store = chain_store_handle.store_handle().store();
 
-    let headers: Vec<ShareHeaderEntry> = if need_full_blocks {
+    let headers: Vec<ShareHeaderEntry> = if include_merkle_branches {
         let share_blocks = store
             .query_share_blocks(from_height, to_height)
             .map_err(|error| match &error {
@@ -107,16 +100,7 @@ pub(crate) async fn share_headers(
             .into_iter()
             .map(|share_block| ShareHeaderEntry {
                 header: share_block.header,
-                transactions: if include_share_txs {
-                    Some(share_block.transactions)
-                } else {
-                    None
-                },
-                template_merkle_branches: if include_merkle_branches {
-                    Some(share_block.template_merkle_branches)
-                } else {
-                    None
-                },
+                template_merkle_branches: Some(share_block.template_merkle_branches),
             })
             .collect()
     } else {
@@ -133,7 +117,6 @@ pub(crate) async fn share_headers(
             .into_iter()
             .map(|header| ShareHeaderEntry {
                 header,
-                transactions: None,
                 template_merkle_branches: None,
             })
             .collect()
@@ -207,7 +190,6 @@ mod tests {
         let query = Query(ShareHeadersQuery {
             to: None,
             num: Some(0),
-            share_block_transactions: None,
             template_merkle_branches: None,
         });
 
@@ -223,7 +205,6 @@ mod tests {
         let query = Query(ShareHeadersQuery {
             to: None,
             num: Some(1001),
-            share_block_transactions: None,
             template_merkle_branches: None,
         });
 
@@ -246,7 +227,6 @@ mod tests {
         let query = Query(ShareHeadersQuery {
             to: Some(0),
             num: Some(1),
-            share_block_transactions: None,
             template_merkle_branches: None,
         });
 
@@ -267,11 +247,11 @@ mod tests {
             response["headers"][0]["miner_address"],
             to_address_string(&genesis.header.miner_address, Network::Signet)
         );
-        assert!(response["headers"][0]["transactions"].is_null());
+        assert!(response["headers"][0]["template_merkle_branches"].is_null());
     }
 
     #[tokio::test]
-    async fn test_share_headers_with_share_block_transactions() {
+    async fn test_share_headers_with_template_merkle_branches() {
         let node_handle = NodeHandle::new_for_test();
         let (state, _temp_dir) = build_test_state(node_handle).await;
 
@@ -285,8 +265,7 @@ mod tests {
         let query = Query(ShareHeadersQuery {
             to: Some(0),
             num: Some(1),
-            share_block_transactions: Some(true),
-            template_merkle_branches: None,
+            template_merkle_branches: Some(true),
         });
 
         let result = share_headers(State(state), query).await;
@@ -301,8 +280,8 @@ mod tests {
             genesis.header.prev_share_blockhash.to_string()
         );
         assert_eq!(
-            response["headers"][0]["transactions"],
-            serde_json::to_value(&genesis.transactions).unwrap()
+            response["headers"][0]["template_merkle_branches"],
+            serde_json::to_value(&genesis.template_merkle_branches).unwrap()
         );
     }
 }

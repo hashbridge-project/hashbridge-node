@@ -22,10 +22,6 @@
 //! Only witness version 1 (P2TR) is accepted. Everything earlier, P2WPKH and
 //! P2WSH included, is rejected outright rather than supported and deprecated:
 //!
-//! * The share chain already verifies taproot in full. `validate_scripts_for_tx`
-//!   passes the spent output set to `bitcoinconsensus::verify`, which selects
-//!   `VERIFY_ALL_PRE_TAPROOT | VERIFY_TAPROOT`, so nothing needs to change in
-//!   the validator to make this work.
 //! * Trading a share for a bitcoin UTXO is a cross chain atomic swap. Taproot
 //!   on both sides allows adaptor signatures, where the swap is an ordinary key
 //!   path spend on each chain with no HTLC script and no preimage published.

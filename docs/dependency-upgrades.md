@@ -22,7 +22,7 @@ anything with C sources or unwinding behaviour: the release profile sets
 
 ## Upgrades that are not routine
 
-Four crates are in the Dependabot `ignore` list. Merging one of these without
+Three crates are in the Dependabot `ignore` list. Merging one of these without
 coordinating a release breaks the network or the on-disk store, so they are
 migrated by hand.
 
@@ -31,7 +31,6 @@ migrated by hand.
 | `libp2p` | p2p wire protocol. Nodes on different majors may negotiate the transport and then fail, which presents as a sync or peer-scoring bug rather than a version mismatch. |
 | `rocksdb` | on-disk format and the merge operator contract. |
 | `bitcoin` | consensus serialization, which is both the p2p wire format and the RocksDB key encoding. Ignored at **minor** too, because 0.32 -> 0.33 is semver-minor under cargo's 0.x rules. |
-| `bitcoinconsensus` | script validation. |
 
 For these, the gate above is necessary but not sufficient. Add:
 

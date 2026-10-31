@@ -4,13 +4,13 @@
 
 use crate::shares::share_block::ShareBlock;
 use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
-use crate::store::column_families::ColumnFamily;
+use crate::store::column_families::{ColumnFamily, OBSOLETE_COLUMN_FAMILIES};
 use crate::store::dag_store::{MAX_BLOCKS_PER_HEIGHT, MAX_UNCLES_DEPTH};
 use bitcoin::consensus::{Encodable, encode};
 use bitcoin::{BlockHash, Work};
 use rocksdb::{BlockBasedOptions, ColumnFamilyDescriptor, DB, Options as RocksDbOptions};
 use std::sync::{Arc, RwLock};
-use tracing::debug;
+use tracing::{debug, info};
 use writer::StoreError;
 
 pub mod block_tx_metadata;
@@ -23,7 +23,6 @@ pub mod prune_blocks;
 mod prune_shares;
 pub mod share_store;
 pub mod stored_user;
-pub mod transaction_store;
 pub mod user;
 pub mod writer;
 
@@ -31,10 +30,9 @@ pub mod writer;
 /// RocksDB as is used as the underlying database.
 /// We use column families to store different types of data, so that compactions are independent for each type.
 /// Key Value stores in column families:
-/// - block: share blocks
-/// - block_txids: txids for a block, to get transactions for a block. A tx can appear in multiple blocks.
-/// - inputs: inputs for a transaction, to get inputs for a tx.
-/// - outputs: outputs for a transaction, to get outputs for a tx. These can be marked as spent. So these are updated.
+/// - header: share headers
+/// - template_merkle_branches and bitcoin_coinbase: the rest of a share block's body.
+///   A stored bitcoin coinbase marks a stored body.
 #[allow(dead_code)]
 pub struct Store {
     path: String,
@@ -118,21 +116,44 @@ impl Store {
         opts
     }
 
+    /// Options for a column family `Store::new` opens only to drop.
+    ///
+    /// `txids_blocks` held merge operands, and RocksDB cannot compact merge
+    /// operands without the operator, so every obsolete family gets it: a
+    /// compaction that starts before the drop then finishes cleanly.
+    fn obsolete_cf_options() -> RocksDbOptions {
+        let mut opts = RocksDbOptions::default();
+        opts.set_merge_operator_associative("blockhash_list_merge", blockhash_list_merge);
+        opts
+    }
+
+    /// The obsolete column families present in the store at `path`.
+    ///
+    /// A path with no store yet has none. Any other failure to list them is
+    /// left for the open that follows to report.
+    fn obsolete_column_families_present(options: &RocksDbOptions, path: &str) -> Vec<String> {
+        match DB::list_cf(options, path) {
+            Ok(names) => names
+                .into_iter()
+                .filter(|name| OBSOLETE_COLUMN_FAMILIES.contains(&name.as_str()))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Create a new share store
+    ///
+    /// A writable store drops the column families earlier versions used and
+    /// this one does not (`OBSOLETE_COLUMN_FAMILIES`): RocksDB only opens a
+    /// store when every column family it holds is named, so they are opened
+    /// and then dropped. A read-only open may name a subset, so it leaves them.
     pub fn new(path: String, read_only: bool) -> Result<Self, StoreError> {
         // Point-lookup CFs get bloom filters to speed up existence checks
         // and reject negative lookups without disk I/O.
-        // Merge/iterator CFs (BlockIndex, BlockHeight, TxidsBlocks, Uncles)
+        // Merge/iterator CFs (BlockIndex, BlockHeight, Uncles)
         // skip bloom filters since they primarily use range scans or merges.
         let block_metadata_cf_descriptor =
             ColumnFamilyDescriptor::new(ColumnFamily::BlockMetadata, Self::cf_options_with_bloom());
-        let block_txids_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::BlockTxids, RocksDbOptions::default());
-        let inputs_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::Inputs, Self::cf_options_with_bloom());
-        let outputs_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::Outputs, Self::cf_options_with_bloom());
-        let tx_cf = ColumnFamilyDescriptor::new(ColumnFamily::Tx, Self::cf_options_with_bloom());
 
         // Configure BlockIndex column family with merge operator for efficient appends.
         // Bloom filter helps point lookups in get_children_blockhashes.
@@ -150,23 +171,11 @@ impl Store {
         let block_height_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::BlockHeight, block_height_opts);
 
-        // Configure TxidsBlocks column family with merge operator for efficient appends
-        // Each txid can be in multiple blocks - only one confirmed,
-        // but other valid PoW blocks could have the txids
-        let mut txids_blocks_opts = RocksDbOptions::default();
-        txids_blocks_opts
-            .set_merge_operator_associative("blockhash_list_merge", blockhash_list_merge);
-        let txids_blocks_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::TxidsBlocks, txids_blocks_opts);
-
         // Configure Uncles column family with merge operator for efficient appends.
         // Each Uncle can be included by multiple nephews.
         let mut uncles_opts = RocksDbOptions::default();
         uncles_opts.set_merge_operator_associative("blockhash_list_merge", blockhash_list_merge);
         let uncles_cf = ColumnFamilyDescriptor::new(ColumnFamily::Uncles, uncles_opts);
-
-        let bitcoin_txids_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::BitcoinTxids, RocksDbOptions::default());
 
         let share_cf = ColumnFamilyDescriptor::new(ColumnFamily::Share, RocksDbOptions::default());
         let user_cf =
@@ -175,9 +184,6 @@ impl Store {
             ColumnFamilyDescriptor::new(ColumnFamily::UserIndex, RocksDbOptions::default());
         let metadata_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::Metadata, RocksDbOptions::default());
-
-        let spends_index_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::SpendsIndex, Self::cf_options_with_bloom());
 
         let header_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::Header, Self::cf_options_with_bloom());
@@ -192,22 +198,15 @@ impl Store {
         let found_blocks_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::FoundBlocks, RocksDbOptions::default());
 
-        let cfs = vec![
+        let mut cfs = vec![
             block_metadata_cf_descriptor,
-            block_txids_cf,
-            txids_blocks_cf,
             uncles_cf,
-            inputs_cf,
-            outputs_cf,
-            tx_cf,
             block_index_cf,
             block_height_cf,
-            bitcoin_txids_cf,
             share_cf,
             user_cf,
             user_index_cf,
             metadata_cf,
-            spends_index_cf,
             header_cf,
             template_merkle_branches_cf,
             bitcoin_coinbase_cf,
@@ -221,7 +220,18 @@ impl Store {
         let db = if read_only {
             DB::open_cf_descriptors_read_only(&db_options, path.clone(), cfs, false)?
         } else {
-            DB::open_cf_descriptors(&db_options, path.clone(), cfs)?
+            let obsolete = Self::obsolete_column_families_present(&db_options, &path);
+            cfs.extend(
+                obsolete
+                    .iter()
+                    .map(|name| ColumnFamilyDescriptor::new(name, Self::obsolete_cf_options())),
+            );
+            let db = DB::open_cf_descriptors(&db_options, path.clone(), cfs)?;
+            for name in &obsolete {
+                db.drop_cf(name)?;
+                info!("Dropped obsolete column family {name} from the store");
+            }
+            db
         };
         let store = Self {
             path,
@@ -359,13 +369,6 @@ impl Store {
 
         *self.genesis_blockhash.write().unwrap() = Some(blockhash);
 
-        // Genesis is coinbase-only. No need to make sure to call
-        // `add_spends_for_block`.
-        assert_eq!(
-            genesis.transactions.iter().len(),
-            1,
-            "Genesis should only have one transaction, the coinbase."
-        );
         self.append_to_confirmed(&blockhash, 0, &mut metadata, batch)?;
         Ok(())
     }
@@ -785,6 +788,54 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!(parsed.contains(&hash1));
         assert!(parsed.contains(&hash2));
+    }
+
+    /// A store an earlier version wrote holds column families this version
+    /// no longer names. It must still open, keep its data, and lose the
+    /// obsolete families, including one holding merge operands.
+    #[test]
+    fn test_store_with_obsolete_column_families_opens_and_drops_them() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().to_str().unwrap().to_string();
+        let blockhash = BlockHash::from_byte_array([0x5a; 32]);
+        {
+            let store = Store::new(path.clone(), false).unwrap();
+            let mut batch = Store::get_write_batch();
+            store
+                .set_height_to_blockhash(&blockhash, 7, &mut batch)
+                .unwrap();
+            store.commit_batch(batch).unwrap();
+        }
+        {
+            let mut options = RocksDbOptions::default();
+            options.create_missing_column_families(true);
+            let mut names = DB::list_cf(&options, &path).unwrap();
+            names.push("tx".to_string());
+            names.push("txids_blocks".to_string());
+            // Every family gets the merge operator, which the merge-operator
+            // families need and the others ignore.
+            let descriptors: Vec<ColumnFamilyDescriptor> = names
+                .iter()
+                .map(|name| ColumnFamilyDescriptor::new(name, Store::obsolete_cf_options()))
+                .collect();
+            let db = DB::open_cf_descriptors(&options, &path, descriptors).unwrap();
+            let tx_cf = db.cf_handle("tx").unwrap();
+            db.put_cf(&tx_cf, b"txid", b"transaction").unwrap();
+            let txids_blocks_cf = db.cf_handle("txids_blocks").unwrap();
+            db.merge_cf(&txids_blocks_cf, b"txid", consensus::serialize(&blockhash))
+                .unwrap();
+        }
+
+        let store = Store::new(path.clone(), false).unwrap();
+
+        assert_eq!(store.get_blockhashes_for_height(7), vec![blockhash]);
+        let names = DB::list_cf(&RocksDbOptions::default(), &path).unwrap();
+        assert!(!names.contains(&"tx".to_string()), "names: {names:?}");
+        assert!(
+            !names.contains(&"txids_blocks".to_string()),
+            "names: {names:?}"
+        );
+        assert!(names.contains(&String::from(ColumnFamily::Header)));
     }
 
     #[test]

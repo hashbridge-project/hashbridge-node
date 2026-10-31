@@ -9,7 +9,6 @@ pub mod genesis;
 pub mod handle_stratum_share;
 pub mod share_block;
 pub mod share_commitment;
-pub mod transactions;
 pub mod validation;
 pub(crate) mod witness_commitment;
 

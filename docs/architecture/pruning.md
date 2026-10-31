@@ -5,17 +5,19 @@ the design and remain consistent with the design choices.**
 # Pruning Architecture
 
 This document describes how P2Poolv2 handles chain pruning. It covers
-efficient syncing, validating blocks in two zones, enforcing output
-spendability, and deleting old block bodies.
+efficient syncing, validating blocks in two zones, and deleting old block
+bodies.
 
 **Status.**
-- Implemented: header sync, body fetch, two-zone validation, output
-  spendability, the confirmation pipeline, block body deletion and the
-  reorg depth limit ("Block Body Pruning").
+- Implemented: header sync, body fetch, two-zone validation, the
+  confirmation pipeline, block body deletion and the reorg depth limit
+  ("Block Body Pruning").
 - Open: the reorg depth limit redoes its refusal on every announcement of a
   refused block (see "Reorg Depth Limit").
-- Designed, not implemented: the missing-input marker ("Missing Input at
-  Write Time").
+- Removed: shares no longer carry transactions of their own, so the output
+  spendability rules, the transaction column families and the missing-input
+  design that depended on them are gone. A share body is its bitcoin
+  coinbase and coinbase merkle branch.
 
 ## Overview
 
@@ -25,17 +27,17 @@ constants:
 
 - **PAYOUT_DEPTH** (127,008 blocks, ~14.7 days): `COINBASE_MATURITY`
   (6,048) plus `PPLNS_WINDOW_SHARES` (120,960). Blocks within this depth
-  get full transaction validation. It covers every share a coinbase near
+  get full validation. It covers every share a coinbase near
   the tip can pay: the maturity skip and then the PPLNS window (see
   `payout-distribution.md`).
 - **PRUNE_DEPTH** (254,016 blocks, ~29.4 days): `2 * PAYOUT_DEPTH`.
   Blocks within this depth have their bodies retained. Blocks between
   PRUNE_DEPTH and PAYOUT_DEPTH get PoW-only body validation.
 
-The second `PAYOUT_DEPTH` exists for output availability. A block at the
-bottom of the full-validation zone, `tip - PAYOUT_DEPTH`, may spend
-outputs up to `PAYOUT_DEPTH` older than itself (see "Output
-Spendability"), so their bodies must still be held.
+The second `PAYOUT_DEPTH` was sized for share chain outputs, which a block
+at the bottom of the full-validation zone could spend up to `PAYOUT_DEPTH`
+back. Shares no longer carry transactions, so nothing reads those bodies
+now; `PRUNE_DEPTH` is unchanged until it is resized deliberately.
 
 ### Constants
 
@@ -54,13 +56,11 @@ Defined in `accounting/payout/sharechain_pplns/pplns_window.rs`.
 
 **Validity rules are measured from the block, so every node agrees.**
 These are:
-- spend expiry, `coinbase_root_height >= h - PAYOUT_DEPTH`;
-- coinbase maturity;
-- the PPLNS anchor on the block's parent;
+- the PPLNS anchor on the block's parent, with its maturity skip;
 - uncle depth.
 
-The spending block's height `h` fixes each of them, and none depends on
-a node's tip.
+The block's own height fixes each of them, and none depends on a node's
+tip.
 
 **Storage boundaries are measured from each node's own tip, so they are
 local.** These are:
@@ -72,10 +72,9 @@ They decide what a node stores, never whether a block is valid. Nodes
 with different tips have different prune heights and still reach the
 same verdict on every block.
 
-Every output below `prune_height` has a root below `tip - 2 *
-PAYOUT_DEPTH`, so no block this node fully validates can spend it. That
-makes deletion safe. The reasoning only runs one way: an output is
-unspendable by rule, so it is safe to delete. Validity is never
+No block this node fully validates reads a body below `prune_height`:
+validation reads the block's own body and its uncles' bodies, all within
+`PAYOUT_DEPTH` of the tip. That makes deletion safe. Validity is never
 inferred from data being absent.
 
 **Two effects of different tips remain, and both are accepted.**
@@ -151,20 +150,18 @@ relative to the candidate tip:
 ### Prune zone (height <= tip - PAYOUT_DEPTH)
 
 `validate_below_pplns_depth` runs:
+- Coinbase proof, and the body matching the header
 - Pool difficulty (PoW)
 - Uncle validity
 - Block size
-- Transaction count
 
-Skips: coinbase structure, merkle root, witness commitment,
-transaction structure, script verification, prevout validation, MTP,
-bitcoin coinbase payout verification.
+Skips: uncle bodies, MTP, bitcoin coinbase payout verification.
 
 ### PPLNS zone (height > tip - PAYOUT_DEPTH)
 
 `validate_share_block` runs all checks. `validate_with_chain_context`
-runs MTP, bitcoin coinbase payout, and prevout validation before
-promotion to confirmed.
+runs MTP and bitcoin coinbase payout validation before promotion to
+confirmed.
 
 ### Zone determination
 
@@ -181,64 +178,6 @@ Relevant code:
   `validate_below_pplns_depth`)
 - `node/validation_worker.rs` (`validate_and_emit`)
 - `node/organise_worker.rs` (`validate_and_promote_block`)
-
-## Output Spendability (coinbase_root_height)
-
-Each `StoredTxOut` carries a `coinbase_root_height` field: the block
-height of the oldest coinbase ancestor in the output's spending chain.
-
-### Computation (store-at-write)
-
-- Coinbase outputs: `coinbase_root_height = block_height`
-- Spending tx outputs: `coinbase_root_height = min(coinbase_root_height
-  of all inputs)`
-
-Computed at write time in `add_sharechain_txs`. In-block spending
-chains (output created and spent within the same block) use a
-batch-local `HashMap` cache since uncommitted batch data is not
-readable from RocksDB.
-
-### Validation
-
-`validate_prevouts` computes `min_coinbase_root_height = block_height -
-PAYOUT_DEPTH` from the spending block's own height and passes it to
-`check_prevouts`. Outputs with `coinbase_root_height <
-min_coinbase_root_height` are rejected in the same batch read that checks
-output existence and coinbase maturity -- one pass covers all three.
-
-A coinbase output cannot be spent before depth `COINBASE_MATURITY`, so
-expiring at `PAYOUT_DEPTH` keeps a full `PPLNS_WINDOW_SHARES` of spendable
-life after it matures: depths `COINBASE_MATURITY` to `PAYOUT_DEPTH - 1`.
-
-### Why store-at-write, not walk-at-validation
-
-A walk-at-validation approach was evaluated: walk the spending chain
-back to the coinbase during `validate_prevouts`. Rejected because an
-attacker can build spending chains up to ~12 million hops deep
-(127,008 blocks x 99 txs/block), creating a DoS of ~24 seconds per
-input validation. Store-at-write is O(1) at validation time and
-O(inputs) at write time, bounded by block size (~5000 inputs max).
-
-### Error handling
-
-- `min_coinbase_root_height_for_inputs` returns `StoreError` if any
-  input output is missing or undecodable (prevents persisting height 0
-  which would make outputs permanently unspendable). A missing input
-  currently leaves the block unstored and not marked invalid. The
-  planned fix records an explicit unknown root instead of an error
-  (see "Missing Input at Write Time").
-- `compute_block_height_from_parent` returns `StoreError` if parent
-  metadata is missing (genesis is special-cased to height 0).
-- The parent's `expected_height` is required in `validate_prevouts`; its
-  absence is propagated as `StoreAccess` rather than defaulted to 0,
-  which would disable the spend rule.
-
-Relevant code:
-- `store/transaction_store.rs` (`StoredTxOut`,
-  `min_coinbase_root_height_for_inputs`,
-  `check_prevouts`)
-- `store/share_store.rs` (`compute_block_height_from_parent`)
-- `shares/validation/mod.rs` (`validate_prevouts`)
 
 ## Confirmation Pipeline (prune-zone promotion)
 
@@ -267,11 +206,6 @@ downstream functions to avoid inconsistency from concurrent updates.
    organise_header). Missing headers also error rather than silently
    assuming no uncles.
 
-3. **`put_confirmed_entry`**: only calls `add_spends_for_block` when
-   `share_block_exists` returns true. Prune-zone blocks without body
-   data get the confirmed height index entry but no SpendsIndex
-   population.
-
 ### Consistency
 
 `organise_block` reads candidate_tip_height once and derives
@@ -280,20 +214,11 @@ prune_height from it. This single snapshot is passed to
 `reorg_confirmed`, and `try_fallback_confirmation` to avoid divergence
 from concurrent header arrivals advancing the candidate tip.
 
-### Safety
-
-Prune-zone blocks without SpendsIndex entries cannot cause
-double-spend acceptance:
-- Their outputs have `coinbase_root_height` below `tip - PAYOUT_DEPTH`
-- `check_prevouts` rejects spending those outputs
-- SpendsIndex is only needed for outputs that CAN be spent
-
 Relevant code:
 - `store/organise/organise_block.rs` (`organise_block`,
   `find_promotable_candidates`, `contiguous_candidates_with_block_data`)
-- `store/organise/confirmed.rs` (`put_confirmed_entry`,
-  `all_block_and_uncle_data_available`, `should_extend_confirmed`,
-  `reorg_confirmed`)
+- `store/organise/confirmed.rs` (`all_block_and_uncle_data_available`,
+  `should_extend_confirmed`, `reorg_confirmed`)
 
 ## Block Body Pruning
 
@@ -305,8 +230,7 @@ Relevant code:
 | `TemplateMerkleBranches` | kept forever | `getheaders` sends each header with its branch (`receivers/getheaders.rs`) |
 | `FoundBlocks` | kept forever | Never pruned (`metrics.md`) |
 | `Uncles` | kept | Small, and derived from headers |
-| `BlockTxids`, `BitcoinTxids`, `BitcoinCoinbase` | deleted below the prune target | Body data. Nothing writes `BitcoinTxids` yet; its key is deleted anyway so a future writer cannot leak data |
-| `Tx`, `Inputs`, `Outputs`, `TxidsBlocks`, `SpendsIndex` | deleted below the prune target, unless a kept block still includes the txid | Body data that can be shared between blocks |
+| `BitcoinCoinbase` | deleted below the prune target | Body data, and the marker of a stored body |
 | candidate `BlockHeight` entries | deleted at every height below the prune target | Far below the confirmed tip they duplicate the confirmed entries |
 
 Out of scope:
@@ -349,32 +273,16 @@ The work is split in two:
   commits the batch.
 - `ChainStoreHandle::prune_block_bodies(from, target)` sends one chunk command
   per `PRUNE_INTERVAL` heights, so normal writes run between chunks. It
-  returns `PruneStats` (blocks and transactions deleted).
+  returns `PruneStats` (blocks deleted).
 
 For each chunk:
 
 1. **Enumerate.** Use the `h:` height lists to find every block at each
    height, including forks and uncles. Genesis (height 0) is never pruned.
-2. **Find bodies.** Read `BlockTxids` with one `multi_get`. Blocks with no
-   entry are header-only and have nothing to delete.
-3. **Reference check.** Read `TxidsBlocks` for the txids, then the
-   referencing blocks' heights from `BlockMetadata`. A referencer is kept
-   when its height is at or above the chunk end, or when its metadata or
-   height is missing (kept to be safe).
-   - A txid with no kept referencer is deleted.
-   - A txid with a kept referencer has its `TxidsBlocks` list rewritten
-     without the pruned blocks.
-
-   Share coinbase txids are unique, because the coinbase `script_sig`
-   pushes the weak bitcoin block hash (`shares/transactions/coinbase.rs`).
-   Sharing only happens for a non-coinbase transaction included in several
-   blocks.
-4. **Delete transactions.** Read the input and output counts from `Tx`
-   metadata, then delete `Tx[txid]`, `Inputs[txid:i]`, `Outputs[txid:o]`,
-   `SpendsIndex[txid:o]` and `TxidsBlocks[txid]`.
-5. **Delete per-block data:** `BlockTxids`, `BitcoinTxids` and
-   `BitcoinCoinbase`.
-6. **Delete the candidate index entry** (`height:c` in `BlockHeight`) at
+2. **Find bodies.** Read `BitcoinCoinbase` with one `multi_get`. Blocks
+   with no entry are header-only and have nothing to delete.
+3. **Delete per-block data:** `BitcoinCoinbase`.
+4. **Delete the candidate index entry** (`height:c` in `BlockHeight`) at
    every height in the chunk.
    - Promotion reads candidates above the confirmed tip, so this needs the
      confirmed tip above the chunk. Pruning only runs while the node is
@@ -384,12 +292,11 @@ For each chunk:
 
 An interrupted chunk repeats cleanly: every delete is idempotent.
 
-`share_block_exists` keys off `BlockTxids`. The gates already accept a
-missing body below `prune_height`, so they need no other change.
+`share_block_exists` keys off `BitcoinCoinbase`. The gates already accept
+a missing body below `prune_height`, so they need no other change.
 
 Reorg-out of a pruned confirmed block needs no new code:
-`rewind_confirmed_entries` reads an empty transaction list, and step 4
-already deleted the block's spends.
+`rewind_confirmed_entries` reads only the height index and metadata.
 
 ### Start point
 
@@ -432,7 +339,7 @@ Pruning is fully automatic. There is no CLI command and no API trigger.
   The start search only runs when both gates pass.
 - **No startup prune.** An ungated prune could run while the confirmed
   chain lags the candidate chain, for example after a restart mid-sync, and
-  step 6 would delete candidate entries promotion still needs. After a
+  step 4 would delete candidate entries promotion still needs. After a
   restart the backlog is pruned on the first tick once the node is current.
 - **No manual compaction.** The body column families are keyed by hash, not
   height, so a manual compaction would rewrite each of them whole. It is
@@ -496,17 +403,11 @@ What different attacks achieve:
 | A lower tip by itself (a lighter fork, a withheld chain) | Harmless: lighter branches are never followed, and the 360-height gap absorbs honest tip drops |
 | A heavier branch forking above the prune target | Followed normally; every body it needs is still held |
 | A heavier branch forking below the prune target | Refused. Building one means out-working about 29.4 days of the whole pool. Honest nodes keep confirming and mining their own chain |
-| Spending a pruned output | Needs share transactions, which do not exist yet. With them, the limit must tighten (below) |
 | A fake tall tip to move the prune target up | Blocked: headers are PoW-bound, and pruning only runs while `is_current()` |
 
 Fresh nodes syncing from genesis have no competing fork, so they are
 unaffected. Two nodes could only diverge over a majority fork more than
 29.4 days deep, depending on which branch each saw first. That is accepted.
-
-**With share transactions** the limit must tighten to a fork depth of about
-`PAYOUT_DEPTH + PRUNE_INTERVAL` (~14.7 days). Otherwise a valid in-zone
-spend could need a deleted output after a deep, height-dropping reorg. See
-"Missing Input at Write Time".
 
 **Open issue: the refusal is not remembered.** The node redoes it on every
 announcement of a block on the refused branch: it sends `getheaders`, gets
@@ -523,7 +424,7 @@ refused.
 
 - Store level (`store/prune_blocks.rs`): one test per case of the
   boundaries, `get_range_to_prune`, `find_prune_start`, the chunk deletes,
-  shared txids, forks, reruns and the writer guard.
+  forks, reruns and the writer guard.
 - Serving (`p2poolv2_tests/src/pruned_serving_test.rs`): the real
   `getheaders` and `getdata` handlers against a pruned store, and the
   locator.
@@ -541,80 +442,13 @@ refused.
 ### Deferred
 
 - **Conditional deletes.** The chunk deletes candidate entries for every
-  height, `SpendsIndex` rows for every output (most are unspent) and the
-  unused `BitcoinTxids` key without checking that they exist, and each
-  delete writes a tombstone, again on every rerun. Checking each set with
-  one `multi_get` first and deleting only present keys would avoid that.
+  height without checking that they exist, and each delete writes a
+  tombstone, again on every rerun. Checking them with one `multi_get` first
+  and deleting only present keys would avoid that.
 - **Bitcoin header store (#652).** When it lands it keeps at least
   `PAYOUT_DEPTH + PRUNE_DEPTH` plus one retarget period, about 8,400
   headers (see `mine-on-bitcoin-chain.md` "Retention"). Its pruning belongs
   in the same background task.
-
-## Missing Input at Write Time (decided, deferred)
-
-**Problem.** `add_sharechain_txs` computes root heights at write time,
-before validation, for every block. `min_coinbase_root_height_for_inputs`
-returns `StoreError::NotFound` for a missing input, and
-`store_and_emit_validation` returns `Err`. The block is then neither
-stored nor marked Invalid. Two cases hit this:
-
-- **(a) A block in the full-validation zone whose input does not
-  exist.**
-  - The block is invalid by rule, but it never reaches
-    `validate_prevouts`.
-  - This can happen today. It costs one share of PoW and earns nothing.
-  - The body is re-fetched every 10s, confirmation stalls, and the
-    block's descendants wait in the parent-wait buffer.
-  - It heals on its own: honest miners fork around the block, and the
-    candidate chain moves to their branch.
-- **(b) A PoW-only-zone block spending a real output from below this
-  node's `prune_height`.**
-  - The block is valid. The input is within the block's own window,
-    `>= h - PAYOUT_DEPTH`, but below `tip - PRUNE_DEPTH`, so this node
-    never fetched it. Marking the block invalid would split nodes.
-  - This cannot happen yet, because no non-coinbase share transactions
-    exist (`handle_stratum_share.rs` TODO).
-  - Once they exist, a valid block on the best chain becomes
-    unstorable, and that stall does not heal.
-
-**Fix.** `StoredTxOut` gets `enum CoinbaseRoot { Height(u32), Unknown }`.
-- **Write.** Record `Unknown` only when an input is not found. Read and
-  decode errors still propagate.
-- **Propagate.** `Unknown` is the bottom value: a transaction with any
-  `Unknown` input writes `Unknown` outputs.
-- **Validate.** `check_prevouts` rejects it with
-  `PrevoutRejection::UnknownCoinbaseRoot`.
-- **Display.** The wallet API shows such outputs as unknown or expired.
-
-What this gives each case:
-- In (a), the block is stored, and `validate_prevouts` marks it Invalid.
-- In (b), the true root is below `prune_height`. Any spender this node
-  fully validates needs a root above that, so rejecting `Unknown`
-  matches every node that holds the true value.
-- The ancestry gate guarantees that every ancestor body at or above
-  `prune_height` is present, so a missing input is always one of these
-  two cases.
-
-**Why a marker, not 0:**
-- Genesis coinbase outputs really do have root height 0.
-- The "never persist height 0" rule (see "Error handling") stays true.
-- The enum makes every reader handle `Unknown`.
-
-**Cost.** One byte per output. A chain reset is planned, so no
-migration is needed.
-
-**When.** The fix goes in before, or together with, share
-transactions, and is not part of the pruning work. Its tests:
-- an in-zone block spending a missing output is stored and marked
-  Invalid;
-- a PoW-only block spending an unfetched output is stored, gets
-  `Unknown` outputs, and is confirmed;
-- spending an `Unknown` output is rejected with `UnknownCoinbaseRoot`;
-- `Height(0)` stays distinct from `Unknown`.
-
-**Not taken:** keeping bodies down to `tip - 3 * PAYOUT_DEPTH` to
-compute exact roots. That is 50% more body storage for values that can
-never matter.
 
 ## Decisions (2026-10-15)
 
@@ -625,8 +459,6 @@ never matter.
 - **Uncapped coinbase payout outputs are accepted.** Pruning holds
   `PRUNE_DEPTH` blocks of coinbases, about 8 GB at 1,000 miners. Capping
   outputs is a payout design change, tracked separately.
-- **A missing input at write time gets an unknown-root marker,** which
-  is deferred until share transactions land.
 
 ## Decisions (2026-10-16 to 2026-10-18, implementation)
 
@@ -635,11 +467,10 @@ never matter.
   watermark would have to be kept consistent with the store, and later
   cleanup would be harder.
 - **Candidate index entries are deleted at every height below the prune
-  target,** not only below the confirmed tip (pruner step 6).
+  target,** not only below the confirmed tip (pruner step 4).
 - **Fully automatic.** No CLI command and no API trigger.
 - **A fixed 6 hour interval,** in code. The
   `store.background_task_frequency_hours` option is removed.
-- **`BitcoinTxids` keys are deleted** although nothing writes them yet.
 - **A reorg depth limit at the prune target,** refusing forks below it.
 - **No manual compaction and no startup prune** (see "Triggering").
 - **Separate tasks per pool mode:** block body pruning in P2Poolv2 mode,

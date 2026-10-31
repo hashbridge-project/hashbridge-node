@@ -150,7 +150,7 @@ fn main() {
         if height >= prune_boundary {
             if !store.share_block_exists(&blockhash) {
                 summary.error(format!(
-                    "h:{height} {blockhash} - block data missing (no txids in BlockTxids CF)"
+                    "h:{height} {blockhash} - block data missing (no bitcoin coinbase in BitcoinCoinbase CF)"
                 ));
             }
 
@@ -158,10 +158,10 @@ fn main() {
             let share = store.get_share(&blockhash);
             match &share {
                 Some(share_block) => {
-                    // 5. Verify transactions non-empty (at least coinbase)
-                    if share_block.transactions.is_empty() {
+                    // 5. Verify the share carries a bitcoin coinbase
+                    if !share_block.bitcoin_coinbase.is_coinbase() {
                         summary.error(format!(
-                            "h:{height} {blockhash} - share has zero transactions (expected at least coinbase)"
+                            "h:{height} {blockhash} - share's bitcoin coinbase is not a coinbase"
                         ));
                     }
                 }

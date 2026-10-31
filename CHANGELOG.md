@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release changes the share block encoding on the wire. Share hashes,
+the genesis hashes and the protocol string are unchanged, but nodes on either
+side of it cannot exchange share blocks.
+
+### Changed
+
+- A share block is its header, its bitcoin coinbase and that coinbase's
+  merkle branch. It no longer carries a transaction list, so the P2P
+  `ShareBlock` message drops it. Share block JSON with a `transactions` key
+  still loads, and the key is ignored.
+- Every share commits the empty share witness root (all zeros, the value
+  every share already carried), and block validation rejects any other.
+- A stored bitcoin coinbase now marks a stored block body.
+- Opening a store drops the column families of the transaction layer
+  (`block_txids`, `txids_blocks`, `bitcoin_txids`, `inputs`, `outputs`, `tx`,
+  `spends_index`), so an existing store keeps working.
+- `/share?full=true` and the CLI `share --full` report the bitcoin coinbase
+  txid instead of transaction ids.
+
+### Removed
+
+- The sharechain transaction layer: the share coinbase, script, value, sigop
+  and prevout validation, the transaction store, and the double-spend checks
+  at confirmation. Nothing but the share coinbase was ever created, and
+  nothing spent it.
+- The `Transaction` P2P message, transaction inventory and `GetData::Txid`.
+  Their discriminants stay reserved.
+- The `/transaction` API endpoint, the CLI `transactions` command and the
+  `share_block_transactions` options of `/share_headers` and the CLI
+  `shares` command.
+- The `bitcoinconsensus` dependency.
+
 ## [v0.16.2] - 2026-10-21
 
 ### Added

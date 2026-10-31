@@ -66,18 +66,18 @@ pub struct CoinbaseProof {
     /// Length in bytes of the coinbase prefix, a multiple of
     /// `SHA256_BLOCK_SIZE`.
     pub prefix_length: u32,
-    /// Witness root over the share's non-coinbase transactions
-    /// (`compute_witness_root`), the one commitment input not otherwise on the
-    /// header.
+    /// The share witness root, the one commitment input not otherwise on the
+    /// header. Shares carry no transactions of their own, so it is always
+    /// `empty_share_witness_root()`; the slot is kept so share hashes are
+    /// unchanged.
     ///
     /// Carrying it unchecked is safe: it is part of the commitment preimage,
     /// so reusing a bitcoin header under another root would need a second
-    /// preimage of the commitment hash. The admission gate checks it against
-    /// the block's transactions.
+    /// preimage of the commitment hash. The admission gate checks it is the
+    /// empty root.
     ///
     /// Fixtures written before the rename carry it as `non_coinbase_root`;
-    /// for a block with no share transactions, the only kind there is, the
-    /// two roots are both all zeros.
+    /// both are all zeros.
     #[serde(alias = "non_coinbase_root")]
     pub share_witness_root: WitnessMerkleNode,
 }

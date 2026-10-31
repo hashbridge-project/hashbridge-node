@@ -7,8 +7,7 @@
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
-use crate::shares::share_block::{ShareBlock, ShareHeader, ShareTransaction};
-use crate::shares::transactions::coinbase::build_sharechain_coinbase_transaction;
+use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::stratum::emission::Emission;
 use std::error::Error;
 use tracing::debug;
@@ -32,23 +31,6 @@ pub async fn handle_stratum_share(
         coinbase_proof,
     } = emission;
 
-    // TODO: Get share chain transactions and use them here. When
-    // non-coinbase share transactions are added, pass them to
-    // build_sharechain_coinbase_transaction so the BIP141 witness
-    // commitment covers their wtxids.
-    let other_share_transactions: Vec<ShareTransaction> = Vec::new();
-    // The weak block hash is what makes this coinbase unique to this
-    // share.
-    let share_coinbase = build_sharechain_coinbase_transaction(
-        &share_commitment.miner_address,
-        header.block_hash(),
-        &other_share_transactions,
-    );
-
-    let mut share_transactions = Vec::with_capacity(1 + other_share_transactions.len());
-    share_transactions.push(ShareTransaction(share_coinbase));
-    share_transactions.extend(other_share_transactions);
-
     let share_header = ShareHeader::from_commitment_and_header(
         share_commitment,
         header,
@@ -58,15 +40,11 @@ pub async fn handle_stratum_share(
 
     let share_block = ShareBlock {
         header: share_header,
-        transactions: share_transactions,
         template_merkle_branches,
         bitcoin_coinbase,
     };
 
-    debug!(
-        "Built share to add with {} txs",
-        share_block.transactions.len()
-    );
+    debug!("Built share {} to add", share_block.block_hash());
 
     chain_store_handle
         .add_share_block_and_organise_header(share_block.clone())
@@ -150,13 +128,14 @@ mod tests {
             .returning(|_| Ok(None));
 
         let emission = create_test_emission_with_commitment();
+        let expected_bitcoin_coinbase = emission.bitcoin_coinbase.clone();
 
         let result = handle_stratum_share(emission, &mock_chain_store).await;
 
         assert!(result.is_ok());
         let share_block = result.unwrap();
-        // Verify the share block has the expected structure
-        assert_eq!(share_block.transactions.len(), 1); // One share coinbase
+        // The share block carries the emission's bitcoin coinbase
+        assert_eq!(share_block.bitcoin_coinbase, expected_bitcoin_coinbase);
     }
 
     /// Regression test: a locally mined share must be persisted and have

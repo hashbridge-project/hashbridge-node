@@ -34,8 +34,6 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "rocksdb"
         update-types: ["version-update:semver-major"]
-      - dependency-name: "bitcoinconsensus"
-        update-types: ["version-update:semver-major"]
       # bitcoin is ignored at minor too. Under cargo's 0.x rules 0.32 -> 0.33 is
       # semver-minor, but it is a consensus-serialization change affecting both
       # the p2p wire format and RocksDB keys.

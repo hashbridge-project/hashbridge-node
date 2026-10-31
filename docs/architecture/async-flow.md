@@ -134,7 +134,7 @@ Per-share storage breakdown:
 | ShareHeader (with uncles) | ~282 B   | ~34 MB      |
 | BlockMetadata           | 38 B       | ~4.6 MB     |
 | Indexes (height, children) | ~64 B   | ~7.7 MB     |
-| Coinbase tx + share txids | ~120 B   | ~14.5 MB    |
+| Bitcoin coinbase        | ~120 B     | ~14.5 MB    |
 | Bitcoin txids (~2000/share) | ~64 KB  | ~7.7 GB     |
 
 Bitcoin transaction bodies are deduplicated across shares (~60 shares per

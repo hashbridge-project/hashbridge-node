@@ -4,12 +4,12 @@
 
 use crate::node::p2p_message_handlers::MAX_HEADERS_IN_RESPONSE;
 use crate::shares::coinbase_proof::MAX_COINBASE_MERKLE_BRANCH_LENGTH;
-use crate::shares::share_block::{ShareBlock, ShareHeader, Txids};
+use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
 use bitcoin::consensus::{Decodable, Encodable, encode};
 use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::io::{Read, Write};
-use bitcoin::{BlockHash, TxMerkleNode, Txid, VarInt};
+use bitcoin::{BlockHash, TxMerkleNode, VarInt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -22,7 +22,7 @@ use std::fmt::Display;
 /// 5 MB block-relay limit: the largest legitimate message is a `ShareHeaders`
 /// batch of `MAX_HEADERS_IN_RESPONSE` plus up to one height of overshoot
 /// (~1 MB of worst-case headers and branches); a `ShareBlock` is bounded by its 200 KB
-/// transaction limit. `test_full_share_headers_response_fits_max_message_size`
+/// body limit. `test_full_share_headers_response_fits_max_message_size`
 /// guards the margin.
 pub const MAX_P2P_MESSAGE_SIZE: usize = 1024 * 1024;
 
@@ -42,7 +42,7 @@ mod message_discriminants {
     pub const SHARE_HEADERS: u8 = 4;
     pub const SHARE_BLOCK: u8 = 5;
     pub const GET_DATA: u8 = 6;
-    pub const TRANSACTION: u8 = 7;
+    // 7 was TRANSACTION, a share chain transaction. Reserved.
     pub const HANDSHAKE: u8 = 8;
     pub const ACK: u8 = 9;
 }
@@ -50,13 +50,13 @@ mod message_discriminants {
 /// InventoryMessage discriminants to determine the type of inventory message
 mod inventory_discriminants {
     pub const BLOCK_HASHES: u8 = 0;
-    pub const TRANSACTION_HASHES: u8 = 1;
+    // 1 was TRANSACTION_HASHES, share chain txids. Reserved.
 }
 
 /// GetData discriminants to determine the type of get data message
 mod getdata_discriminants {
     pub const BLOCK: u8 = 0;
-    pub const TXID: u8 = 1;
+    // 1 was TXID, a share chain transaction. Reserved.
 }
 
 /// P2P network messages, encoded using bitcoin consensus_encode
@@ -72,7 +72,6 @@ pub enum Message {
     ShareHeaders(ShareHeaderBatch),
     ShareBlock(ShareBlock),
     GetData(GetData),
-    Transaction(bitcoin::Transaction),
     Handshake(HandshakeData),
     /// Acknowledgment response for request-response messages that
     /// sometimes do not need to send a meaningful return payload
@@ -156,7 +155,6 @@ impl Message {
             Message::ShareHeaders(_) => "ShareHeaders",
             Message::ShareBlock(_) => "ShareBlock",
             Message::GetData(_) => "GetData",
-            Message::Transaction(_) => "Transaction",
             Message::Handshake(_) => "Handshake",
             Message::Ack => "Ack",
         }
@@ -388,11 +386,6 @@ impl Encodable for Message {
                 len += data.consensus_encode(w)?;
                 Ok(len)
             }
-            Message::Transaction(tx) => {
-                let mut len = TRANSACTION.consensus_encode(w)?;
-                len += tx.consensus_encode(w)?;
-                Ok(len)
-            }
             Message::Handshake(handshake_data) => {
                 let mut len = HANDSHAKE.consensus_encode(w)?;
                 len += handshake_data.tip_height.consensus_encode(w)?;
@@ -427,9 +420,6 @@ impl Decodable for Message {
             )?)),
             SHARE_BLOCK => Ok(Message::ShareBlock(ShareBlock::consensus_decode(r)?)),
             GET_DATA => Ok(Message::GetData(GetData::consensus_decode(r)?)),
-            TRANSACTION => Ok(Message::Transaction(
-                bitcoin::Transaction::consensus_decode(r)?,
-            )),
             HANDSHAKE => Ok(Message::Handshake(HandshakeData {
                 tip_height: u32::consensus_decode(r)?,
                 tip_hash: BlockHash::consensus_decode(r)?,
@@ -486,11 +476,10 @@ impl Decodable for RawMessage {
 }
 
 /// The inventory message used to tell a peer what we have in our inventory.
-/// The message can be used to tell the peer about share headers, blocks, or transactions that this peer has.
+/// The message can be used to tell the peer about share headers or blocks that this peer has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InventoryMessage {
     BlockHashes(Vec<BlockHash>),
-    TransactionHashes(Txids),
 }
 
 impl Encodable for InventoryMessage {
@@ -500,11 +489,6 @@ impl Encodable for InventoryMessage {
             InventoryMessage::BlockHashes(hashes) => {
                 let mut len = BLOCK_HASHES.consensus_encode(w)?;
                 len += hashes.consensus_encode(w)?;
-                Ok(len)
-            }
-            InventoryMessage::TransactionHashes(txids) => {
-                let mut len = TRANSACTION_HASHES.consensus_encode(w)?;
-                len += txids.consensus_encode(w)?;
                 Ok(len)
             }
         }
@@ -519,9 +503,6 @@ impl Decodable for InventoryMessage {
             BLOCK_HASHES => Ok(InventoryMessage::BlockHashes(
                 Vec::<BlockHash>::consensus_decode(r)?,
             )),
-            TRANSACTION_HASHES => Ok(InventoryMessage::TransactionHashes(
-                Txids::consensus_decode(r)?,
-            )),
             _ => Err(encode::Error::ParseFailed(
                 "Invalid InventoryMessage discriminant",
             )),
@@ -533,7 +514,6 @@ impl Decodable for InventoryMessage {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum GetData {
     Block(BlockHash),
-    Txid(Txid),
 }
 
 impl Encodable for GetData {
@@ -543,11 +523,6 @@ impl Encodable for GetData {
             GetData::Block(hash) => {
                 let mut len = BLOCK.consensus_encode(w)?;
                 len += hash.consensus_encode(w)?;
-                Ok(len)
-            }
-            GetData::Txid(txid) => {
-                let mut len = TXID.consensus_encode(w)?;
-                len += txid.consensus_encode(w)?;
                 Ok(len)
             }
         }
@@ -560,7 +535,6 @@ impl Decodable for GetData {
         let disc = u8::consensus_decode(r)?;
         match disc {
             BLOCK => Ok(GetData::Block(BlockHash::consensus_decode(r)?)),
-            TXID => Ok(GetData::Txid(Txid::consensus_decode(r)?)),
             _ => Err(encode::Error::ParseFailed("Invalid GetData discriminant")),
         }
     }
@@ -743,12 +717,8 @@ mod tests {
         inv.consensus_encode(&mut encoded).unwrap();
 
         let decoded = InventoryMessage::consensus_decode(&mut &encoded[..]).unwrap();
-        match decoded {
-            InventoryMessage::BlockHashes(decoded_hashes) => {
-                assert_eq!(decoded_hashes, hashes);
-            }
-            _ => panic!("Expected BlockHashes variant"),
-        }
+        let InventoryMessage::BlockHashes(decoded_hashes) = decoded;
+        assert_eq!(decoded_hashes, hashes);
     }
 
     #[test]
@@ -765,18 +735,20 @@ mod tests {
         assert_eq!(decoded, get_data);
     }
 
+    /// The discriminants of the removed share chain transaction messages stay
+    /// reserved: nothing encodes them and they do not decode.
     #[test]
-    fn test_get_data_txid_roundtrip() {
-        let txid =
-            Txid::from_str("d2528fc2d7a4f95ace97860f157c895b6098667df0e43912b027cfe58edf304e")
-                .unwrap();
+    fn test_reserved_transaction_discriminants_do_not_decode() {
+        let transaction_message = [7u8];
+        assert!(Message::consensus_decode(&mut &transaction_message[..]).is_err());
 
-        let get_data = GetData::Txid(txid);
-        let mut encoded = Vec::new();
-        get_data.consensus_encode(&mut encoded).unwrap();
+        let transaction_hashes_inventory = [1u8, 0];
+        assert!(
+            InventoryMessage::consensus_decode(&mut &transaction_hashes_inventory[..]).is_err()
+        );
 
-        let decoded = GetData::consensus_decode(&mut &encoded[..]).unwrap();
-        assert_eq!(decoded, get_data);
+        let txid_get_data = [1u8; 33];
+        assert!(GetData::consensus_decode(&mut &txid_get_data[..]).is_err());
     }
 
     #[test]
@@ -790,7 +762,6 @@ mod tests {
             SHARE_HEADERS,
             SHARE_BLOCK,
             GET_DATA,
-            TRANSACTION,
             HANDSHAKE,
             ACK,
         ];
@@ -863,28 +834,6 @@ mod tests {
                 )
             }
             _ => panic!("Expected BlockHash variant"),
-        }
-
-        // Test Txid variant
-        let tx_msg = Message::GetData(GetData::Txid(
-            Txid::from_str("d2528fc2d7a4f95ace97860f157c895b6098667df0e43912b027cfe58edf304e")
-                .unwrap(),
-        ));
-        let mut serialized = Vec::new();
-        tx_msg.consensus_encode(&mut serialized).unwrap();
-
-        let deserialized = encode::deserialize::<Message>(&serialized).unwrap();
-        match deserialized {
-            Message::GetData(GetData::Txid(hash)) => {
-                assert_eq!(
-                    hash,
-                    Txid::from_str(
-                        "d2528fc2d7a4f95ace97860f157c895b6098667df0e43912b027cfe58edf304e"
-                    )
-                    .unwrap()
-                )
-            }
-            _ => panic!("Expected Txid variant"),
         }
     }
 

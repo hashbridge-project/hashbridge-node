@@ -5,7 +5,6 @@
 use super::address_serde;
 use super::option_address_serde;
 use super::share_block::{ShareBlock, ShareHeader, encode_address};
-use super::transactions::coinbase::compute_witness_root;
 use bitcoin::WitnessProgram;
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
@@ -13,6 +12,17 @@ use bitcoin::io::Write;
 use bitcoin::{Address, BlockHash, CompactTarget, WitnessMerkleNode, hashes};
 use p2poolv2_wallet::witness_program_codec;
 use serde::Serialize;
+
+/// The `share_witness_root` every share commits to.
+///
+/// Shares carry no transactions of their own. The root is what the BIP141
+/// witness root of a share's transaction list was when shares carried one:
+/// with only the coinbase, whose leaf is all zeros, the root is that leaf.
+/// Keeping the field at this value leaves the commitment, the header and so
+/// every share hash as they were.
+pub(crate) fn empty_share_witness_root() -> WitnessMerkleNode {
+    WitnessMerkleNode::all_zeros()
+}
 
 /// Share commitment created by miner and embedded in the bitcoin
 /// coinbase to tie the share to the bitcoin weak block
@@ -37,25 +47,16 @@ pub struct ShareCommitment {
     /// Bitcoin address identifying the miner mining the share
     #[serde(serialize_with = "address_serde::serialize")]
     pub miner_bitcoin_address: Address,
-    /// Share chain miner address owning the share coinbase output, stored as
-    /// the witness program that address encodes. Distinct from
-    /// `miner_bitcoin_address`, which receives the bitcoin payout.
+    /// Share chain miner address, stored as the witness program that address
+    /// encodes. Distinct from `miner_bitcoin_address`, which receives the
+    /// bitcoin payout.
     ///
-    /// Hashed directly. The coinbase is no longer in the commitment,
-    /// as it carries the weak block hash, so this is now the only thing
-    /// binding a miner to the proof of work produced.
+    /// Hashed directly, so the proof of work binds it.
     #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
     pub miner_address: WitnessProgram,
-    /// BIP141 witness root over this share's *non-coinbase* transactions,
-    /// with the coinbase leaf all zeros (`compute_witness_root`).
-    ///
-    /// The coinbase is deliberately absent: it carries the weak block hash, so
-    /// it cannot exist until the work is done, while this commitment is fixed
-    /// before the miner starts hashing. Committing this root ties the rest of
-    /// the transaction set, witnesses included, to the proof of work, which is
-    /// what stops a peer taking a valid share, swapping or altering its
-    /// transactions and republishing. With it bound, the share coinbase is
-    /// determined by the header too.
+    /// Always `empty_share_witness_root()`: shares carry no transactions of
+    /// their own. The slot is kept so the commitment encoding, and every share
+    /// hash, is unchanged.
     pub share_witness_root: WitnessMerkleNode,
     /// Share chain difficult as compact target
     pub bits: CompactTarget,
@@ -135,8 +136,8 @@ pub(crate) fn build_commitment_prefix(
 /// Shared across miners for a template. Worth pre-building: the addresses
 /// encode as their bech32 *strings*, so each one costs a checksum computation
 /// and an allocation that would otherwise repeat for every connected miner.
-/// `share_witness_root` belongs here for the same reason: it is a property of
-/// the template's share transaction set, not of any one miner.
+/// `share_witness_root` belongs here for the same reason: it is the same for
+/// every miner.
 pub(crate) fn build_commitment_suffix(
     donation_address: &Option<Address>,
     donation: Option<u16>,
@@ -215,14 +216,8 @@ impl ShareCommitment {
     /// runs once per received share during validation rather than once per
     /// connected miner per template.
     ///
-    /// `miner_address` is digested directly. The coinbase is not in the
-    /// commitment as it carries the weak block hash and is unique
-    /// per share, so this is now the only binding between a share's owner and
-    /// its proof of work.
-    ///
-    /// `share_witness_root` commits to the non-coinbase transactions in the
-    /// share block. The share coinbase follows from the header, so it needs no
-    /// commitment of its own.
+    /// `miner_address` is digested directly, so the proof of work binds a
+    /// share's owner.
     ///
     /// Every field is digested: a field the header carries but the digest
     /// leaves out could be changed without touching the proof of work, giving
@@ -248,27 +243,16 @@ impl ShareCommitment {
 
     /// Reconstruct a ShareCommitment from a share block.
     ///
-    /// Takes the whole block, not just its header, because
-    /// `share_witness_root` is recomputed from the block's transactions rather
-    /// than taken from the header's proof. Keeping it off the header is what stops the
-    /// header growing with the share transaction set, and the block is always
-    /// in hand where this is used: the only caller is `validate_bitcoin_payout`,
-    /// which already takes a `ShareBlock`.
-    ///
-    /// The consequence worth knowing is that a commitment can only be verified
-    /// while the block body is retained. That is the same horizon as before:
-    /// the check also needs the PPLNS window, which stops resolving for an
-    /// anchor older than the retained entries, so body and window expire
-    /// together.
+    /// Uses `empty_share_witness_root()` rather than the root the header's
+    /// proof carries: the body check rejects a proof carrying any other root,
+    /// and this keeps a commitment rebuilt from a block independent of the
+    /// proof. The only caller is `validate_bitcoin_payout`.
     pub fn from_share_block(share: &ShareBlock) -> Self {
-        Self::from_share_header_and_root(
-            &share.header,
-            compute_witness_root(share.transactions.get(1..).unwrap_or_default()),
-        )
+        Self::from_share_header_and_root(&share.header, empty_share_witness_root())
     }
 
-    /// Reconstruct a ShareCommitment from a share header and the witness root
-    /// of its non-coinbase transactions.
+    /// Reconstruct a ShareCommitment from a share header and a share witness
+    /// root.
     ///
     /// Header sync uses the root from the header's `CoinbaseProof`, so it can
     /// check the commitment without the block body.
@@ -315,16 +299,26 @@ pub(crate) fn encode_optional_address<W: Write + ?Sized>(
 mod tests {
     use super::*;
     use crate::shares::coinbase_proof::CoinbaseProof;
-    use crate::shares::share_block::{ShareHeader, ShareTransaction};
-    use crate::shares::transactions::coinbase::build_sharechain_coinbase_transaction;
-    use crate::shares::transactions::coinbase::compute_witness_root;
+    use crate::shares::share_block::ShareHeader;
     use crate::stratum::work::block_template::BlockTemplate;
     use crate::test_utils::create_test_commitment;
     use crate::test_utils::make_test_share_program;
     use crate::test_utils::test_coinbase_transaction;
     use bitcoin::hashes::Hash;
-    use bitcoin::{CompressedPublicKey, Network, ScriptBuf, TxMerkleNode};
+    use bitcoin::{CompressedPublicKey, Network, ScriptBuf, TxMerkleNode, Wtxid, merkle_tree};
     use std::str::FromStr;
+
+    /// The constant is the BIP141 witness root of a transaction list holding
+    /// only the coinbase, whose leaf is all zeros: the value every share
+    /// committed while shares carried transactions.
+    #[test]
+    fn test_empty_share_witness_root_is_the_root_of_the_lone_coinbase_leaf() {
+        let lone_coinbase_leaf = Wtxid::all_zeros().to_raw_hash();
+        let root = merkle_tree::calculate_root(std::iter::once(lone_coinbase_leaf))
+            .map(WitnessMerkleNode::from_raw_hash);
+
+        assert_eq!(root, Some(empty_share_witness_root()));
+    }
 
     #[test]
     fn test_hash_produces_valid_sha256() {
@@ -381,8 +375,8 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 
-    /// Changing the miner address changes the share coinbase, hence the
-    /// merkle root, hence the commitment hash.
+    /// The share chain miner address is digested, so changing it changes the
+    /// commitment hash.
     #[test]
     fn test_hash_uniqueness_different_share_address() {
         let commitment1 = create_test_commitment();
@@ -397,17 +391,14 @@ mod tests {
         assert_ne!(commitment1.hash(), commitment2.hash());
     }
 
-    /// The root is what ties the whole share transaction set to the proof of
-    /// work, so it must reach the hash on its own. Without this an attacker
-    /// could swap a share's transactions, recompute the root, and republish
-    /// under someone else's proof of work.
+    /// The root slot is still digested, so a header whose proof carries
+    /// another root rebuilds another commitment.
     #[test]
     fn test_hash_uniqueness_different_share_witness_root() {
         let commitment1 = create_test_commitment();
         let mut commitment2 = create_test_commitment();
 
-        commitment2.share_witness_root =
-            compute_witness_root(&[ShareTransaction(test_coinbase_transaction(3))]);
+        commitment2.share_witness_root = WitnessMerkleNode::from_byte_array([0x01; 32]);
 
         assert_ne!(commitment1.hash(), commitment2.hash());
     }
@@ -454,10 +445,6 @@ mod tests {
     }
 
     /// Build a ShareBlock from a commitment and a realistic bitcoin coinbase.
-    ///
-    /// Returns the whole block rather than a header because reconstructing a
-    /// commitment needs the transactions: `share_witness_root` is recomputed
-    /// from them rather than taken from the header.
     fn block_from_commitment(commitment: ShareCommitment) -> ShareBlock {
         let coinbase = test_coinbase_transaction(1);
 
@@ -488,15 +475,6 @@ mod tests {
             nonce: 0,
         };
 
-        //* The share coinbase depends on the bitcoin header, so it is built
-        //* here, mirroring what handle_stratum_share does.
-        let share_coinbase = ShareTransaction(build_sharechain_coinbase_transaction(
-            &commitment.miner_address,
-            bitcoin_header.block_hash(),
-            &[],
-        ));
-        let share_transactions = vec![share_coinbase];
-
         let header = ShareHeader::from_commitment_and_header(
             commitment,
             bitcoin_header,
@@ -506,7 +484,6 @@ mod tests {
 
         ShareBlock {
             header,
-            transactions: share_transactions,
             template_merkle_branches: vec![],
             bitcoin_coinbase: coinbase,
         }

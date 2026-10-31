@@ -7,57 +7,6 @@ use bitcoin::consensus::{Decodable, Encodable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TxMetadata {
-    pub txid: bitcoin::Txid,
-    pub version: bitcoin::transaction::Version,
-    pub lock_time: bitcoin::absolute::LockTime,
-    pub input_count: u32,
-    pub output_count: u32,
-    /// Transaction has been validated - all input scripts are valid, is not double spending etc.
-    pub validated: bool,
-}
-
-impl Encodable for TxMetadata {
-    #[inline]
-    fn consensus_encode<W: bitcoin::io::Write + ?Sized>(
-        &self,
-        w: &mut W,
-    ) -> Result<usize, bitcoin::io::Error> {
-        let mut len = 0;
-        len += self.txid.consensus_encode(w)?;
-        len += self.version.consensus_encode(w)?;
-        len += self.lock_time.consensus_encode(w)?;
-        len += self.input_count.consensus_encode(w)?;
-        len += self.output_count.consensus_encode(w)?;
-        len += self.validated.consensus_encode(w)?;
-        Ok(len)
-    }
-}
-
-impl Decodable for TxMetadata {
-    #[inline]
-    fn consensus_decode<R: bitcoin::io::Read + ?Sized>(
-        r: &mut R,
-    ) -> Result<Self, bitcoin::consensus::encode::Error> {
-        let txid = bitcoin::Txid::consensus_decode(r)?;
-        let version = bitcoin::transaction::Version::consensus_decode(r)?;
-        let lock_time = bitcoin::absolute::LockTime::consensus_decode(r)?;
-        let input_count = u32::consensus_decode(r)?;
-        let output_count = u32::consensus_decode(r)?;
-        let validated = bool::consensus_decode(r)?;
-
-        Ok(TxMetadata {
-            txid,
-            version,
-            lock_time,
-            input_count,
-            output_count,
-            validated,
-        })
-    }
-}
-
 /// Validation status of a share, independent of which chain it is on
 /// (see [`ChainMembership`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

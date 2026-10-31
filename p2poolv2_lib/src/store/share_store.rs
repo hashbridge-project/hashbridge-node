@@ -4,12 +4,9 @@
 
 use super::block_tx_metadata::BlockMetadata;
 use super::{ColumnFamily, Store, writer::StoreError};
-use crate::shares::share_block::{
-    MerkleBranches, ShareBlock, ShareHeader, ShareTransaction, Txids, is_terminal_blockhash,
-};
+use crate::shares::share_block::{MerkleBranches, ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::store::block_tx_metadata::ChainMembership;
 use crate::store::block_tx_metadata::Status::{BlockValid, HeaderValid, Invalid, Pending};
-use crate::store::transaction_store::{BLOCK_TXIDS_SUFFIX, txids_key};
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
 use bitcoin::TxMerkleNode;
@@ -24,10 +21,10 @@ impl Store {
     /// Returns `StoreError::BelowPruneHeight` for a block below the prune
     /// target, whose body would be deleted again; this also closes the race
     /// between a block passing the receiver's check and a prune committing.
-    /// Stores the header in the Header CF, transaction indexes in
-    /// BlockTxids CF, template merkle branches in TemplateMerkleBranches
-    /// CF, and the bitcoin coinbase in BitcoinCoinbase CF. All writes are
-    /// done in a single atomic batch.
+    /// Stores the header in the Header CF, template merkle branches in
+    /// TemplateMerkleBranches CF, and the bitcoin coinbase in BitcoinCoinbase
+    /// CF, which marks the body stored (see `share_block_exists`). All writes
+    /// are done in a single atomic batch.
     pub fn add_share_block(
         &self,
         share: &ShareBlock,
@@ -42,8 +39,7 @@ impl Store {
         }
 
         debug!(
-            "Adding share to store with {} txs: {:?} work: {:?}",
-            share.transactions.len(),
+            "Adding share to store: {:?} work: {:?}",
             blockhash,
             share.header.get_work()
         );
@@ -53,21 +49,6 @@ impl Store {
         if block_height < self.prune_target()? {
             return Err(StoreError::BelowPruneHeight(blockhash));
         }
-
-        // Store transactions and get their metadata
-        let txs_metadata = self.add_sharechain_txs(&share.transactions, block_height, batch)?;
-
-        let txids = Txids(txs_metadata.iter().map(|t| t.txid).collect());
-        // Store block -> txids index
-        self.add_block_to_txids_index(
-            &blockhash,
-            &txids,
-            batch,
-            BLOCK_TXIDS_SUFFIX,
-            ColumnFamily::BlockTxids,
-        )?;
-
-        self.add_txids_to_blocks_index(&blockhash, &txids, batch)?;
 
         // Store template merkle branches for validation
         let branches = MerkleBranches(share.template_merkle_branches.clone());
@@ -87,9 +68,8 @@ impl Store {
     /// Compute the block height from the parent's metadata.
     ///
     /// Genesis (parent all-zeros) has height 0. For all other blocks,
-    /// returns an error if parent metadata is missing to avoid
-    /// permanently persisting height 0 which would make outputs
-    /// unspendable once the chain tip advances.
+    /// returns an error if parent metadata is missing rather than taking
+    /// height 0, which would put every such block below the prune target.
     fn compute_block_height_from_parent(
         &self,
         parent_blockhash: &BlockHash,
@@ -99,7 +79,7 @@ impl Store {
         }
         let parent_metadata = self.get_block_metadata(parent_blockhash).map_err(|error| {
             StoreError::NotFound(format!(
-                "Parent {parent_blockhash} metadata not found for coinbase_root_height: {error}",
+                "Parent {parent_blockhash} metadata not found for block height: {error}",
             ))
         })?;
         parent_metadata
@@ -107,7 +87,7 @@ impl Store {
             .map(|height| height + 1)
             .ok_or_else(|| {
                 StoreError::NotFound(format!(
-                    "Parent {parent_blockhash} has no expected_height for coinbase_root_height",
+                    "Parent {parent_blockhash} has no expected_height for block height",
                 ))
             })
     }
@@ -244,30 +224,32 @@ impl Store {
 
     /// Check whether a share block (full block data) exists in the store.
     ///
-    /// Checks the BlockTxids CF for the txids key, since txids are
-    /// written as part of add_share_block and their presence indicates
-    /// the full block data has been stored.
+    /// Checks the BitcoinCoinbase CF for the block's key. Only
+    /// add_share_block writes it, in the batch that stores the body, and
+    /// only pruning deletes it, so its presence indicates the full block
+    /// data has been stored. Header sync writes the merkle branches of
+    /// headers held without bodies, so TemplateMerkleBranches would not do.
     ///
     /// TODO: Replace this with a has_block field in metadata. Will require migration, so pending till we add migration support. See `missing_share_blocks`.
     pub fn share_block_exists(&self, blockhash: &BlockHash) -> bool {
-        let block_txids_cf = self.db.cf_handle(&ColumnFamily::BlockTxids).unwrap();
-        let key = txids_key(blockhash, BLOCK_TXIDS_SUFFIX);
+        let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
+        let key = consensus::serialize(blockhash);
         self.db
-            .get_cf::<&[u8]>(&block_txids_cf, &key)
+            .get_cf::<&[u8]>(&bitcoin_coinbase_cf, &key)
             .ok()
             .flatten()
             .is_some()
     }
 
     /// Return blockhashes from the input that do NOT have block data in
-    /// the store. Uses a single `multi_get_cf` on the BlockTxids CF.
+    /// the store. Uses a single `multi_get_cf` on the BitcoinCoinbase CF.
     ///
     /// TODO: Replace this with a has_block field in metadata. Will require migration, so pending till we add migration support. See `share_block_exists`.
     pub fn missing_share_blocks(&self, blockhashes: &[BlockHash]) -> Vec<BlockHash> {
-        let block_txids_cf = self.db.cf_handle(&ColumnFamily::BlockTxids).unwrap();
+        let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
         let keys: Vec<_> = blockhashes
             .iter()
-            .map(|hash| (&block_txids_cf, txids_key(hash, BLOCK_TXIDS_SUFFIX)))
+            .map(|hash| (&bitcoin_coinbase_cf, consensus::serialize(hash)))
             .collect();
         let results = self.db.multi_get_cf(keys);
 
@@ -280,28 +262,19 @@ impl Store {
         missing
     }
 
-    /// Get a share from the store by reconstructing it from the Header CF
-    /// and transaction CFs.
+    /// Get a share from the store by reconstructing it from the Header,
+    /// TemplateMerkleBranches and BitcoinCoinbase CFs.
     ///
-    /// Returns None if the header, txids or bitcoin coinbase are missing.
+    /// Returns None if the header or bitcoin coinbase is missing.
     pub fn get_share(&self, blockhash: &BlockHash) -> Option<ShareBlock> {
         let header = match self.get_share_header(blockhash) {
             Ok(Some(header)) => header,
             _ => return None,
         };
-        if !self.share_block_exists(blockhash) {
-            return None;
-        }
-        let transactions: Vec<ShareTransaction> = self
-            .get_txs_for_blockhash(blockhash)
-            .into_iter()
-            .map(ShareTransaction)
-            .collect();
-        let template_merkle_branches = self.get_template_merkle_branches(blockhash).ok()?;
         let bitcoin_coinbase = self.get_bitcoin_coinbase(blockhash).ok()??;
+        let template_merkle_branches = self.get_template_merkle_branches(blockhash).ok()?;
         Some(ShareBlock {
             header,
-            transactions,
             template_merkle_branches,
             bitcoin_coinbase,
         })
@@ -359,7 +332,7 @@ impl Store {
     }
 
     /// Get multiple shares from the store by reconstructing each from
-    /// the Header CF and transaction CFs.
+    /// the Header and body CFs.
     pub fn get_shares(
         &self,
         blockhashes: &[BlockHash],
@@ -1075,23 +1048,42 @@ mod tests {
     }
 
     #[test]
-    fn test_store_share_block_with_transactions_should_retreive_txs() {
+    fn test_store_share_block_should_retrieve_the_same_block() {
         let temp_dir = tempdir().unwrap();
         let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
-        let block = TestShareBlockBuilder::new().build();
-        let num_txs = block.transactions.len();
-        let txs = block.transactions.clone();
+        let mut block = TestShareBlockBuilder::new().build();
+        block.template_merkle_branches = vec![TxMerkleNode::from_byte_array([0x42; 32])];
         let mut batch = Store::get_write_batch();
         store.add_share_block(&block, &mut batch).unwrap();
         store.commit_batch(batch).unwrap();
 
-        let blockhash = block.block_hash();
+        let share = store.get_share(&block.block_hash());
 
-        let result = store.get_share(&blockhash);
-        assert!(result.is_some());
-        let share = result.unwrap();
-        assert_eq!(share.transactions.len(), num_txs);
-        assert_eq!(share.transactions, txs);
+        assert_eq!(share, Some(block));
+    }
+
+    /// The bitcoin coinbase is what marks a body stored. Header sync stores
+    /// the merkle branch of a header held without its body, and that must not
+    /// read as a stored body.
+    #[test]
+    fn test_share_block_exists_is_false_for_header_with_merkle_branch_only() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+        let block = TestShareBlockBuilder::new().build();
+        let blockhash = block.block_hash();
+        let mut batch = Store::get_write_batch();
+        store.add_share_header(&block.header, &mut batch).unwrap();
+        store
+            .add_header_template_merkle_branches(
+                &[(blockhash, vec![TxMerkleNode::from_byte_array([0x42; 32])])],
+                &mut batch,
+            )
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+
+        assert!(!store.share_block_exists(&blockhash));
+        assert_eq!(store.missing_share_blocks(&[blockhash]), vec![blockhash]);
+        assert!(store.get_share(&blockhash).is_none());
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub struct SharesResponse {
 ///
 /// The response includes height and blockhash, to be used by block
 /// explorers. The share_headers endpoint instead returns raw share
-/// headers and optional transactions.
+/// headers and optional merkle branches.
 pub(crate) async fn shares(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SharesQuery>,

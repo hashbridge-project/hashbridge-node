@@ -13,6 +13,9 @@ use std::fmt;
 /// Structure: OP_RETURN (1) + push_36 (1) + header "aa21a9ed" (4) + 32-byte hash = 38.
 pub const WITNESS_COMMITMENT_LENGTH: usize = 38;
 
+/// BIP141 witness commitment header: OP_RETURN, push 36, magic "aa21a9ed".
+pub(crate) const BIP141_COMMITMENT_HEADER: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+
 /// Stack-allocated BIP141 witness commitment (exactly 38 bytes).
 ///
 /// Stores the full commitment script bytes, avoiding heap allocation.

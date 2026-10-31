@@ -6,20 +6,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColumnFamily {
     BlockMetadata,
-    BlockTxids,
-    TxidsBlocks,
     Uncles,
-    BitcoinTxids,
-    Inputs,
-    Outputs,
-    Tx,
     BlockIndex,
     BlockHeight,
     Share,
     User,
     UserIndex,
     Metadata,
-    SpendsIndex,
     Header,
     TemplateMerkleBranches,
     BitcoinCoinbase,
@@ -30,20 +23,13 @@ impl ColumnFamily {
     pub fn as_str(&self) -> &'static str {
         match self {
             ColumnFamily::BlockMetadata => "block_metadata",
-            ColumnFamily::BlockTxids => "block_txids",
-            ColumnFamily::TxidsBlocks => "txids_blocks",
             ColumnFamily::Uncles => "uncles",
-            ColumnFamily::BitcoinTxids => "bitcoin_txids",
-            ColumnFamily::Inputs => "inputs",
-            ColumnFamily::Outputs => "outputs",
-            ColumnFamily::Tx => "tx",
             ColumnFamily::BlockIndex => "block_index",
             ColumnFamily::BlockHeight => "block_height",
             ColumnFamily::Share => "share",
             ColumnFamily::User => "user",
             ColumnFamily::UserIndex => "user_index",
             ColumnFamily::Metadata => "metadata",
-            ColumnFamily::SpendsIndex => "spends_index",
             ColumnFamily::Header => "header",
             ColumnFamily::TemplateMerkleBranches => "template_merkle_branches",
             ColumnFamily::BitcoinCoinbase => "bitcoin_coinbase",
@@ -51,6 +37,20 @@ impl ColumnFamily {
         }
     }
 }
+
+/// Column families of the sharechain transaction layer, which shares no
+/// longer carry. `Store::new` drops them from a store an earlier version
+/// wrote, since RocksDB refuses to open a store without naming every column
+/// family it holds.
+pub(crate) const OBSOLETE_COLUMN_FAMILIES: [&str; 7] = [
+    "block_txids",
+    "txids_blocks",
+    "bitcoin_txids",
+    "inputs",
+    "outputs",
+    "tx",
+    "spends_index",
+];
 
 impl std::ops::Deref for ColumnFamily {
     type Target = str;

@@ -162,18 +162,14 @@ uncle either has its **block body** stored or sits below `prune_height`
 `ChainStoreHandle::all_block_and_uncle_data_available`. `drive_descendants`
 re-checks and releases buffered blocks each time one commits.
 
-Gating on bodies rather than header status is what makes ancestry data an
-induction: every ancestor down to the prune boundary has its body, so the
-Outputs CF holds the transactions of every block a descendant may spend from.
-Header status would not give this -- header sync marks a whole range
-`HeaderValid` via `organise_header` before any body is fetched, so a child
-could otherwise be validated while its parent's transactions are still missing,
-and `collect_spent_outputs` would fail on a block that is perfectly valid.
+Gating on bodies rather than header status is policy: every ancestor down to
+the prune boundary has its body, so blocks are judged parent first. Header
+status would not give this -- header sync marks a whole range `HeaderValid`
+via `organise_header` before any body is fetched, so a child could otherwise be
+validated ahead of its parent's body.
 
 Blocks below `prune_height` are exempt because their bodies are never fetched;
-requiring one would stall the chain permanently at the boundary. Spends cannot
-reach below it either: `min_coinbase_root_height` caps them one payout depth
-back (`PAYOUT_DEPTH`) while bodies are retained for two (`PRUNE_DEPTH`).
+requiring one would stall the chain permanently at the boundary.
 
 ### OrganiseEvent::InvalidBlock(BlockHash)
 - **Purpose**: Record that a block failed pre-context validation
@@ -237,22 +233,14 @@ validation, just before confirmation.
 
 A `ShareHeader` carries `miner_bitcoin_address` (a `bitcoin::Address`,
 receiving the PPLNS payout from a found block's coinbase) and `miner_address`
-(a `p2poolv2_address::Address`, owning the share coinbase output). They are
-never derived from one another, and every stage below treats them separately:
-
-- `build_sharechain_coinbase_transaction` pays `miner_address`, so the share
-  coinbase depends on it.
-- `validate_body_matches_header` rejects a block whose share coinbase is not
-  the one its header implies, so output 0 must pay the header's
-  `miner_address`.
-- The PPLNS window, `append_proportional_distribution` and
-  `validate_bitcoin_payout` use `miner_bitcoin_address` only.
+(a `p2poolv2_address::Address`, the share chain identity). They are never
+derived from one another. The PPLNS window, `append_proportional_distribution`
+and `validate_bitcoin_payout` use `miner_bitcoin_address` only.
 
 `ShareCommitment::hash()` digests `miner_address` directly, together with
-`share_witness_root`, the BIP141 witness root of the share's non-coinbase
-transactions. The share coinbase carries the bitcoin weak block hash, so it is
-unique per share and cannot be in the commitment; with its payee and the
-witness root bound, it follows from the header. See
+`share_witness_root`. Shares carry no transactions of their own, so the root
+is always `empty_share_witness_root()` (all zeros, the BIP141 root of a lone
+coinbase leaf); the slot is kept so share hashes did not change. See
 `docs/architecture/address-format.md`.
 
 ### OrganiseWorker (`node/organise_worker.rs`)
@@ -271,8 +259,7 @@ witness root bound, it follows from the header. See
     mean corruption is gone) and `StoreError::ChannelClosed`: both fatal --
     return `Err(OrganiseError)`, triggering node shutdown. No verdict a
     peer-supplied block can provoke may be classified this way, or any peer
-    could shut the node down: a prevout that is missing or outside the payout
-    window is `Consensus`, and an ancestor header or PPLNS anchor this node
+    could shut the node down: an ancestor header or PPLNS anchor this node
     cannot resolve locally is `Recoverable`.
   - `Recoverable` (data the check needs is unavailable, so the block cannot be
     judged now -- a pre-context dependency that can still arrive, a missing
@@ -313,7 +300,7 @@ witness root bound, it follows from the header. See
 
 The organise channel and the organise worker's `pending_blocks` buffer both
 hold whole `ShareBlock`s, each bounded at `BLOCK_TXS_SIZE_LIMIT` (200 KB, the
-share transactions and the bitcoin coinbase together) by `handle_share_block`, so their capacities set the worst-case memory of the
+bitcoin coinbase) by `handle_share_block`, so their capacities set the worst-case memory of the
 organise path -- 512 + 1024 entries, rather than the 8192 + 16384 they held
 before, which allowed several GB of bodies in flight. The channel is pure
 backpressure between the parallel validation tasks and the serial organise
@@ -394,30 +381,6 @@ an unvalidated or rejected block is never promoted, even when its body is stored
 The organise worker's `validate_mark_promote` marks a block `BlockValid` after
 chain-context validation and *before* it calls `organise_block`, so the block is
 already validated by the time this promotion path sees it.
-
-**Prevout checks at confirmation**: `BlockValid` is not sufficient on its own.
-Two of the prevout rules -- is the spent output's source on the confirmed chain,
-and is the output already spent -- are answered relative to whichever branch this
-node has confirmed, and a reorg changes both answers. `validate_prevouts` at
-ingest therefore does not judge them at all; it enforces only what the block
-itself fixes (the output exists, its coinbase root is within `PAYOUT_DEPTH`,
-a coinbase output is mature at this block's height, and no output is spent twice
-within the block), so its verdicts stay true under any reorg. Deciding the other
-two at ingest would mark a fork block `Invalid` for spending an output the
-winning branch also spent -- the ordinary situation when the same transaction
-appears on both sides of a fork -- and `reorg_branch_has_invalid` would then bar
-that fork forever, however much work it accumulated. So `extend_confirmed` and
-`reorg_confirmed` check each block's prevouts as they promote it, against the
-confirmed state *the batch itself is building* -- a `WriteBatch` is opaque to
-reads, so the deltas are carried in a `ConfirmationOverlay` (blocks leaving the
-confirmed chain, the spends they release, and the spends applied so far in this
-batch). Only the leading run that passes is confirmed; the first block that fails
-is marked `Invalid`, which rebuilds the candidate chain from its parent. On a
-reorg the re-check and the work comparison both run *before* the rewind, so a
-fork whose surviving prefix no longer outweighs the confirmed chain leaves it
-untouched rather than regressing the tip. Coinbase maturity needs no re-check: it
-is measured at ingest against the block's own height (parent height + 1), which
-is fixed by chain position and so is reorg-invariant.
 
 ### Parent-gated block processing
 
@@ -532,8 +495,8 @@ block is marked `BlockValid`. That is exactly the treatment the design gives
 every below-zone block, and it is sound for the reason above.
 
 The reverse flip -- below-zone at stage 1, in-zone at stage 2 -- is the case
-with real consequence: the block skipped merkle root, coinbase structure and
-script/value/sigop checks, yet would be marked `BlockValid`. It needs the
+with real consequence: the block skipped the uncle body check, yet would be
+marked `BlockValid`. It needs the
 candidate tip to *shorten* across the boundary, which `write_branch_as_candidates`
 does on a reorg onto a shorter branch and `set_top_candidate_height_after_rebuild`
 does when an invalidation leaves nothing above the confirmed tip.
@@ -629,12 +592,9 @@ The block body is not in the block hash, so it is checked against the header
 before it is stored. `validate_body_matches_header` runs at the admission gate
 and again in both validation paths, reading only the block itself:
 
-1. the non-coinbase transactions each appear once and have the proof's
-   `share_witness_root` (a repeated trailing transaction keeps a merkle root,
-   CVE-2012-2459);
-2. the share coinbase is the one the header implies
-   (`build_sharechain_coinbase_for_witness_root`);
-3. the bitcoin coinbase has the txid the proof gives
+1. the proof's `share_witness_root` is `empty_share_witness_root()`, since
+   shares carry no transactions;
+2. the bitcoin coinbase has the txid the proof gives
    (`CoinbaseProof::coinbase_txid_for`) and no witness, which a txid does not
    cover.
 
@@ -677,8 +637,8 @@ state.
 Whether an uncle's block body is stored is exactly that kind of state, so it is
 checked separately (`validate_uncle_bodies_present`) and only for blocks inside
 the PPLNS zone. Below the zone a block is validated on PoW alone -- its own
-transactions are never read -- so requiring its uncles' transactions would hold
-it to a stricter standard than the block itself. Tiering it is also what keeps
+payout is never checked -- so requiring its uncles' bodies would hold it to a
+stricter standard than the block itself. Tiering it is also what keeps
 this in step with the BlockReceiver's admission gate, which exempts uncles below
 `prune_height` because those bodies are never fetched: an uncle sits at most
 `MAX_UNCLES_DEPTH` below its nephew, so a nephew with an exempt uncle is a full
@@ -706,10 +666,7 @@ same way regardless of what we chose, so declining to reference a block we
 judged invalid cannot diverge anything.
 
 The cost of the gap this leaves is bounded, because an uncle contributes
-**nothing to chain state**. `put_confirmed_entry` applies `add_spends_for_block`
-only for the block being confirmed, never for its uncles, and an uncle's outputs
-are unspendable anyway since `recheck_block_prevouts_with_overlay` requires the
-source txid to be confirmed before any spender of it can be confirmed. Referencing an uncle only pays PPLNS weight
+**nothing to chain state**. Referencing an uncle only pays PPLNS weight
 (`UNCLE_SCALED_WEIGHT`, plus the nephew's `NEPHEW_SCALED_BONUS`). So the worst
 case is that a peer's nephew credits a block we consider invalid -- for work
 that was really done, since the block passed PoW at pool difficulty and was

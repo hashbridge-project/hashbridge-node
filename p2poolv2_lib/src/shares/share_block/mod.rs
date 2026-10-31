@@ -2,10 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-pub mod share_transaction;
 pub mod short_ids;
 
-use super::transactions;
 use crate::address::Address as P2PoolAddress;
 use crate::shares::coinbase_proof::{CoinbaseProof, MAX_COINBASE_MERKLE_BRANCH_LENGTH};
 use crate::shares::genesis;
@@ -15,17 +13,13 @@ use bitcoin::consensus::encode::Error::ParseFailed;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{
     Address, BlockHash, CompactTarget, CompressedPublicKey, Target, Transaction, TxMerkleNode,
-    Txid, VarInt, WitnessProgram,
+    VarInt, WitnessProgram,
     block::Header,
     consensus::{Decodable, Encodable},
     hashes::Hash,
 };
-use core::mem;
 use p2poolv2_wallet::witness_program_codec;
 use serde::{Deserialize, Serialize};
-pub use share_transaction::{
-    DuplicatePrevoutError, ShareTransaction, SpendingPrevouts, extract_spending_prevouts,
-};
 use std::error::Error;
 
 /// The maximum target a share needs to have to be a valid share.
@@ -44,8 +38,8 @@ pub fn is_terminal_blockhash(blockhash: &BlockHash) -> bool {
 
 /// Header for the share chain block.
 ///
-/// Excludes bitcoin compact block and share chain transactions.
-/// Includes the bitcoin block hash for the bitcoin compact block instead.
+/// Excludes the bitcoin compact block. Includes the bitcoin block hash for
+/// the bitcoin compact block instead.
 ///
 /// Every field is bound to the proof of work, because `block_hash` covers
 /// every field: a field the proof of work did not fix could be changed to give
@@ -64,9 +58,9 @@ pub struct ShareHeader {
     /// Bitcoin address identifying the miner, receiving the bitcoin payout
     #[serde(with = "crate::shares::address_serde")]
     pub miner_bitcoin_address: Address,
-    /// Share chain miner address owning this share's coinbase output, stored
-    /// as the witness program that address encodes. A different chain and a
-    /// different key from `miner_bitcoin_address`.
+    /// Share chain miner address, stored as the witness program that address
+    /// encodes. A different chain and a different key from
+    /// `miner_bitcoin_address`.
     ///
     /// The witness program rather than the `Address` because an address also
     /// names a network, and the network is not consensus data: the chain knows
@@ -235,8 +229,8 @@ impl ShareHeader {
     /// i.e. the share found a bitcoin block.
     ///
     /// On the header rather than the block because the confirmed-block
-    /// follow-up in the organise worker works from headers: the transactions
-    /// say nothing about whether the PoW cleared the network target.
+    /// follow-up in the organise worker works from headers: the body says
+    /// nothing about whether the PoW cleared the network target.
     pub fn meets_bitcoin_difficulty(&self) -> bool {
         Target::from_compact(self.bitcoin_header.bits).is_met_by(self.bitcoin_header.block_hash())
     }
@@ -362,15 +356,16 @@ impl Decodable for ShareHeader {
 
 /// Captures a block on the share chain.
 ///
-/// This captures the share chain header and the list of transactions
-/// for the share chain, as well as bitcoin compact block.
+/// This captures the share chain header, the bitcoin coinbase and its merkle
+/// branch. A share carries no transactions of its own.
+///
+/// Deserializing ignores keys it does not know, so JSON written while shares
+/// still carried a `transactions` list loads, with the list dropped.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ShareBlock {
     /// Header for the block
     #[serde(flatten)]
     pub header: ShareHeader,
-    /// Share chain transactions - including the coinbase for the share.
-    pub transactions: Vec<ShareTransaction>,
     /// Merkle path (branches) from coinbase position to the bitcoin
     /// merkle root. Used by validators to verify the bitcoin header's
     /// merkle_root matches the reconstructed coinbase.
@@ -418,21 +413,6 @@ impl ShareBlock {
         self.header.block_hash()
     }
 
-    /// Merkle root over the block's transactions, coinbase first.
-    ///
-    /// Computed rather than carried on the header: the header binds the
-    /// transactions through its proof's `share_witness_root` and the share
-    /// coinbase it implies, so a stored root would add nothing the proof of
-    /// work holds to. Returns `None` for a block with no transactions.
-    pub fn merkle_root(&self) -> Option<TxMerkleNode> {
-        bitcoin::merkle_tree::calculate_root(
-            self.transactions
-                .iter()
-                .map(|transaction| transaction.compute_txid()),
-        )
-        .map(TxMerkleNode::from)
-    }
-
     /// Build a genesis share block for a given network
     /// The bitcoin blockhash is hardcoded, so are the coinbase, nonce2, nonce, ntime, diff
     /// The workinfoid and clientid are 0 for genesis block on all networks
@@ -454,8 +434,8 @@ impl ShareBlock {
     /// Build a genesis share chain block from the genesis data
     /// available in the source code.
     ///
-    /// Uses network to create coinbase transaction for miner that
-    /// mined genesis block. This is a NUMPS miner pubkey.
+    /// Uses network to derive the addresses of the miner that mined the
+    /// genesis block. This is a NUMS miner pubkey.
     fn build_genesis(
         genesis_data: &genesis::GenesisData,
         network: bitcoin::Network,
@@ -485,16 +465,6 @@ impl ShareBlock {
                 }
             };
 
-        // The bitcoin block is deserialized before the coinbase is built,
-        // because the share coinbase now carries its hash. Genesis is the one
-        // share whose weak block is fixed data rather than mined.
-        let coinbase = transactions::coinbase::build_sharechain_coinbase_transaction(
-            &miner_address,
-            bitcoin_block.header.block_hash(),
-            &[],
-        );
-        let transactions = vec![ShareTransaction(coinbase)];
-
         let genesis_time = sim_overrides::genesis_timestamp(genesis_data);
         let genesis_bits = sim_overrides::anchor_target();
 
@@ -523,17 +493,14 @@ impl ShareBlock {
             .ok_or("Genesis bitcoin block has no coinbase")?;
         Ok(Self {
             header,
-            transactions,
             template_merkle_branches: vec![],
             bitcoin_coinbase,
         })
     }
 }
 
-/// Encode ShareBlock using rust-bitcoin Encodable support
-///
-/// We have a new type ShareTransaction and have to encode a vector of
-/// `transactions` manually.
+/// Encode ShareBlock using rust-bitcoin Encodable support: the header, the
+/// coinbase merkle branch and the bitcoin coinbase.
 impl Encodable for ShareBlock {
     fn consensus_encode<W: bitcoin::io::Write + ?Sized>(
         &self,
@@ -541,11 +508,6 @@ impl Encodable for ShareBlock {
     ) -> Result<usize, bitcoin::io::Error> {
         let mut len = 0;
         len += self.header.consensus_encode(w)?;
-        // Encode share transactions
-        len += VarInt(self.transactions.len() as u64).consensus_encode(w)?;
-        for tx in &self.transactions {
-            len += tx.consensus_encode(w)?;
-        }
         // Encode template merkle path
         len += VarInt(self.template_merkle_branches.len() as u64).consensus_encode(w)?;
         for node in &self.template_merkle_branches {
@@ -556,22 +518,12 @@ impl Encodable for ShareBlock {
     }
 }
 
-/// Decode ShareBlock using rust-bitcoin.
-///
-/// See comment on Encodable for handling `transactions`.
+/// Decode ShareBlock using rust-bitcoin, in the order Encodable writes it.
 impl Decodable for ShareBlock {
     fn consensus_decode<R: bitcoin::io::Read + ?Sized>(
         r: &mut R,
     ) -> Result<Self, bitcoin::consensus::encode::Error> {
         let header = ShareHeader::consensus_decode(r)?;
-        // Decode share transactions
-        let tx_count = VarInt::consensus_decode(r)?.0 as usize;
-        let max_capacity =
-            bitcoin::consensus::encode::MAX_VEC_SIZE / 4 / mem::size_of::<ShareTransaction>();
-        let mut transactions = Vec::with_capacity(core::cmp::min(tx_count, max_capacity));
-        for _ in 0..tx_count {
-            transactions.push(ShareTransaction::consensus_decode(r)?);
-        }
         // Decode template merkle path
         let path_count = VarInt::consensus_decode(r)?.0 as usize;
         if path_count > MAX_COINBASE_MERKLE_BRANCH_LENGTH {
@@ -584,55 +536,9 @@ impl Decodable for ShareBlock {
         let bitcoin_coinbase = Transaction::consensus_decode(r)?;
         Ok(ShareBlock {
             header,
-            transactions,
             template_merkle_branches,
             bitcoin_coinbase,
         })
-    }
-}
-
-/// A new type for vector of txids.
-/// We then provide Encodable/Decodable for this.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Txids(pub Vec<Txid>);
-
-impl Encodable for Txids {
-    #[inline]
-    fn consensus_encode<W: bitcoin::io::Write + ?Sized>(
-        &self,
-        w: &mut W,
-    ) -> Result<usize, bitcoin::io::Error> {
-        let mut len = 0;
-        len += VarInt(self.0.len() as u64).consensus_encode(w)?;
-        for c in self.0.iter() {
-            len += c.consensus_encode(w)?;
-        }
-        Ok(len)
-    }
-}
-
-impl Decodable for Txids {
-    #[inline]
-    fn consensus_decode_from_finite_reader<R: bitcoin::io::Read + ?Sized>(
-        r: &mut R,
-    ) -> Result<Self, bitcoin::consensus::encode::Error> {
-        let len = VarInt::consensus_decode_from_finite_reader(r)?.0;
-        // Do not allocate upfront more items than if the sequence of type
-        // occupied roughly quarter a block. This should never be the case
-        // for normal data, but even if that's not true - `push` will just
-        // reallocate.
-        // Note: OOM protection relies on reader eventually running out of
-        // data to feed us.
-        let max_capacity = bitcoin::consensus::encode::MAX_VEC_SIZE / 4 / mem::size_of::<Txid>();
-        let mut ret = Txids(Vec::with_capacity(core::cmp::min(
-            len as usize,
-            max_capacity,
-        )));
-        for _ in 0..len {
-            ret.0
-                .push(Decodable::consensus_decode_from_finite_reader(r)?);
-        }
-        Ok(ret)
     }
 }
 
@@ -684,8 +590,7 @@ mod tests {
     use crate::accounting::payout::sharechain_pplns::pplns_window::{
         COINBASE_MATURITY, PPLNS_WINDOW_SHARES,
     };
-    use crate::shares::share_commitment::ShareCommitment;
-    use crate::shares::transactions::coinbase::compute_witness_root;
+    use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
     use crate::stratum::work::coinbase::{
         build_bitcoin_coinbase_transaction, parse_bitcoin_coinbase_fields,
     };
@@ -724,50 +629,20 @@ mod tests {
             .unwrap();
         let expected_bitcoin_address = Address::p2wpkh(&expected_pubkey, bitcoin::Network::Signet);
         assert_eq!(share.header.miner_bitcoin_address, expected_bitcoin_address);
-        assert_eq!(share.transactions.len(), 1);
-        assert!(share.transactions[0].is_coinbase());
-        // payout output + BIP141 witness commitment output
-        assert_eq!(share.transactions[0].output.len(), 2);
-        assert_eq!(share.transactions[0].input.len(), 1);
-
-        let output = &share.transactions[0].output[0];
-        assert_eq!(output.value.to_sat(), 100_000_000);
-
-        // The share coinbase pays the share chain miner address; the bitcoin address
-        // is the payout identity on bitcoin and is not this output.
-        assert_eq!(
-            output.script_pubkey,
-            ScriptBuf::new_witness_program(&share.header.miner_address)
-        );
-        assert_ne!(
-            output.script_pubkey,
-            expected_bitcoin_address.script_pubkey(),
-            "the two chains must not share an output script"
-        );
         assert_eq!(
             share.header.bitcoin_header.block_hash().to_string(),
             "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"
         );
     }
 
+    /// The signet genesis hash pins the header encoding: a change to any
+    /// header field, or to how the genesis share is built, moves it.
     #[test]
-    fn test_share_block_new_includes_coinbase_transaction() {
-        let share_block = TestShareBlockBuilder::new().build();
-
-        // Verify the coinbase transaction exists and has expected properties.
-        // The share coinbase has two outputs: the payout and the BIP141
-        // witness commitment.
-        assert!(share_block.transactions[0].is_coinbase());
-        assert_eq!(share_block.transactions[0].output.len(), 2);
-        assert_eq!(share_block.transactions[0].input.len(), 1);
-
-        let output = &share_block.transactions[0].output[0];
-        assert_eq!(output.value.to_sat(), 100_000_000);
-
-        // Verify the output script matches the builder's share chain address
+    fn test_signet_genesis_hash_is_unchanged() {
+        let share = ShareBlock::build_genesis_for_network(bitcoin::Network::Signet).unwrap();
         assert_eq!(
-            output.script_pubkey,
-            ScriptBuf::new_witness_program(&share_block.header.miner_address)
+            share.block_hash().to_string(),
+            "9cd1e7f660b64063ab1dc3290f6d313d3ada3660762ea63fad607c77792b363e"
         );
     }
 
@@ -785,21 +660,15 @@ mod tests {
         // Create a bitcoin block header
         let share_block = TestShareBlockBuilder::new()
             .prev_share_blockhash(prev_share_blockhash.into())
-            .uncles(uncles)
+            .uncles(uncles.clone())
             .miner_pubkey(miner_pubkey)
             .build();
 
-        // Verify transactions include coinbase
-        assert_eq!(share_block.transactions.len(), 1);
-        assert!(share_block.transactions[0].is_coinbase());
-
-        // The merkle root is computed from the transactions, coinbase first.
-        let expected_merkle_root: TxMerkleNode = bitcoin::merkle_tree::calculate_root(
-            share_block.transactions.iter().map(|tx| tx.compute_txid()),
-        )
-        .unwrap()
-        .into();
-        assert_eq!(share_block.merkle_root(), Some(expected_merkle_root));
+        assert_eq!(
+            share_block.header.prev_share_blockhash,
+            BlockHash::from_str(prev_share_blockhash).unwrap()
+        );
+        assert_eq!(share_block.header.uncles, uncles);
     }
 
     #[test]
@@ -813,7 +682,7 @@ mod tests {
         let share_address = make_test_share_program(1);
         let commitment = ShareCommitment {
             miner_address: share_address,
-            share_witness_root: compute_witness_root(&[]),
+            share_witness_root: empty_share_witness_root(),
             prev_share_blockhash: BlockHash::from_str(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb4",
             )
@@ -850,34 +719,47 @@ mod tests {
     }
 
     #[test]
-    fn test_share_block_encode_decode_share_transaction_correctly() {
-        // Build a share block with transactions
-        let original = TestShareBlockBuilder::new()
+    fn test_share_block_encode_decode_round_trips() {
+        let mut original = TestShareBlockBuilder::new()
             .prev_share_blockhash(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb4".to_string(),
             )
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
             .build();
+        original.template_merkle_branches = vec![TxMerkleNode::from_byte_array([0x42; 32])];
 
-        // Verify we have share transactions
-        assert!(!original.transactions.is_empty());
-        assert!(original.transactions[0].is_coinbase());
+        let decoded: ShareBlock =
+            deserialize(&serialize(&original)).expect("Failed to decode ShareBlock");
 
-        // Encode to bytes
-        let encoded = serialize(&original);
+        assert_eq!(decoded, original);
+    }
 
-        // Decode back
-        let decoded: ShareBlock = deserialize(&encoded).expect("Failed to decode ShareBlock");
+    /// The encoding is the header, the merkle branch and the bitcoin coinbase,
+    /// with nothing between them.
+    #[test]
+    fn test_share_block_encoding_is_header_branch_and_coinbase() {
+        let block = TestShareBlockBuilder::new().build();
 
-        // Verify share transactions match (comparing inner Transaction)
-        for (orig_tx, decoded_tx) in original
-            .transactions
-            .iter()
-            .zip(decoded.transactions.iter())
-        {
-            assert_eq!(orig_tx.compute_txid(), decoded_tx.compute_txid());
-            assert_eq!(orig_tx.0, decoded_tx.0);
-        }
+        let mut expected = serialize(&block.header);
+        expected.extend(serialize(&block.template_merkle_branches));
+        expected.extend(serialize(&block.bitcoin_coinbase));
+
+        assert_eq!(serialize(&block), expected);
+    }
+
+    /// JSON written while shares carried a `transactions` list still loads,
+    /// with the list ignored.
+    #[test]
+    fn test_share_block_json_ignores_obsolete_transactions_key() {
+        let block = TestShareBlockBuilder::new().build();
+        let mut json = serde_json::to_value(&block).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .insert("transactions".to_string(), serde_json::json!([]));
+
+        let decoded: ShareBlock = serde_json::from_value(json).unwrap();
+
+        assert_eq!(decoded, block);
     }
 
     /// Addresses encode as a network class and script and decode to the same

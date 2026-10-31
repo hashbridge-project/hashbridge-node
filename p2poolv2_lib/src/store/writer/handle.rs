@@ -15,7 +15,6 @@ use crate::store::Store;
 use crate::store::found_block::FoundBlock;
 use crate::store::prune_blocks::PruneStats;
 use crate::store::stored_user::StoredUser;
-use crate::store::transaction_store::PrevoutCheck;
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,33 +45,6 @@ impl StoreHandle {
     // DIRECT READS - These delegate directly to Store (may block briefly)
     // ========================================================================
 
-    /// Retrieve all previous outputs spent by a transaction's inputs.
-    pub fn get_all_prevouts(
-        &self,
-        transaction: &bitcoin::Transaction,
-    ) -> Result<Vec<(usize, bitcoin::TxOut)>, StoreError> {
-        self.store.get_all_prevouts(transaction)
-    }
-
-    /// Batch-read all outpoints from the Outputs CF and check the rules that
-    /// depend only on the spending block: existence, coinbase root window, and
-    /// coinbase maturity. A violation comes back as `PrevoutCheck::Rejected`;
-    /// `Err` means the read itself failed.
-    pub fn check_prevouts(
-        &self,
-        outpoints: &[bitcoin::OutPoint],
-        spending_height: u32,
-        min_coinbase_root_height: u32,
-        coinbase_maturity: usize,
-    ) -> Result<PrevoutCheck, StoreError> {
-        self.store.check_prevouts(
-            outpoints,
-            spending_height,
-            min_coinbase_root_height,
-            coinbase_maturity,
-        )
-    }
-
     /// Return true when every listed block, and every uncle it references,
     /// either has its block body stored or sits below `prune_height`, where
     /// bodies are never fetched.
@@ -83,15 +55,6 @@ impl StoreHandle {
     ) -> Result<bool, StoreError> {
         self.store
             .all_block_and_uncle_data_available(blockhashes, prune_height)
-    }
-
-    /// Retrieve a single transaction output by txid and output index.
-    pub fn get_output(
-        &self,
-        txid: &bitcoin::Txid,
-        vout: u32,
-    ) -> Result<bitcoin::TxOut, StoreError> {
-        self.store.get_output(txid, vout)
     }
 
     /// Check whether a share block exists without deserializing it.

@@ -40,8 +40,7 @@ scope.
   and the window.
 - **Immature shares are a prefix of the walk.** Heights fall by one per
   parent step, so one skip count is exact. Do not filter per share.
-- **The first `N` shares are always mature for payout only.** Spending
-  still needs depth `N` (`check_prevouts`).
+- **The first `N` shares are always mature for payout.**
 - **Uncles need no maturity rule.** An uncle is at most `MAX_UNCLES_DEPTH`
   below its nephew, so it is never shallower than it.
 - **A truncated walk is refused.** If the cache runs out before `W` shares
@@ -57,7 +56,6 @@ these move with it.
 |---|---|---|
 | Window cache | `N + W + W/100` | `PplnsWindow::cache_capacity` |
 | Full-validation zone | `PAYOUT_DEPTH` | `is_in_pplns_zone` |
-| Output expiry | `PAYOUT_DEPTH` | `validate_prevouts` (`min_coinbase_root_height`) |
 | Body retention | `2 * PAYOUT_DEPTH` | `PRUNE_DEPTH` |
 
 See `pruning.md` for the two-window retention model.
@@ -89,7 +87,6 @@ test with small values (for example 3 and 2).
 | Early shares stay mature | `test_distribution_keeps_early_shares_mature_after_bootstrap` |
 | Full skip at `p = 2N - 1` | `test_distribution_skips_full_maturity_after_early_shares_age_out` |
 | Truncated walk refused | `test_distribution_refuses_when_skip_and_window_exceed_cache` |
-| Output expiry | `test_validate_prevouts_expires_coinbase_roots_below_payout_depth` (`shares/validation/mod.rs`) |
 | Fixture coinbases match | `test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root` (`shares/share_block/mod.rs`, mirrors the walk by hand) |
 
 End to end, the sim `late-miner` scenario checks the maturity rule against real
