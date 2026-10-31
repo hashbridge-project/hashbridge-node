@@ -29,7 +29,6 @@ pub fn default_test_config() -> Config {
             max_requests_per_second: 1,
             dial_timeout_secs: 30,
             blocked_ips: vec![],
-            external_address: None,
             node_key_file: None,
         },
         bitcoinrpc: BitcoinRpcConfig {

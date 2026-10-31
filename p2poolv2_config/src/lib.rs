@@ -215,11 +215,6 @@ pub struct NetworkConfig {
     /// are immediately disconnected.
     #[serde(default)]
     pub blocked_ips: Vec<String>,
-    /// Optional external address override for nodes behind NAT.
-    /// If set, this address is advertised to peers via the identify protocol.
-    /// Format: Multiaddr string, e.g. "/ip4/203.0.113.1/tcp/6884"
-    #[serde(default)]
-    pub external_address: Option<String>,
     /// File holding this node's libp2p identity key, created on first start.
     /// With it set the peer ID survives restarts, so peers can pin it. Without
     /// it the node makes a new key, and so a new peer ID, every start.
@@ -250,7 +245,6 @@ impl Default for NetworkConfig {
             max_requests_per_second: 100,
             dial_timeout_secs: 30,
             blocked_ips: vec![],
-            external_address: None,
             node_key_file: None,
         }
     }
@@ -584,8 +578,9 @@ mod tests {
     }
 
     /// A config written for a node that ran the stratum server, Hydrapool
-    /// accounting, the dashboard and DNS seeds still loads: their keys are
-    /// ignored, and the keys the node still reads keep their values.
+    /// accounting, the dashboard, DNS seeds and an advertised external address
+    /// still loads: their keys are ignored, and the keys the node still reads
+    /// keep their values.
     #[test]
     fn a_config_with_the_removed_keys_still_loads() {
         let directory =
@@ -594,7 +589,10 @@ mod tests {
         let path = directory.join("old-config.toml");
         let old_config = std::fs::read_to_string("../config.sample.toml")
             .unwrap()
-            .replace("[network]\n", "[network]\ndns_seed = true\n")
+            .replace(
+                "[network]\n",
+                "[network]\ndns_seed = true\nexternal_address = \"/ip4/203.0.113.1/tcp/6884\"\n",
+            )
             .replace("[store]\n", "[store]\npplns_ttl_days = 7\n")
             .replace(
                 "[stratum]\n",
@@ -616,6 +614,7 @@ mod tests {
             .replace("[logging]\n", "[logging]\nstats_dir = \"./logs/stats\"\n");
         assert!(old_config.contains("mode = \"hydrapool\""));
         assert!(old_config.contains("dns_seed = true"));
+        assert!(old_config.contains("external_address = "));
         std::fs::write(&path, old_config).unwrap();
 
         let config = Config::load(path.to_str().unwrap()).unwrap();

@@ -47,7 +47,6 @@
         p2poolv2_max_established_per_peer: "{{ instance.max_established_per_peer | default(1) }}"
         p2poolv2_api_auth_user: "{{ instance.api_auth_user | default('') }}"
         p2poolv2_api_auth_token: "{{ instance.api_auth_token | default('') }}"
-        p2poolv2_external_address: "{{ instance.external_address | default('') }}"
       loop: "{{ p2poolv2_instances }}"
       loop_control:
         loop_var: instance

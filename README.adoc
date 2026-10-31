@@ -23,9 +23,11 @@ Differences from upstream so far:
 * A new genesis key on every network, and the `/hashbridge/` protocol prefix.
 * `network.node_key_file`: a peer ID that survives restarts.
 * DNS names in `dial_peers` (`/dns4/host/tcp/6884`).
-* No peer discovery: Kademlia and the DNS seeds (`network.dns_seed`) are gone.
+* No peer discovery: Kademlia, the DNS seeds (`network.dns_seed`) and the
+  advertised external address (`network.external_address`) are gone.
   Operators exchange addresses; a node dials its `dial_peers`, redials them
-  when they drop, and accepts the nodes that dial it.
+  with backoff when they drop or cannot be reached, and accepts the nodes
+  that dial it.
 * The hub link (`[hub_ipc]`, HashBridge ADR-006), version 3: a hub takes work
   and submits shares over an authenticated CBOR connection. Its `SetRoot`
   names the ledger root and payee list every job commits, in place of the

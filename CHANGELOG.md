@@ -108,10 +108,21 @@ and a store written before it holds another chain: start from a new one.
   working. The node no longer exposes port 3333.
 - Peer discovery (HashBridge ADR-006 §2): the Kademlia DHT, its
   `/hashbridge/<network>/<tag>/kad/1.0.0` protocol and the libp2p `kad`
-  feature, and the DNS seeds (`seed.testnet4.p2poolv2.org`) with the
-  `network.dns_seed` key (a config that still sets it loads, and the key is
-  ignored). A node talks only to its `dial_peers`, which it redials with
-  backoff when they drop, and to the nodes that dial it.
+  feature; the DNS seeds (`seed.testnet4.p2poolv2.org`) with the
+  `network.dns_seed` key; and the external address the node advertised for
+  Kademlia, from the `network.external_address` key, a routable listen
+  address or the address peers observed in identify. A config that still
+  sets `dns_seed` or `external_address` loads, and the key is ignored. A node
+  talks only to its `dial_peers`, which it redials with backoff when they
+  drop, and to the nodes that dial it.
+
+### Fixed
+
+- A configured `dial_peers` address whose dial starts but does not connect
+  (refused, timed out, failed handshake) now backs off like a dial that
+  fails at once, from 5 s doubling to 300 s; it was redialled every 5 s.
+  When it connects the backoff resets, and if it drops it is redialled at
+  the next check.
 
 ## [v0.16.2] - 2026-10-21
 

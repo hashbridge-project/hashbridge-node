@@ -48,7 +48,6 @@ all:
             - instance: main
               enabled: false
               p2p_listen_address: "/ip4/0.0.0.0/tcp/6884"
-              # external_address: "/ip4/203.0.113.1/tcp/6884"
               bitcoin_network: main
               bitcoin_rpc_url: "http://127.0.0.1:8332"
               bitcoin_rpc_user: "{{ vault_bitcoin_rpc_user }}"
@@ -70,7 +69,6 @@ all:
             # --- Testnet4 instance ---
             - instance: testnet4
               p2p_listen_address: "/ip4/0.0.0.0/tcp/46884"
-              # external_address: "/ip4/203.0.113.1/tcp/46884"
               # dial_peers: ["/ip4/203.0.113.2/tcp/46884"]
               bitcoin_network: testnet4
               bitcoin_rpc_url: "http://127.0.0.1:48332"

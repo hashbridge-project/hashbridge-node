@@ -5,11 +5,13 @@
 /// Manages reconnection attempts to configured dial_peers with exponential backoff.
 ///
 /// When a peer disconnects or a dial fails, the reconnector schedules a retry
-/// with increasing delays (capped at RECONNECT_MAX_DELAY_SECS). On successful
-/// connection, the backoff resets for that peer.
+/// with increasing delays (capped at RECONNECT_MAX_DELAY_SECS). A dial fails
+/// either at once or, once started, with an outgoing connection error. On
+/// successful connection, the backoff resets for that peer.
 use std::time::Duration;
 
 use libp2p::Multiaddr;
+use libp2p::swarm::DialError;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -60,8 +62,12 @@ impl PeerBackoff {
         );
     }
 
+    /// Back to the initial delay, and no attempt held back: the one scheduled
+    /// when the dial started could be minutes away after a run of failures, and
+    /// a peer that drops again should be redialled at the next check.
     fn reset_backoff(&mut self) {
         self.current_delay = Duration::from_secs(RECONNECT_INITIAL_DELAY_SECS);
+        self.next_attempt_at = Instant::now();
         debug!(address = %self.address, "Reconnect backoff reset on successful connection");
     }
 }
@@ -124,6 +130,24 @@ impl PeerReconnector {
             .find(|peer_backoff| peer_backoff.address == *address)
         {
             peer_backoff.record_failure();
+        }
+    }
+
+    /// Record a dial that started but did not connect, as reported by an
+    /// outgoing connection error. Each configured address the error names
+    /// backs off as after a failed dial; other addresses are ignored, as are
+    /// errors that name none (a dial denied by a connection limit or aborted).
+    pub fn record_connection_error(&mut self, error: &DialError) {
+        match error {
+            DialError::Transport(attempts) => {
+                for (address, _) in attempts {
+                    self.record_dial_failure(address);
+                }
+            }
+            DialError::WrongPeerId { address, .. } | DialError::LocalPeerId { address } => {
+                self.record_dial_failure(address);
+            }
+            _ => {}
         }
     }
 
@@ -234,6 +258,97 @@ mod tests {
             1,
             "Backoff should have reset to initial delay"
         );
+    }
+
+    fn transport_error(address: &Multiaddr) -> DialError {
+        DialError::Transport(vec![(
+            address.clone(),
+            libp2p::TransportError::Other(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            )),
+        )])
+    }
+
+    /// A configured peer whose dials start but never connect backs off
+    /// instead of being redialled every check interval.
+    #[tokio::test(start_paused = true)]
+    async fn connection_error_backs_off() {
+        let mut reconnector = PeerReconnector::new(&["/ip4/127.0.0.1/tcp/6884".to_string()]);
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+
+        // The dial starts, then fails: 10s before the next attempt, not 5s.
+        assert_eq!(
+            reconnector.addresses_to_reconnect(&[]),
+            vec![address.clone()]
+        );
+        reconnector.record_connection_error(&transport_error(&address));
+        advance(Duration::from_secs(6)).await;
+        assert!(reconnector.addresses_to_reconnect(&[]).is_empty());
+        advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            reconnector.addresses_to_reconnect(&[]),
+            vec![address.clone()]
+        );
+
+        // It fails again: 20s.
+        reconnector.record_connection_error(&transport_error(&address));
+        advance(Duration::from_secs(15)).await;
+        assert!(reconnector.addresses_to_reconnect(&[]).is_empty());
+        advance(Duration::from_secs(6)).await;
+        assert_eq!(reconnector.addresses_to_reconnect(&[]), vec![address]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn success_resets_backoff_after_connection_errors() {
+        let mut reconnector = PeerReconnector::new(&["/ip4/127.0.0.1/tcp/6884".to_string()]);
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+
+        // Unreachable long enough to reach the 300s cap.
+        for _ in 0..6 {
+            reconnector.record_connection_error(&transport_error(&address));
+        }
+
+        // The peer is back: the next dial, 300s on, connects.
+        advance(Duration::from_secs(301)).await;
+        assert_eq!(
+            reconnector.addresses_to_reconnect(&[]),
+            vec![address.clone()]
+        );
+        reconnector.record_dial_success(&address);
+
+        // When it drops it is redialled at once, and an error starts over at
+        // 5->10s.
+        assert_eq!(
+            reconnector.addresses_to_reconnect(&[]),
+            vec![address.clone()]
+        );
+        reconnector.record_connection_error(&transport_error(&address));
+        advance(Duration::from_secs(9)).await;
+        assert!(reconnector.addresses_to_reconnect(&[]).is_empty());
+        advance(Duration::from_secs(2)).await;
+        assert_eq!(reconnector.addresses_to_reconnect(&[]), vec![address]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_error_for_another_address_changes_nothing() {
+        let mut reconnector = PeerReconnector::new(&["/ip4/127.0.0.1/tcp/6884".to_string()]);
+        let other: Multiaddr = "/ip4/127.0.0.1/tcp/6885".parse().unwrap();
+
+        reconnector.record_connection_error(&transport_error(&other));
+        reconnector.record_connection_error(&DialError::WrongPeerId {
+            obtained: libp2p::PeerId::random(),
+            address: other,
+        });
+
+        // Still ready at once, and its first failure still backs off 10s.
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+        assert_eq!(
+            reconnector.addresses_to_reconnect(&[]),
+            vec![address.clone()]
+        );
+        reconnector.record_connection_error(&transport_error(&address));
+        advance(Duration::from_secs(11)).await;
+        assert_eq!(reconnector.addresses_to_reconnect(&[]), vec![address]);
     }
 
     #[tokio::test(start_paused = true)]

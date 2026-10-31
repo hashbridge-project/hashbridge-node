@@ -49,8 +49,6 @@ p2poolv2_max_inventory_per_second: 100
 p2poolv2_max_transaction_per_second: 100
 p2poolv2_max_requests_per_second: 100
 p2poolv2_dial_timeout_secs: 30
-# Optional: set to advertise a specific address to peers (for NAT)
-# p2poolv2_external_address: "/ip4/203.0.113.1/tcp/6884"
 
 # --- Store config ---
 p2poolv2_store_path: "/var/lib/p2poolv2/{{ p2poolv2_instance }}/store.db"

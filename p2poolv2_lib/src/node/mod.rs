@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-mod address_filter;
 pub mod behaviour;
 pub mod connection_tracker;
 pub mod emission_worker;
@@ -107,10 +106,6 @@ struct Node {
     request_response_handler: RequestResponseHandler<ResponseChannel<Message>>,
     peer_reconnector: peer_reconnector::PeerReconnector,
     connection_tracker: ConnectionTracker,
-    /// Whether an external address has been confirmed and advertised
-    external_address_confirmed: bool,
-    /// Cached TCP listen port extracted from config
-    listen_port: Option<u16>,
 }
 
 impl Node {
@@ -176,28 +171,6 @@ impl Node {
 
         info!("Local peer id: {}", swarm.local_peer_id());
         info!("P2P protocol string: {network_protocol}");
-
-        let listen_port = address_filter::extract_listen_port(&config.network.listen_address);
-
-        let external_address_confirmed =
-            if let Some(ref external_addr_str) = config.network.external_address {
-                match external_addr_str.parse::<Multiaddr>() {
-                    Ok(external_addr) => {
-                        info!("Using configured external address: {}", external_addr);
-                        swarm.add_external_address(external_addr);
-                        true
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Invalid external_address '{}' in config: {}",
-                            external_addr_str, error
-                        );
-                        false
-                    }
-                }
-            } else {
-                false
-            };
 
         if !config.network.listen_address.is_empty() {
             match config.network.listen_address.parse() {
@@ -285,8 +258,6 @@ impl Node {
             request_response_handler,
             peer_reconnector,
             connection_tracker: ConnectionTracker::new(blocked_ips),
-            external_address_confirmed,
-            listen_port,
         })
     }
 
@@ -361,19 +332,6 @@ impl Node {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!("Listening on {address:?}");
-                if self.listen_port.is_none()
-                    && let Some(port) = address_filter::extract_tcp_port(&address)
-                {
-                    info!("Resolved actual listen port: {port}");
-                    self.listen_port = Some(port);
-                }
-                if !self.external_address_confirmed
-                    && address_filter::is_routable_multiaddr(&address)
-                {
-                    self.swarm.add_external_address(address.clone());
-                    self.external_address_confirmed = true;
-                    info!("Added routable listen address as external: {address}");
-                }
                 Ok(())
             }
             SwarmEvent::ConnectionEstablished {
@@ -454,6 +412,7 @@ impl Node {
                 error!(
                     "Failed to connect to peer: {peer_id:?}, error: {error}, connection_id: {connection_id}"
                 );
+                self.peer_reconnector.record_connection_error(&error);
                 Ok(())
             }
             SwarmEvent::Behaviour(event) => match event {
@@ -485,35 +444,10 @@ impl Node {
                     "Identified Peer {} on connection {} with protocol version {}",
                     peer_id, connection_id, info.protocol_version
                 );
-                self.try_confirm_external_address(&info.observed_addr);
             }
             _ => {
                 debug!("Other identify event: {:?}", event);
             }
-        }
-    }
-
-    /// Attempts to derive and confirm an external address from an identify
-    /// observation. Uses the observed IP combined with our listen port.
-    fn try_confirm_external_address(&mut self, observed_addr: &Multiaddr) {
-        if self.external_address_confirmed {
-            return;
-        }
-        let listen_port = match self.listen_port {
-            Some(port) => port,
-            None => {
-                debug!("No listen port configured, skipping external address detection");
-                return;
-            }
-        };
-        if let Some(external_addr) =
-            address_filter::build_external_address(observed_addr, listen_port)
-        {
-            info!("Detected external address from peer observation: {external_addr}");
-            self.swarm.add_external_address(external_addr);
-            self.external_address_confirmed = true;
-        } else {
-            debug!("Peer observed us as {observed_addr}, not usable as external address");
         }
     }
 
@@ -627,7 +561,6 @@ mod tests {
             max_requests_per_second: 1,
             dial_timeout_secs: 2,
             blocked_ips: vec![],
-            external_address: None,
             node_key_file: None,
         };
         network_config.dial_peers = vec![unreachable_peer];
@@ -725,7 +658,7 @@ mod tests {
         }
     }
 
-    fn build_test_config(listen_address: &str, external_address: Option<String>) -> Config {
+    fn build_test_config(listen_address: &str) -> Config {
         Config {
             network: NetworkConfig {
                 listen_address: listen_address.to_string(),
@@ -743,7 +676,6 @@ mod tests {
                 max_requests_per_second: 1,
                 dial_timeout_secs: 2,
                 blocked_ips: vec![],
-                external_address,
                 node_key_file: None,
             },
             bitcoinrpc: BitcoinRpcConfig {
@@ -793,27 +725,10 @@ mod tests {
         .expect("Node initialization failed")
     }
 
-    #[tokio::test]
-    async fn test_config_external_address_is_added_to_swarm() {
-        let config = build_test_config(
-            "/ip4/127.0.0.1/tcp/0",
-            Some("/ip4/203.0.113.5/tcp/6884".to_string()),
-        );
-        let node = build_test_node(config);
-
-        let external_addrs: Vec<_> = node.swarm.external_addresses().cloned().collect();
-        let expected: libp2p::Multiaddr = "/ip4/203.0.113.5/tcp/6884".parse().unwrap();
-        assert!(
-            external_addrs.contains(&expected),
-            "Expected external address {expected} not found in {external_addrs:?}"
-        );
-        assert!(node.external_address_confirmed);
-    }
-
     /// A node that does not listen still dials its configured peers.
     #[tokio::test]
     async fn test_dial_peers_are_dialed_without_listen_address() {
-        let mut config = build_test_config("", None);
+        let mut config = build_test_config("");
         config.network.dial_peers = vec!["/ip4/127.0.0.1/tcp/65535".to_string()];
         let node = build_test_node(config);
 
@@ -826,103 +741,29 @@ mod tests {
         );
     }
 
+    /// A configured peer's dial that starts and then fails reaches the
+    /// reconnector, which holds the peer back instead of redialling it at the
+    /// next check.
     #[tokio::test]
-    async fn test_no_config_external_address_leaves_unconfirmed() {
-        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
-        let node = build_test_node(config);
-
-        let external_addrs: Vec<_> = node.swarm.external_addresses().cloned().collect();
-        assert!(
-            external_addrs.is_empty(),
-            "Expected no external addresses, got {external_addrs:?}"
-        );
-        assert!(!node.external_address_confirmed);
-    }
-
-    #[tokio::test]
-    async fn test_try_confirm_from_routable_observation() {
-        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
+    async fn test_outgoing_connection_error_backs_off_dial_peer() {
+        let mut config = build_test_config("");
+        config.network.dial_peers = vec!["/ip4/127.0.0.1/tcp/65535".to_string()];
         let mut node = build_test_node(config);
-        node.listen_port = Some(7001);
+        let address: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/65535".parse().unwrap();
 
-        assert!(!node.external_address_confirmed);
+        node.handle_swarm_event(SwarmEvent::OutgoingConnectionError {
+            connection_id: ConnectionId::new_unchecked(1),
+            peer_id: None,
+            error: libp2p::swarm::DialError::Transport(vec![(
+                address,
+                libp2p::TransportError::Other(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )),
+            )]),
+        })
+        .unwrap();
 
-        let observed: libp2p::Multiaddr = "/ip4/93.184.216.34/tcp/54321".parse().unwrap();
-        node.try_confirm_external_address(&observed);
-
-        assert!(node.external_address_confirmed);
-        let external_addrs: Vec<_> = node.swarm.external_addresses().cloned().collect();
-        let expected: libp2p::Multiaddr = "/ip4/93.184.216.34/tcp/7001".parse().unwrap();
-        assert!(
-            external_addrs.contains(&expected),
-            "Expected external address {expected} not found in {external_addrs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_try_confirm_ignores_private_observation() {
-        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
-        let mut node = build_test_node(config);
-        node.listen_port = Some(7002);
-
-        let observed: libp2p::Multiaddr = "/ip4/192.168.1.1/tcp/54321".parse().unwrap();
-        node.try_confirm_external_address(&observed);
-
-        assert!(!node.external_address_confirmed);
-        let external_addrs: Vec<_> = node.swarm.external_addresses().cloned().collect();
-        assert!(
-            external_addrs.is_empty(),
-            "Expected no external addresses, got {external_addrs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_try_confirm_noop_when_already_confirmed() {
-        let config = build_test_config(
-            "/ip4/127.0.0.1/tcp/0",
-            Some("/ip4/203.0.113.5/tcp/7003".to_string()),
-        );
-        let mut node = build_test_node(config);
-        node.listen_port = Some(7003);
-        assert!(node.external_address_confirmed);
-
-        let observed: libp2p::Multiaddr = "/ip4/198.51.100.99/tcp/54321".parse().unwrap();
-        node.try_confirm_external_address(&observed);
-
-        let external_addrs: Vec<_> = node.swarm.external_addresses().cloned().collect();
-        let should_not_exist: libp2p::Multiaddr = "/ip4/198.51.100.99/tcp/7003".parse().unwrap();
-        assert!(
-            !external_addrs.contains(&should_not_exist),
-            "Second observation should not override confirmed address"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_try_confirm_noop_when_no_listen_port() {
-        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
-        let mut node = build_test_node(config);
-        assert!(node.listen_port.is_none());
-
-        let observed: libp2p::Multiaddr = "/ip4/198.51.100.7/tcp/54321".parse().unwrap();
-        node.try_confirm_external_address(&observed);
-
-        assert!(!node.external_address_confirmed);
-    }
-
-    #[tokio::test]
-    async fn test_new_listen_addr_resolves_ephemeral_port() {
-        let config = build_test_config("/ip4/127.0.0.1/tcp/0", None);
-        let mut node = build_test_node(config);
-        assert!(node.listen_port.is_none());
-
-        let resolved_addr: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/45678".parse().unwrap();
-        let event = SwarmEvent::NewListenAddr {
-            listener_id: libp2p::core::transport::ListenerId::next(),
-            address: resolved_addr,
-        };
-        node.handle_swarm_event(event).unwrap();
-
-        assert_eq!(node.listen_port, Some(45678));
+        assert!(node.peer_reconnector.addresses_to_reconnect(&[]).is_empty());
     }
 
     fn ping_failure(peer: PeerId, connection: ConnectionId) -> libp2p::ping::Event {
@@ -935,7 +776,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ping_threshold_closes_connection_and_clears_count() {
-        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0"));
         let peer = PeerId::random();
         let connection = ConnectionId::new_unchecked(7);
 
@@ -955,7 +796,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ping_success_resets_failure_count() {
-        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0"));
         let peer = PeerId::random();
         let connection = ConnectionId::new_unchecked(7);
 
@@ -973,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ping_unsupported_is_not_counted() {
-        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0"));
         let peer = PeerId::random();
         let connection = ConnectionId::new_unchecked(7);
 
@@ -1011,7 +852,7 @@ mod tests {
     /// connected. Only the last close tears the peer down.
     #[tokio::test]
     async fn test_peer_torn_down_only_when_last_connection_closes() {
-        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0"));
         let peer = PeerId::random();
         node.request_response_handler.add_peer(peer);
 
