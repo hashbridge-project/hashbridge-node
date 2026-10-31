@@ -194,6 +194,7 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
                                     bitcoin_coinbase: validation_result.coinbase.clone(),
                                     coinbase_proof,
                                     payees: job.payees.clone(),
+                                    outcome: None,
                                 })
                                 .await
                                 .map_err(|e| {

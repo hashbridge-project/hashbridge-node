@@ -18,6 +18,10 @@ Differences from upstream so far:
 * A new genesis key on every network, and the `/hashbridge/` protocol prefix.
 * `network.node_key_file`: a peer ID that survives restarts.
 * DNS names in `dial_peers` (`/dns4/host/tcp/6884`).
+* The hub link (`[hub_ipc]`, HashBridge ADR-006), version 3: a hub takes work
+  and submits shares over an authenticated CBOR connection. Its `SetRoot`
+  names the ledger root and payee list every job commits, and a
+  `SubmitResult` waits for the share chain's verdict on the share.
 * No sharechain transactions: a share block carries its header, bitcoin
   coinbase and merkle branch only, and `bitcoinconsensus` is gone.
 * No share chain address: a share header names only its bitcoin payout

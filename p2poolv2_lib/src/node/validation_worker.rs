@@ -26,6 +26,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::check_pplns_zone;
 use crate::shares::validation::{DefaultShareValidator, FailureKind, ShareValidator};
+use crate::stratum::emission::{ShareOutcomeSender, report_outcome};
 use crate::utils::cpu::available_cpus;
 use bitcoin::BlockHash;
 use libp2p::request_response::ResponseChannel;
@@ -44,8 +45,9 @@ const VALIDATION_CHANNEL_CAPACITY: usize = 8192;
 pub enum ValidationEvent {
     /// Validate a stored ShareBlock by its hash (reads from store).
     ValidateBlockHash(BlockHash),
-    /// Validate a ShareBlock already in memory (avoids redundant store read).
-    ValidateShareBlock(ShareBlock),
+    /// Validate a ShareBlock mined here, already in memory (avoids redundant
+    /// store read), answering the sender, if any, with its verdict.
+    ValidateShareBlock(ShareBlock, Option<ShareOutcomeSender>),
 }
 
 /// Sender half of the validation channel.
@@ -123,10 +125,10 @@ impl ValidationWorker {
             Arc::new(DefaultShareValidator::new(self.pool_difficulty));
 
         while let Some(event) = self.validation_rx.recv().await {
-            let (block_hash, prefetched_block) = match event {
-                ValidationEvent::ValidateBlockHash(hash) => (hash, None),
-                ValidationEvent::ValidateShareBlock(share_block) => {
-                    (share_block.block_hash(), Some(share_block))
+            let (block_hash, prefetched_block, outcome) = match event {
+                ValidationEvent::ValidateBlockHash(hash) => (hash, None, None),
+                ValidationEvent::ValidateShareBlock(share_block, outcome) => {
+                    (share_block.block_hash(), Some(share_block), outcome)
                 }
             };
 
@@ -149,6 +151,7 @@ impl ValidationWorker {
                 validate_and_emit(
                     block_hash,
                     prefetched_block,
+                    outcome,
                     validator,
                     chain_store_handle,
                     organise_tx,
@@ -173,12 +176,17 @@ impl ValidationWorker {
 /// from peers are only broadcast when the chain is current,
 /// suppressing relay of historic blocks during initial sync or catchup.
 ///
+/// `outcome` waits on a locally mined block's verdict. A failure here
+/// answers it; a block that passes hands it to the organise worker, which
+/// decides the block (`OrganiseEvent::ReportOutcome`).
+///
 /// Duplicate validation of already-confirmed blocks is handled by
 /// `validate_share_block` which returns Ok immediately for blocks
 /// with `BlockValid` status.
 async fn validate_and_emit(
     block_hash: BlockHash,
     prefetched_block: Option<ShareBlock>,
+    outcome: Option<ShareOutcomeSender>,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
     chain_store_handle: ChainStoreHandle,
     organise_tx: OrganiseSender,
@@ -200,6 +208,7 @@ async fn validate_and_emit(
         Ok(result) => result,
         Err(error_message) => {
             error!("Error checking for pplns zone: {error_message}");
+            report_outcome(outcome, Err(error_message));
             return;
         }
     };
@@ -211,6 +220,7 @@ async fn validate_and_emit(
     };
 
     if let Err(validation_error) = validation_result {
+        report_outcome(outcome, Err(validation_error.to_string()));
         match validation_error.kind() {
             FailureKind::Consensus => {
                 // Every dependency this check needed was present, so the block
@@ -250,6 +260,13 @@ async fn validate_and_emit(
 
     debug!("Share block {block_hash} validated successfully");
 
+    if let Some(outcome) = outcome
+        && let Err(send_error) = organise_tx
+            .send(OrganiseEvent::ReportOutcome(block_hash, outcome))
+            .await
+    {
+        error!("Failed to hand the verdict on {block_hash} to organise worker: {send_error}");
+    }
     if let Err(send_error) = organise_tx
         .send(OrganiseEvent::Block {
             share_block: share_block.clone(),
@@ -292,6 +309,7 @@ mod tests {
 
     use bitcoin::Work;
     use std::time::Duration;
+    use tokio::sync::oneshot;
 
     /// Build a BlockMetadata value that places the block inside the PPLNS zone.
     ///
@@ -518,7 +536,7 @@ mod tests {
         let worker_handle = tokio::spawn(worker.run());
 
         validation_tx
-            .send(ValidationEvent::ValidateShareBlock(share_block))
+            .send(ValidationEvent::ValidateShareBlock(share_block, None))
             .await
             .unwrap();
 
@@ -615,6 +633,7 @@ mod tests {
         validate_and_emit(
             block_hash,
             Some(share_block),
+            None,
             validator_failing_with(ValidationError::consensus("share has duplicate uncles")),
             mock_chain_handle,
             organise_tx,
@@ -656,6 +675,7 @@ mod tests {
         validate_and_emit(
             block_hash,
             Some(share_block),
+            None,
             validator_failing_with(ValidationError::recoverable("uncle not found in store")),
             mock_chain_handle,
             organise_tx,
@@ -668,6 +688,87 @@ mod tests {
             "No OrganiseEvent expected while a dependency is still missing"
         );
         assert!(swarm_rx.recv().await.is_none(), "No SwarmSend expected");
+    }
+
+    /// A locally mined share that fails here answers the producer waiting
+    /// on it with the failure, whatever its kind.
+    #[tokio::test]
+    async fn test_failure_answers_the_waiting_producer() {
+        let share_block = TestShareBlockBuilder::new().build();
+        let block_hash = share_block.block_hash();
+
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| Ok(pplns_zone_metadata()));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+
+        let (organise_tx, _organise_rx) = organise_worker::create_organise_channel();
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+
+        validate_and_emit(
+            block_hash,
+            Some(share_block),
+            Some(outcome_tx),
+            validator_failing_with(ValidationError::recoverable("uncle not found in store")),
+            mock_chain_handle,
+            organise_tx,
+            swarm_tx,
+        )
+        .await;
+
+        assert_eq!(
+            outcome_rx.await.unwrap(),
+            Err("uncle not found in store".to_string())
+        );
+    }
+
+    /// A locally mined share that passes hands the producer waiting on it to
+    /// the organise worker, ahead of the block, since the verdict is decided
+    /// there.
+    #[tokio::test]
+    async fn test_success_hands_the_waiting_producer_to_the_organise_worker() {
+        let share_block = TestShareBlockBuilder::new().build();
+        let block_hash = share_block.block_hash();
+
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| Ok(pplns_zone_metadata()));
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        let mut mock_validator = MockDefaultShareValidator::new();
+        mock_validator
+            .expect_validate_share_block()
+            .returning(|_, _| Ok(()));
+
+        let (organise_tx, mut organise_rx) = organise_worker::create_organise_channel();
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let (outcome_tx, _outcome_rx) = oneshot::channel();
+
+        validate_and_emit(
+            block_hash,
+            Some(share_block),
+            Some(outcome_tx),
+            Arc::new(mock_validator),
+            mock_chain_handle,
+            organise_tx,
+            swarm_tx,
+        )
+        .await;
+
+        match organise_rx.recv().await {
+            Some(OrganiseEvent::ReportOutcome(reported, _)) => assert_eq!(reported, block_hash),
+            _ => panic!("Expected OrganiseEvent::ReportOutcome for {block_hash}"),
+        }
+        assert!(matches!(
+            organise_rx.recv().await,
+            Some(OrganiseEvent::Block { .. })
+        ));
     }
 
     #[tokio::test]
@@ -706,7 +807,7 @@ mod tests {
         let worker_handle = tokio::spawn(worker.run());
 
         validation_tx
-            .send(ValidationEvent::ValidateShareBlock(share_block))
+            .send(ValidationEvent::ValidateShareBlock(share_block, None))
             .await
             .unwrap();
 

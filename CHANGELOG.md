@@ -26,13 +26,27 @@ and a store written before it holds another chain: start from a new one.
   window splits each share's and uncle's weight by its list, and the
   coinbase then folds payees that are never a fallback, below the dust limit
   (10,000 sats on mainnet, 546 elsewhere) or beyond 500 outputs, into the
-  fallbacks they came through. Every producer passes an empty list for now.
+  fallbacks they came through. The window's cache keeps one copy of each
+  distinct list, so its memory grows with the lists in the window, about
+  4 KiB per 256-payee list, rather than with the shares that carry them.
+  Stratum miners' shares carry an empty list; a hub names its own over the
+  hub IPC.
   `/share` and `/shares` report each share's `payee_root` and `payees`, and
   the CLI `share` its `payee_root` (and `payees` with `--full`). The genesis
   share commits the empty list, so every genesis hash changes again.
 
 ### Changed
 
+- Hub IPC version 3 (HashBridge ADR-006 step 4); version 2 hubs are refused.
+  `SetRoot` also carries the snapshot's payee list, as `{script, part}`
+  entries. The node checks it against the list rules, ends the link with an
+  `Error` naming the problem if it breaks one, and otherwise commits it in
+  every job for that root, so the hub's shares carry it in their bodies. A
+  `SubmitResult` now says `share: true` only once the share chain has stored
+  the share and accepted it in chain-context validation; a rejected share
+  gets the validation error as `reason`, and one with no verdict within 30 s
+  gets "no answer from the share chain". Results can arrive out of order,
+  and the link keeps serving the hub while shares wait.
 - A share block is its header, its bitcoin coinbase and that coinbase's
   merkle branch. It no longer carries a transaction list, so the P2P
   `ShareBlock` message drops it. Share block JSON with a `transactions` key

@@ -31,9 +31,10 @@ use crate::shares::validation::check_pplns_zone;
 use crate::store::block_tx_metadata::{ChainMembership, Status};
 use crate::store::dag_store::ShareInfo;
 use crate::store::writer::StoreError;
+use crate::stratum::emission::{ShareOutcome, ShareOutcomeSender, report_outcome};
 use crate::stratum::work::notify::{NotifyCmd, NotifySender};
 use bitcoin::BlockHash;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
@@ -93,6 +94,11 @@ pub enum OrganiseEvent {
     /// The validation worker detects these failures but does not mutate chain
     /// state, so it reports the verdict here.
     InvalidBlock(BlockHash),
+    /// Answer the sender with the verdict on the block with this hash, once
+    /// it is accepted (marked BlockValid) or rejected. Sent just before the
+    /// block's own `Block` event, for a locally mined share whose producer
+    /// waits on it.
+    ReportOutcome(BlockHash, ShareOutcomeSender),
 }
 
 /// Sender half of the organise channel.
@@ -155,6 +161,8 @@ pub struct OrganiseWorker {
     /// height during forks or rapid sync. Drained when the parent becomes
     /// BlockValid or confirmed.
     pending_blocks: BTreeMap<u32, Vec<BufferedBlock>>,
+    /// Who waits on the verdict on which block (`OrganiseEvent::ReportOutcome`).
+    outcomes: HashMap<BlockHash, ShareOutcomeSender>,
 }
 
 /// Validation state of a block's parent, deciding how the block is handled.
@@ -225,6 +233,7 @@ impl OrganiseWorker {
             share_validator,
             metrics,
             pending_blocks: BTreeMap::new(),
+            outcomes: HashMap::new(),
         }
     }
 
@@ -254,6 +263,12 @@ impl OrganiseWorker {
                 }
                 OrganiseEvent::InvalidBlock(blockhash) => {
                     self.handle_invalid_block_event(blockhash).await?;
+                }
+                OrganiseEvent::ReportOutcome(blockhash, outcome) => {
+                    // Waiters that gave up go first, so undecided blocks
+                    // cannot pile up here.
+                    self.outcomes.retain(|_, waiting| !waiting.is_closed());
+                    self.outcomes.insert(blockhash, outcome);
                 }
             }
         }
@@ -382,10 +397,12 @@ impl OrganiseWorker {
         match self.parent_state(&share_block.header.prev_share_blockhash) {
             ParentState::Invalid => {
                 debug!("Dropping {blockhash}: parent is Invalid (invalid by descent)");
+                self.answer_outcome(&blockhash, Err("Parent share is invalid".to_string()));
                 Ok(ProcessOutcome::Dropped)
             }
             ParentState::Unknown => {
                 debug!("Dropping {blockhash}: parent metadata unavailable");
+                self.answer_outcome(&blockhash, Err("Parent share is unknown".to_string()));
                 Ok(ProcessOutcome::Dropped)
             }
             ParentState::Stranded(parent_height) => {
@@ -596,6 +613,7 @@ impl OrganiseWorker {
                         self.buffer_block(parent_height, share_block, content_validated);
                         return Ok(ProcessOutcome::NotAdvanced);
                     }
+                    self.answer_outcome(&blockhash, Err(validation_error.to_string()));
                     return Ok(ProcessOutcome::Invalidated);
                 }
                 FailureKind::StoreAccess => {
@@ -631,6 +649,7 @@ impl OrganiseWorker {
                     // retains -- and the window's oldest entry only moves
                     // forward, so no retry can decide it.
                     warn!("Dropping {blockhash}, cannot be resolved: {validation_error}");
+                    self.answer_outcome(&blockhash, Err(validation_error.to_string()));
                     return Ok(ProcessOutcome::Dropped);
                 }
             }
@@ -643,12 +662,14 @@ impl OrganiseWorker {
             // failure that may not recur.
             if matches!(mark_error, StoreError::InvalidStatusTransition(_)) {
                 error!("Cannot mark {blockhash} BlockValid: {mark_error}");
+                self.answer_outcome(&blockhash, Err(mark_error.to_string()));
             } else {
                 error!("Failed to mark {blockhash} BlockValid, will retry: {mark_error}");
                 self.buffer_block(parent_height, share_block, content_validated);
             }
             return Ok(ProcessOutcome::NotAdvanced);
         }
+        self.answer_outcome(&blockhash, Ok(()));
 
         // Read before promoting: promote_block returns the new confirmed tip,
         // and the follow-up needs the range it advanced over, not just its end.
@@ -824,6 +845,7 @@ impl OrganiseWorker {
             error!(
                 "Pending block buffer full ({PENDING_BLOCKS_CAPACITY}), dropping block {block_hash}"
             );
+            self.answer_outcome(&block_hash, Err("Pending block buffer full".to_string()));
             return;
         }
         debug!(
@@ -837,6 +859,11 @@ impl OrganiseWorker {
                 share_block,
                 content_validated,
             });
+    }
+
+    /// Answer whoever waits on the verdict on this block, if anyone does.
+    fn answer_outcome(&mut self, blockhash: &BlockHash, outcome: ShareOutcome) {
+        report_outcome(self.outcomes.remove(blockhash), outcome);
     }
 
     /// Re-attempt buffered blocks whose parent just became valid, from
@@ -1445,6 +1472,93 @@ mod tests {
 
         let result = worker.run().await;
         assert!(result.is_ok());
+    }
+
+    /// Run an organise worker over one block, with a confirmed parent and
+    /// `chain_context` as its chain-context verdict, and return what the
+    /// producer waiting on the block is told.
+    async fn verdict_on_a_block(chain_context: Result<(), ValidationError>) -> ShareOutcome {
+        let (organise_tx, organise_rx) = create_organise_channel();
+        let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_candidate_blocks_needing_validation()
+            .returning(|_, _| Ok(Vec::new()));
+        mock_chain_handle
+            .expect_get_block_metadata()
+            .returning(|_| {
+                Ok(parent_metadata(
+                    Status::BlockValid,
+                    ChainMembership::Confirmed,
+                ))
+            });
+        mock_chain_handle
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle
+            .expect_get_tip_height()
+            .returning(|| Ok(Some(1)));
+        mock_chain_handle
+            .expect_mark_block_valid()
+            .returning(|_| Ok(()));
+        mock_chain_handle
+            .expect_mark_invalid()
+            .returning(|_| Ok(()));
+        mock_chain_handle
+            .expect_promote_block()
+            .returning(|_| Ok(None));
+        mock_chain_handle
+            .expect_organise_block()
+            .returning(|| Ok(None));
+
+        let mut mock_validator = MockDefaultShareValidator::new();
+        let mut verdict = Some(chain_context);
+        mock_validator
+            .expect_validate_with_chain_context()
+            .returning(move |_, _, _| verdict.take().expect("validated more than once"));
+
+        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
+        let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let worker = OrganiseWorker::new(
+            organise_rx,
+            create_validation_channel().0,
+            mock_chain_handle,
+            monitoring_tx,
+            notify_tx,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            Arc::new(mock_validator),
+        );
+
+        let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        organise_tx
+            .send(OrganiseEvent::ReportOutcome(share.block_hash(), outcome_tx))
+            .await
+            .unwrap();
+        organise_tx
+            .send(OrganiseEvent::Block {
+                share_block: share,
+                content_validated: true,
+            })
+            .await
+            .unwrap();
+        drop(organise_tx);
+
+        worker.run().await.unwrap();
+        outcome_rx.await.expect("the worker gave a verdict")
+    }
+
+    /// The producer waiting on a share learns whether chain-context
+    /// validation accepted it, and why not when it did not.
+    #[tokio::test]
+    async fn test_waiting_producer_learns_the_verdict() {
+        assert_eq!(verdict_on_a_block(Ok(())).await, Ok(()));
+
+        let mtp = "Share timestamp 1700000000 is not greater than median time past 1700000001";
+        assert_eq!(
+            verdict_on_a_block(Err(ValidationError::consensus(mtp))).await,
+            Err(mtp.to_string())
+        );
     }
 
     /// An InvalidBlock event marks the named block Invalid, then runs
@@ -3421,7 +3535,7 @@ mod tests {
 
         match validation_rx.try_recv() {
             Ok(ValidationEvent::ValidateBlockHash(hash)) => assert_eq!(hash, parent_hash),
-            Ok(ValidationEvent::ValidateShareBlock(_)) => {
+            Ok(ValidationEvent::ValidateShareBlock(..)) => {
                 panic!("expected ValidateBlockHash, got ValidateShareBlock")
             }
             Err(error) => {
@@ -3543,7 +3657,7 @@ mod tests {
         for expected in stranded {
             match validation_rx.try_recv() {
                 Ok(ValidationEvent::ValidateBlockHash(hash)) => assert_eq!(hash, expected),
-                Ok(ValidationEvent::ValidateShareBlock(_)) => {
+                Ok(ValidationEvent::ValidateShareBlock(..)) => {
                     panic!("expected ValidateBlockHash, got ValidateShareBlock")
                 }
                 Err(error) => panic!("expected a seeded re-drive event, got {error:?}"),

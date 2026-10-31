@@ -121,6 +121,7 @@ pub fn build_sim_emission(params: SimShareParams<'_>) -> Result<BuiltShare, SimS
         bitcoin_coinbase: coinbase.clone(),
         coinbase_proof,
         payees: job.payees.clone(),
+        outcome: None,
     };
 
     Ok(BuiltShare { emission, coinbase })

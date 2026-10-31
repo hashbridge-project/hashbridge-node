@@ -9,7 +9,7 @@ use crate::stratum::work::block_template::BlockTemplate;
 use bitcoin::Transaction;
 use bitcoin::block::Header;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// A share emitted by stratum for the share chain.
 ///
@@ -32,6 +32,25 @@ pub struct Emission {
     /// The job's payee list, whose root the commitment commits; the share
     /// block's body carries it.
     pub payees: Vec<Payee>,
+    /// Answered with the share chain's verdict on the share, for a producer
+    /// that waits on it (the hub link). Dropped unanswered if the share is
+    /// left undecided.
+    pub outcome: Option<ShareOutcomeSender>,
+}
+
+/// The share chain's verdict on an emitted share: `Ok` once the share is
+/// stored and has passed chain-context validation (it is `BlockValid`), `Err`
+/// with the reason it was rejected.
+pub type ShareOutcome = Result<(), String>;
+
+pub type ShareOutcomeSender = oneshot::Sender<ShareOutcome>;
+
+/// Send `outcome` to whoever waits on a share's verdict, if anyone does.
+pub fn report_outcome(sender: Option<ShareOutcomeSender>, outcome: ShareOutcome) {
+    if let Some(sender) = sender {
+        // The waiter may have given up; the verdict is then nobody's business.
+        let _ = sender.send(outcome);
+    }
 }
 
 pub type EmissionSender = mpsc::Sender<Emission>;

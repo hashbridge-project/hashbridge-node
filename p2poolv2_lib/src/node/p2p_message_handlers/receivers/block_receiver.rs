@@ -893,7 +893,7 @@ mod tests {
         let validation_event = validation_rx.try_recv().unwrap();
         match validation_event {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, child_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }
@@ -1252,7 +1252,7 @@ mod tests {
         let event = validation_rx.try_recv().unwrap();
         match event {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, child_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }
@@ -1546,7 +1546,7 @@ mod tests {
             .expect("expected first validation event");
         match event1 {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, parent_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }
@@ -1555,7 +1555,7 @@ mod tests {
             .expect("expected second validation event");
         match event2 {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, child_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }
@@ -1675,7 +1675,7 @@ mod tests {
         let validation_event = validation_rx.try_recv().unwrap();
         match validation_event {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, child_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }

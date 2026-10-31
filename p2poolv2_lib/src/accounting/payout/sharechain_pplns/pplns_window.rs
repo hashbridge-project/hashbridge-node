@@ -9,6 +9,7 @@
 //! headers) instead of re-reading the full window from RocksDB on every
 //! notify.
 
+use super::payee_lists::{PayeeEntry, PayeeList, SharedPayeeLists};
 use super::script_keys::ScriptKeys;
 #[cfg(test)]
 #[mockall_double::double]
@@ -16,7 +17,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
-use crate::shares::payee::{Payee, payee_weight};
+use crate::shares::payee::{Payee, PayeeRoot, payee_weight};
 use crate::shares::share_block::ShareHeader;
 use bitcoin::BlockHash;
 use bitcoin::{Address, Script};
@@ -137,19 +138,11 @@ struct ConfirmedEntry {
     internal_key: usize,
     /// Difficulty of the share
     difficulty: u128,
-    /// The share's payee list, read from the `PayeeLists` column family.
-    payees: Vec<PayeeEntry>,
+    /// The share's payee list, read from the `PayeeLists` column family and
+    /// shared with every cached entry that carries the same list.
+    payees: PayeeList,
     /// Uncle entries, if any, referenced by the share
     uncle_entries: Vec<UncleEntry>,
-}
-
-/// A payee of a cached share or uncle.
-#[derive(Clone)]
-struct PayeeEntry {
-    /// Internal key of the payee's script in ScriptKeys.
-    internal_key: usize,
-    /// The payee's part of the share, in units of 2^-32 of it.
-    part: u32,
 }
 
 /// Why accumulating the window stopped.
@@ -173,8 +166,8 @@ struct UncleEntry {
     internal_key: usize,
     /// Base difficulty of the uncle share before weighting.
     difficulty: u128,
-    /// The uncle's payee list.
-    payees: Vec<PayeeEntry>,
+    /// The uncle's payee list, shared like a share's.
+    payees: PayeeList,
 }
 
 /// What a PPLNS window pays (TDR 05 section 2), each script named by its
@@ -334,6 +327,8 @@ pub struct PplnsWindow {
     cached_top_height: Option<u32>,
     /// Script internal key mapping: fallback and payee scripts.
     script_keys: ScriptKeys,
+    /// The payee lists of the cached shares and uncles, each held once.
+    shared_lists: SharedPayeeLists,
     /// Bitcoin network used for computing integer difficulty from Target.
     pub(crate) network: bitcoin::Network,
     /// Number of shares in the payout window. Defaults to
@@ -353,6 +348,7 @@ impl PplnsWindow {
             cached_tip_blockhash: None,
             cached_top_height: None,
             script_keys: ScriptKeys::default(),
+            shared_lists: SharedPayeeLists::default(),
             network,
             max_window_shares: PPLNS_WINDOW_SHARES,
             maturity_skip: COINBASE_MATURITY,
@@ -562,11 +558,12 @@ impl PplnsWindow {
             .map(|((blockhash, header), payees)| {
                 let difficulty = header.get_difficulty(self.network);
                 let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
-                self.build_confirmed_entry(
+                self.build_confirmed_entry_with_root(
                     *blockhash,
                     0,
                     &header.miner_bitcoin_address.script_pubkey(),
                     difficulty,
+                    header.coinbase_proof.payee_root,
                     &payees,
                     uncle_entries,
                 )
@@ -671,27 +668,31 @@ impl PplnsWindow {
         );
     }
 
-    /// Free script-key slots no longer referenced by any cached entry.
+    /// Drop the payee lists and free the script-key slots no longer
+    /// referenced by any cached entry.
     ///
-    /// A script is retained while it is the fallback or a payee of a share
-    /// or an uncle in any `confirmed_entries` slot (including the eviction
-    /// buffer past the window, since those entries stay cached).
-    /// Once its last referencing entry leaves the cache -- via eviction or a
-    /// reorg -- the slot is freed so the `ScriptKeys` interner stays bounded.
-    /// Runs after eviction in `update`; replaces the stale-key cleanup that
-    /// the removed tip-anchored `get_distribution` performed inline.
+    /// A list is retained while a share or an uncle in any
+    /// `confirmed_entries` slot carries it (including the eviction buffer
+    /// past the window, since those entries stay cached), and a script while
+    /// it is the fallback of such a share or uncle or a payee on a retained
+    /// list. Lists are walked in entry order, each once however many entries
+    /// carry it (`mark_payee_keys`). Once the last referencing entry leaves
+    /// the cache -- via eviction or a reorg -- the list is dropped and the
+    /// slot freed, so `SharedPayeeLists` and the `ScriptKeys` interner stay
+    /// bounded. Every list still held is carried by an entry, so its slots
+    /// are never freed. Runs after eviction in `update`; replaces the
+    /// stale-key cleanup that the removed tip-anchored `get_distribution`
+    /// performed inline.
     fn prune_unreferenced_keys(&mut self) {
+        self.shared_lists.remove_unreferenced();
         let mut referenced = vec![false; self.script_keys.len()];
+        let mut walked_lists = HashSet::new();
         for entry in &self.confirmed_entries {
             referenced[entry.internal_key] = true;
-            for payee in &entry.payees {
-                referenced[payee.internal_key] = true;
-            }
+            mark_payee_keys(&entry.payees, &mut walked_lists, &mut referenced);
             for uncle_entry in &entry.uncle_entries {
                 referenced[uncle_entry.internal_key] = true;
-                for payee in &uncle_entry.payees {
-                    referenced[payee.internal_key] = true;
-                }
+                mark_payee_keys(&uncle_entry.payees, &mut walked_lists, &mut referenced);
             }
         }
         for (index, is_referenced) in referenced.iter().enumerate() {
@@ -948,11 +949,12 @@ impl PplnsWindow {
         {
             let difficulty = header.get_difficulty(self.network);
             let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
-            let entry = self.build_confirmed_entry(
+            let entry = self.build_confirmed_entry_with_root(
                 blockhash,
                 height,
                 &header.miner_bitcoin_address.script_pubkey(),
                 difficulty,
+                header.coinbase_proof.payee_root,
                 &payees,
                 uncle_entries,
             );
@@ -992,19 +994,24 @@ impl PplnsWindow {
         }
     }
 
-    /// Build a ConfirmedEntry, resolving the fallback and payee scripts to
-    /// internal keys.
-    fn build_confirmed_entry(
+    /// Build a ConfirmedEntry, resolving the fallback script to its internal
+    /// key and the payee list, read for the `payee_root` the share's header
+    /// commits, to the shared copy in `SharedPayeeLists`.
+    #[allow(clippy::too_many_arguments)] // one parameter per entry field, plus the list's root
+    fn build_confirmed_entry_with_root(
         &mut self,
         blockhash: BlockHash,
         height: u32,
         fallback: &Script,
         difficulty: u128,
+        payee_root: PayeeRoot,
         payees: &[Payee],
         uncle_entries: Vec<UncleEntry>,
     ) -> ConfirmedEntry {
         let internal_key = self.script_keys.key_for(fallback);
-        let payees = self.build_payee_entries(payees);
+        let payees = self
+            .shared_lists
+            .list_for(payee_root, payees, &mut self.script_keys);
 
         ConfirmedEntry {
             blockhash,
@@ -1016,32 +1023,25 @@ impl PplnsWindow {
         }
     }
 
-    /// Build an UncleEntry, resolving the fallback and payee scripts to
-    /// internal keys.
-    fn build_uncle_entry(
+    /// Build an UncleEntry, resolving the fallback script to its internal
+    /// key and the payee list, read for the `payee_root` the uncle's header
+    /// commits, to the shared copy in `SharedPayeeLists`.
+    fn build_uncle_entry_with_root(
         &mut self,
         fallback: &Script,
         difficulty: u128,
+        payee_root: PayeeRoot,
         payees: &[Payee],
     ) -> UncleEntry {
         let internal_key = self.script_keys.key_for(fallback);
-        let payees = self.build_payee_entries(payees);
+        let payees = self
+            .shared_lists
+            .list_for(payee_root, payees, &mut self.script_keys);
         UncleEntry {
             internal_key,
             difficulty,
             payees,
         }
-    }
-
-    /// Resolve a payee list's scripts to internal keys.
-    fn build_payee_entries(&mut self, payees: &[Payee]) -> Vec<PayeeEntry> {
-        payees
-            .iter()
-            .map(|payee| PayeeEntry {
-                internal_key: self.script_keys.key_for(&payee.script),
-                part: payee.part,
-            })
-            .collect()
     }
 
     /// Build uncle entries and return a hashmap of uncle block hash
@@ -1070,9 +1070,10 @@ impl PplnsWindow {
         let mut uncle_lookup = HashMap::with_capacity(uncle_headers.len());
         for ((blockhash, header), payees) in uncle_headers.into_iter().zip(payee_lists) {
             let difficulty = header.get_difficulty(self.network);
-            let uncle_entry = self.build_uncle_entry(
+            let uncle_entry = self.build_uncle_entry_with_root(
                 &header.miner_bitcoin_address.script_pubkey(),
                 difficulty,
+                header.coinbase_proof.payee_root,
                 &payees,
             );
             uncle_lookup.insert(blockhash, uncle_entry);
@@ -1098,6 +1099,21 @@ fn collect_unique_uncle_hashes(confirmed_headers: &[ConfirmedHeaderResult]) -> V
     all_uncle_hashes
 }
 
+/// Mark the scripts on a cached list as referenced, unless `walked_lists`
+/// shows the list, which entries share, was walked already. An empty list
+/// names no scripts.
+fn mark_payee_keys(
+    list: &[PayeeEntry],
+    walked_lists: &mut HashSet<*const PayeeEntry>,
+    referenced: &mut [bool],
+) {
+    if !list.is_empty() && walked_lists.insert(list.as_ptr()) {
+        for payee in list {
+            referenced[payee.internal_key] = true;
+        }
+    }
+}
+
 /// Resolve uncle hashes into UncleEntry values using a pre-built lookup table.
 fn resolve_uncle_entries(
     uncle_hashes: &[BlockHash],
@@ -1121,15 +1137,18 @@ impl PplnsWindow {
     /// Accepts confirmed shares and uncles as tuples of primitives,
     /// bypassing the chain store. Confirmed shares should be ordered
     /// newest-to-oldest. Uncle data is provided as (miner_address_string, difficulty).
-    /// The shares carry no payee lists.
+    /// `payee_list_for(index)` gives the share at `index` its payee list and
+    /// the root its header would commit; uncles carry no lists.
     #[allow(clippy::type_complexity)] // benchmark-only shim: tuples mirror the store rows verbatim
     pub fn populate_for_benchmark(
         &mut self,
         confirmed_shares: Vec<(BlockHash, String, u128, Vec<(String, u128)>)>,
+        mut payee_list_for: impl FnMut(usize) -> (PayeeRoot, Vec<Payee>),
     ) {
         self.invalidate();
         self.confirmed_entries.reserve(confirmed_shares.len());
 
+        let empty_list_root = crate::shares::payee::payee_root(&[]);
         let total_count = confirmed_shares.len() as u32;
         for (index, (blockhash, miner_address_string, difficulty, uncle_data)) in
             confirmed_shares.into_iter().enumerate()
@@ -1140,9 +1159,10 @@ impl PplnsWindow {
                     .parse::<bitcoin::Address<_>>()
                     .unwrap()
                     .assume_checked();
-                uncle_entries.push(self.build_uncle_entry(
+                uncle_entries.push(self.build_uncle_entry_with_root(
                     &uncle_miner.script_pubkey(),
                     uncle_difficulty,
+                    empty_list_root,
                     &[],
                 ));
             }
@@ -1152,12 +1172,14 @@ impl PplnsWindow {
                 .unwrap()
                 .assume_checked();
             let height = total_count - 1 - index as u32;
-            let entry = self.build_confirmed_entry(
+            let (payee_root, payees) = payee_list_for(index);
+            let entry = self.build_confirmed_entry_with_root(
                 blockhash,
                 height,
                 &miner_address.script_pubkey(),
                 difficulty,
-                &[],
+                payee_root,
+                &payees,
                 uncle_entries,
             );
             self.confirmed_entries.push_back(entry);
@@ -1174,6 +1196,45 @@ impl PplnsWindow {
     /// only as an internal step of `update` after eviction.
     pub fn prune_unreferenced_keys_for_benchmark(&mut self) {
         self.prune_unreferenced_keys();
+    }
+}
+
+/// Entries built from a list alone, with no header to give its root: the
+/// list is read for its own root.
+#[cfg(test)]
+impl PplnsWindow {
+    fn build_confirmed_entry(
+        &mut self,
+        blockhash: BlockHash,
+        height: u32,
+        fallback: &Script,
+        difficulty: u128,
+        payees: &[Payee],
+        uncle_entries: Vec<UncleEntry>,
+    ) -> ConfirmedEntry {
+        self.build_confirmed_entry_with_root(
+            blockhash,
+            height,
+            fallback,
+            difficulty,
+            crate::shares::payee::payee_root(payees),
+            payees,
+            uncle_entries,
+        )
+    }
+
+    fn build_uncle_entry(
+        &mut self,
+        fallback: &Script,
+        difficulty: u128,
+        payees: &[Payee],
+    ) -> UncleEntry {
+        self.build_uncle_entry_with_root(
+            fallback,
+            difficulty,
+            crate::shares::payee::payee_root(payees),
+            payees,
+        )
     }
 }
 
@@ -3428,6 +3489,48 @@ mod tests {
         window.prune_unreferenced_keys();
 
         assert_eq!(window.script_keys.value_for(payee_key), Some(&payee));
+    }
+
+    /// Entries that carry the same list share one copy of it, and once no
+    /// cached entry carries it, prune drops the list and frees its scripts.
+    #[test]
+    fn test_entries_share_a_list_until_none_carries_it() {
+        let header = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        let fallback = header.miner_bitcoin_address.script_pubkey();
+        let payee = payee_script(0x11);
+        let payees = vec![Payee {
+            script: payee.clone(),
+            part: 1 << 31,
+        }];
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let newer = window.build_confirmed_entry(
+            BlockHash::from_byte_array([2; 32]),
+            1,
+            &fallback,
+            1,
+            &payees,
+            Vec::new(),
+        );
+        let older = window.build_confirmed_entry(
+            BlockHash::from_byte_array([1; 32]),
+            0,
+            &fallback,
+            1,
+            &payees,
+            Vec::new(),
+        );
+        assert!(std::sync::Arc::ptr_eq(&newer.payees, &older.payees));
+        let payee_key = newer.payees[0].internal_key;
+        window.confirmed_entries.push_back(newer);
+        window.confirmed_entries.push_back(older);
+
+        window.confirmed_entries.pop_back();
+        window.prune_unreferenced_keys();
+        assert_eq!(window.script_keys.value_for(payee_key), Some(&payee));
+
+        window.confirmed_entries.clear();
+        window.prune_unreferenced_keys();
+        assert_eq!(window.script_keys.value_for(payee_key), None);
     }
 
     //* A reorg replaces the share at height 2, whose list paid one script,

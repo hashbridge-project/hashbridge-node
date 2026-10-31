@@ -311,7 +311,7 @@ mod tests {
             .expect("Expected validation event for unconfirmed stored block");
         match event {
             ValidationEvent::ValidateBlockHash(hash) => assert_eq!(hash, block_hash),
-            ValidationEvent::ValidateShareBlock(_) => {
+            ValidationEvent::ValidateShareBlock(..) => {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }

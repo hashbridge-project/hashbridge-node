@@ -4,9 +4,10 @@
 
 //! The node side of the hub link: one task per connected hub.
 
-use super::{IpcError, Msg, ROOT_TAG, read_frame, write_frame};
+use super::{IpcError, IpcPayee, Msg, ROOT_TAG, read_frame, write_frame};
 use crate::shares::coinbase_proof::CoinbaseProof;
-use crate::stratum::emission::{Emission, EmissionSender};
+use crate::shares::payee::{Payee, PayeeLimits, check_payees};
+use crate::stratum::emission::{Emission, EmissionSender, ShareOutcome};
 #[cfg(not(feature = "sim"))]
 use crate::stratum::message_handlers::submit::{build_full_block, submit_block};
 use crate::stratum::messages::SimpleRequest;
@@ -15,18 +16,28 @@ use crate::stratum::work::difficulty::validate::validate_bitcoin_difficulty;
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_with_signature};
 use crate::stratum::work::tracker::{JobId, JobTracker};
 use bitcoin::address::NetworkUnchecked;
-use bitcoin::{Address, BlockHash};
+use bitcoin::{Address, BlockHash, ScriptBuf};
 use bitcoindrpc::BitcoindRpcClient;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use std::borrow::Cow;
 use std::hash::{BuildHasher, RandomState};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 /// How long a new connection has to send `Hello`.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a share sent to the share chain waits for its verdict before its
+/// `SubmitResult` says it was not accepted.
+const SHARE_VERDICT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The reason a share gets when the share chain gave no verdict in time.
+const NO_VERDICT: &str = "no answer from the share chain";
 
 /// What every hub connection shares.
 #[derive(Clone)]
@@ -109,8 +120,17 @@ enum LinkError {
 struct HubSession {
     payout: Address,
     extranonce1_hex: String,
-    /// The snapshot sequence and the pool signature `"HBR1" || root`.
-    root: Option<(u32, Vec<u8>)>,
+    /// What the hub's last `SetRoot` named, which every job commits.
+    root: Option<HubRoot>,
+}
+
+/// A checked `SetRoot`.
+struct HubRoot {
+    snapshot_seq: u32,
+    /// The pool signature `"HBR1" || root`.
+    signature: Vec<u8>,
+    /// The snapshot's payee list, which keeps the list rules.
+    payees: Vec<Payee>,
 }
 
 async fn connection<R, W>(
@@ -170,32 +190,54 @@ where
     )
     .await?;
 
+    // Frames come through a stream so that a read the select below drops,
+    // when another branch is ready first, keeps what it has read: a bare
+    // read_frame is not cancel safe.
+    let mut frames = pin!(futures::stream::unfold(reader, |reader| async move {
+        let frame = read_frame(&mut *reader).await;
+        Some((frame, reader))
+    }));
+    // Submits whose shares wait for the share chain's verdict. Each is
+    // answered when its verdict arrives, and the link serves the hub meanwhile.
+    let mut verdicts = FuturesUnordered::new();
     let mut template_rx = ctx.template_rx.clone();
     template_rx.mark_unchanged();
     loop {
         tokio::select! {
-            frame = read_frame(reader) => {
-                let Some(envelope) = frame? else { return Ok(()) };
+            frame = frames.next() => {
+                let Some(envelope) = frame.transpose()?.flatten() else { return Ok(()) };
                 match envelope.msg {
-                    Msg::SetRoot { snapshot_seq, root } => {
+                    Msg::SetRoot { snapshot_seq, root, payees } => {
                         let root = hex::decode(&root)
                             .ok()
                             .filter(|bytes| bytes.len() == 32)
                             .ok_or_else(|| LinkError::Refused("root must be 32 bytes of hex".into()))?;
+                        let payees = payees_from_ipc(&payees, PayeeLimits::for_network(ctx.network))
+                            .map_err(|error| LinkError::Refused(format!("invalid payee list: {error}")))?;
                         let mut signature = ROOT_TAG.to_vec();
                         signature.extend_from_slice(&root);
-                        debug!("Hub root for snapshot {snapshot_seq}: {}", hex::encode(&root[..4]));
-                        session.root = Some((snapshot_seq, signature));
+                        debug!(
+                            "Hub root for snapshot {snapshot_seq}: {}, {} payees",
+                            hex::encode(&root[..4]),
+                            payees.len()
+                        );
+                        session.root = Some(HubRoot { snapshot_seq, signature, payees });
                         send_work(writer, &ctx, &session, envelope.id).await?;
                     }
                     Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
-                        let result = submit(&ctx, &session, job_id, extranonce2, ntime, nonce, version).await;
-                        write_frame(writer, envelope.id, result).await?;
+                        let (result, verdict) = submit(&ctx, &session, job_id, extranonce2, ntime, nonce, version).await;
+                        match verdict {
+                            Some(verdict) => verdicts.push(settle(envelope.id, result, verdict)),
+                            None => write_frame(writer, envelope.id, result).await?,
+                        }
                     }
                     other => {
                         return Err(LinkError::Refused(format!("unexpected message from a hub: {other:?}")));
                     }
                 }
+            }
+            Some((id, result)) = verdicts.next(), if !verdicts.is_empty() => {
+                write_frame(writer, id, result).await?;
             }
             changed = template_rx.changed() => {
                 if changed.is_err() {
@@ -215,7 +257,12 @@ async fn send_work<W: AsyncWrite + Unpin>(
     session: &HubSession,
     id: u64,
 ) -> Result<(), LinkError> {
-    let Some((snapshot_seq, signature)) = &session.root else {
+    let Some(HubRoot {
+        snapshot_seq,
+        signature,
+        payees,
+    }) = &session.root
+    else {
         return Ok(());
     };
     let Some(prepared) = ctx.template_rx.borrow().clone() else {
@@ -226,13 +273,12 @@ async fn send_work<W: AsyncWrite + Unpin>(
     let root: [u8; 32] = signature[ROOT_TAG.len()..]
         .try_into()
         .expect("SetRoot checked the root is 32 bytes");
-    // Hubs send no payee list until step 4 of TDR 05 (SetRoot carries one).
     let notify = build_notify_with_signature(
         &prepared,
         Some(&session.payout),
         Some(signature),
         Some(&root),
-        &[],
+        payees,
         &ctx.tracker,
     )
     .map_err(|error| LinkError::Refused(format!("building work: {}", error.message)))?;
@@ -249,6 +295,33 @@ async fn send_work<W: AsyncWrite + Unpin>(
     }
     write_frame(writer, id, work).await?;
     Ok(())
+}
+
+/// The payee list a `SetRoot` names, checked as a share's list is (TDR 05
+/// section 1). Shares mined here skip the admission checks a peer's share
+/// gets, so a list breaking a rule would otherwise reach the share chain in
+/// every share of the hub's jobs, each of them invalid.
+fn payees_from_ipc(payees: &[IpcPayee], limits: PayeeLimits) -> Result<Vec<Payee>, String> {
+    if payees.len() > limits.max_payees {
+        return Err(format!(
+            "{} entries, more than {}",
+            payees.len(),
+            limits.max_payees
+        ));
+    }
+    let payees = payees
+        .iter()
+        .map(|payee| {
+            hex::decode(&payee.script)
+                .map(|script| Payee {
+                    script: ScriptBuf::from_bytes(script),
+                    part: payee.part,
+                })
+                .map_err(|_| format!("script {} is not hex", payee.script))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    check_payees(&payees).map_err(|error| error.to_string())?;
+    Ok(payees)
 }
 
 /// Turn a `mining.notify` the stratum pipeline built into `Work`.
@@ -290,6 +363,9 @@ fn work_from_notify(notify: &str, share_bits: u32, snapshot_seq: u32) -> Result<
 
 /// Check a hub's share and, as a stratum submit would, send a found block to
 /// bitcoind and a share meeting the pool target to the share chain.
+///
+/// Returns the `SubmitResult` and, for a share sent to the share chain, the
+/// receiver of the chain's verdict on it, which settles `share` and `reason`.
 #[allow(clippy::too_many_arguments)] // one parameter per submit field
 async fn submit(
     ctx: &HubIpcContext,
@@ -299,13 +375,16 @@ async fn submit(
     ntime: String,
     nonce: String,
     version: String,
-) -> Msg {
-    let refuse = |reason: &str| Msg::SubmitResult {
-        job_id: job_id.clone(),
-        hash: String::new(),
-        share: false,
-        block: false,
-        reason: Some(reason.to_string()),
+) -> (Msg, Option<oneshot::Receiver<ShareOutcome>>) {
+    let refuse = |reason: &str| {
+        let result = Msg::SubmitResult {
+            job_id: job_id.clone(),
+            hash: String::new(),
+            share: false,
+            block: false,
+            reason: Some(reason.to_string()),
+        };
+        (result, None)
     };
     let Ok(id) = u64::from_str_radix(&job_id, 16) else {
         return refuse("job_id is not hex");
@@ -350,11 +429,12 @@ async fn submit(
     }
 
     let mut reason = None;
-    let mut share = false;
+    let mut verdict = None;
     match &job.share_commitment {
         Some(commitment) if bitcoin::Target::from_compact(commitment.bits).is_met_by(hash) => {
             match CoinbaseProof::from_coinbase(&validation.coinbase, commitment.payee_root) {
                 Ok(coinbase_proof) => {
+                    let (outcome, outcome_rx) = oneshot::channel();
                     let emission = Emission {
                         header: validation.header,
                         blocktemplate: job.blocktemplate.clone(),
@@ -363,9 +443,10 @@ async fn submit(
                         bitcoin_coinbase: validation.coinbase.clone(),
                         coinbase_proof,
                         payees: job.payees.clone(),
+                        outcome: Some(outcome),
                     };
                     if ctx.emissions_tx.send(emission).await.is_ok() {
-                        share = true;
+                        verdict = Some(outcome_rx);
                     } else {
                         reason = Some("the share chain is not accepting shares".to_string());
                     }
@@ -376,13 +457,30 @@ async fn submit(
         Some(_) => reason = Some("below the share chain target".to_string()),
         None => reason = Some("job carries no share commitment".to_string()),
     }
-    Msg::SubmitResult {
+    let result = Msg::SubmitResult {
         job_id,
         hash: hash.to_string(),
-        share,
+        share: false,
         block: validation.meets_bitcoin_difficulty,
         reason,
+    };
+    (result, verdict)
+}
+
+/// Settle the `SubmitResult` of a share sent to the share chain once the
+/// chain decides the share: it was accepted, or rejected for a reason. No
+/// verdict within `SHARE_VERDICT_TIMEOUT` counts as a rejection.
+async fn settle(id: u64, mut result: Msg, verdict: oneshot::Receiver<ShareOutcome>) -> (u64, Msg) {
+    let outcome = tokio::time::timeout(SHARE_VERDICT_TIMEOUT, verdict)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| Err(NO_VERDICT.to_string()));
+    if let Msg::SubmitResult { share, reason, .. } = &mut result {
+        *share = outcome.is_ok();
+        *reason = outcome.err();
     }
+    (id, result)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -392,6 +490,354 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounting::OutputPair;
+    use crate::hub_ipc::Envelope;
+    use crate::pool_difficulty::MockPoolDifficulty;
+    use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
+    use crate::shares::handle_stratum_share::handle_stratum_share;
+    use crate::shares::payee::{MAX_PAYEES, payee_root};
+    use crate::shares::validation::{DefaultShareValidator, ShareValidator};
+    use crate::stratum::emission::EmissionReceiver;
+    use crate::stratum::work::block_template::BlockTemplate;
+    use crate::stratum::work::prepared_notify::PreparedNotifyParamsBuilder;
+    use crate::stratum::work::tracker::JobDetails;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, CompactTarget, Network};
+    use tokio::io::DuplexStream;
+    use tokio::sync::mpsc;
+
+    const TOKEN: &str = "secret";
+    const PAYOUT_ADDRESS: &str = "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k";
+    const VERSION_MASK: i32 = 0x1fffe000;
+
+    /// The hub's end of a link to a node serving one template. The test
+    /// stands in for the share chain: it takes the node's emissions and
+    /// answers them with verdicts.
+    struct TestHub {
+        stream: DuplexStream,
+        emissions_rx: EmissionReceiver,
+        tracker: Arc<JobTracker>,
+        _template_tx: watch::Sender<Option<Arc<PreparedNotifyParams>>>,
+        extranonce1: String,
+        next_id: u64,
+    }
+
+    impl TestHub {
+        /// Connect to a node and say Hello.
+        async fn connect() -> Self {
+            let mut template: BlockTemplate = serde_json::from_str(include_str!(
+                "../../../p2poolv2_tests/test_data/gbt/regtest/ckpool/one-txn/gbt.json"
+            ))
+            .unwrap();
+            // Every other hash meets the share target and none the bitcoin
+            // one, so no test share is a block for bitcoind.
+            template.bits = "1d00ffff".into();
+            let payout = PAYOUT_ADDRESS
+                .parse::<Address<NetworkUnchecked>>()
+                .unwrap()
+                .assume_checked();
+            let outputs = vec![OutputPair {
+                address: payout,
+                amount: Amount::from_sat(template.coinbasevalue),
+            }];
+            // As long as "HBR1" || root, which takes its place.
+            let pool_signature = [b'x'; 36];
+            let prepared = PreparedNotifyParamsBuilder::new(
+                Arc::new(template),
+                outputs,
+                &pool_signature,
+                false,
+            )
+            .bits(CompactTarget::from_consensus(0x207fffff))
+            .build()
+            .unwrap();
+            let (template_tx, template_rx) = watch::channel(Some(Arc::new(prepared)));
+            let (emissions_tx, emissions_rx) = mpsc::channel(8);
+            let tracker = Arc::new(JobTracker::new());
+            let ctx = HubIpcContext {
+                token: TOKEN.into(),
+                network: Network::Signet,
+                genesis: BlockHash::all_zeros(),
+                version_mask: VERSION_MASK,
+                tracker: Arc::clone(&tracker),
+                template_rx,
+                emissions_tx,
+                bitcoindrpc_client: BitcoindRpcClient::new("http://127.0.0.1:1", "user", "pass")
+                    .unwrap(),
+            };
+            let (stream, node_end) = tokio::io::duplex(1 << 16);
+            tokio::spawn(run_connection(node_end, "test hub", ctx));
+
+            let mut hub = TestHub {
+                stream,
+                emissions_rx,
+                tracker,
+                _template_tx: template_tx,
+                extranonce1: String::new(),
+                next_id: 0,
+            };
+            hub.send(Msg::Hello {
+                token: TOKEN.into(),
+                payout_address: PAYOUT_ADDRESS.into(),
+                agent: "test".into(),
+            })
+            .await;
+            let Msg::Welcome { extranonce1, .. } = hub.recv().await.msg else {
+                panic!("no Welcome");
+            };
+            hub.extranonce1 = extranonce1;
+            hub
+        }
+
+        /// Send `msg`, returning its envelope id.
+        async fn send(&mut self, msg: Msg) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            write_frame(&mut self.stream, id, msg).await.unwrap();
+            id
+        }
+
+        async fn recv(&mut self) -> Envelope {
+            read_frame(&mut self.stream)
+                .await
+                .unwrap()
+                .expect("the node closed the link")
+        }
+
+        /// Name a root with `payees` and take the work the node answers with.
+        async fn set_root(&mut self, payees: Vec<IpcPayee>) -> Msg {
+            let id = self
+                .send(Msg::SetRoot {
+                    snapshot_seq: 7,
+                    root: "11".repeat(32),
+                    payees,
+                })
+                .await;
+            let reply = self.recv().await;
+            assert_eq!(reply.id, id);
+            reply.msg
+        }
+
+        fn job(&self, work: &Msg) -> JobDetails {
+            let Msg::Work { job_id, .. } = work else {
+                panic!("not Work: {work:?}");
+            };
+            let id = u64::from_str_radix(job_id, 16).unwrap();
+            self.tracker.get_job(JobId(id)).unwrap()
+        }
+
+        /// A `Submit` for `work` and `extranonce2` whose hash meets the share
+        /// target.
+        fn mine(&self, work: &Msg, extranonce2: u64) -> Msg {
+            let Msg::Work { job_id, ntime, .. } = work else {
+                panic!("not Work: {work:?}");
+            };
+            let job = self.job(work);
+            let share_target =
+                bitcoin::Target::from_compact(job.share_commitment.as_ref().unwrap().bits);
+            let extranonce2 = format!("{extranonce2:0width$x}", width = 2 * EXTRANONCE2_SIZE);
+            let version = "00000000".to_string();
+            let nonce = (0u32..)
+                .map(|nonce| format!("{nonce:08x}"))
+                .find(|nonce| {
+                    let request = SimpleRequest {
+                        id: None,
+                        method: Cow::Borrowed("mining.submit"),
+                        params: Cow::Owned(vec![
+                            Some(PAYOUT_ADDRESS.into()),
+                            Some(job_id.clone()),
+                            Some(extranonce2.clone()),
+                            Some(ntime.clone()),
+                            Some(nonce.clone()),
+                            Some(version.clone()),
+                        ]),
+                    };
+                    let validation = validate_bitcoin_difficulty(
+                        &job,
+                        &request,
+                        &self.extranonce1,
+                        VERSION_MASK,
+                    )
+                    .unwrap();
+                    share_target.is_met_by(validation.header.block_hash())
+                })
+                .unwrap();
+            Msg::Submit {
+                job_id: job_id.clone(),
+                extranonce2,
+                ntime: ntime.clone(),
+                nonce,
+                version,
+            }
+        }
+
+        /// Send a `Submit` and take the emission the node sends the share
+        /// chain for it.
+        async fn submit(&mut self, submit: Msg) -> (u64, Emission) {
+            let id = self.send(submit).await;
+            let emission = self.emissions_rx.recv().await.expect("an emission");
+            (id, emission)
+        }
+
+        /// `share` and `reason` of the next frame, the `SubmitResult` for `id`.
+        async fn result(&mut self, id: u64) -> (bool, Option<String>) {
+            let reply = self.recv().await;
+            assert_eq!(reply.id, id);
+            let Msg::SubmitResult {
+                share,
+                block,
+                reason,
+                ..
+            } = reply.msg
+            else {
+                panic!("not a SubmitResult: {:?}", reply.msg);
+            };
+            assert!(!block);
+            (share, reason)
+        }
+    }
+
+    /// The list of the shared vectors: a P2WPKH and a P2TR payee.
+    fn sample_payees() -> Vec<IpcPayee> {
+        vec![
+            IpcPayee {
+                script: format!("0014{}", "44".repeat(20)),
+                part: 0x4000_0000,
+            },
+            IpcPayee {
+                script: format!("5120{}", "55".repeat(32)),
+                part: 7,
+            },
+        ]
+    }
+
+    /// A SetRoot's payee list is committed by the work that answers it, and
+    /// a share mined on that work carries the list in a body peers accept.
+    #[tokio::test]
+    async fn set_root_payees_are_committed_and_carried_by_shares() {
+        let mut hub = TestHub::connect().await;
+        let payees: Vec<Payee> = sample_payees()
+            .iter()
+            .map(|payee| Payee {
+                script: ScriptBuf::from_hex(&payee.script).unwrap(),
+                part: payee.part,
+            })
+            .collect();
+
+        let work = hub.set_root(sample_payees()).await;
+        let job = hub.job(&work);
+        assert_eq!(
+            job.share_commitment.as_ref().unwrap().payee_root,
+            payee_root(&payees)
+        );
+        assert_eq!(job.payees, payees);
+
+        let submit = hub.mine(&work, 0);
+        let (_, mut emission) = hub.submit(submit).await;
+        let _verdict = emission.outcome.take();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_add_share_block_and_organise_header()
+            .returning(|_| Ok(None));
+        let share_block = handle_stratum_share(emission, &store).await.unwrap();
+        assert_eq!(share_block.payees, payees);
+        DefaultShareValidator::new(MockPoolDifficulty::default())
+            .validate_body_matches_header(&share_block)
+            .unwrap();
+    }
+
+    /// A SetRoot whose list breaks a list rule ends the link with an Error
+    /// naming the problem.
+    #[tokio::test]
+    async fn an_invalid_payee_list_ends_the_link() {
+        let p2wpkh = format!("0014{}", "44".repeat(20));
+        let p2tr = format!("5120{}", "55".repeat(32));
+        let payee = |script: &str, part| IpcPayee {
+            script: script.to_string(),
+            part,
+        };
+        let too_many = (0..=MAX_PAYEES)
+            .map(|index| payee(&format!("0014{index:040x}"), 1))
+            .collect();
+        let cases: Vec<(Vec<IpcPayee>, &str)> = vec![
+            (
+                vec![payee(&p2tr, 1), payee(&p2wpkh, 1)],
+                "not sorted and unique",
+            ),
+            (
+                vec![payee(&p2wpkh, 1), payee(&p2wpkh, 1)],
+                "not sorted and unique",
+            ),
+            (vec![payee(&p2wpkh, 0)], "zero part"),
+            (
+                vec![payee(&p2wpkh, u32::MAX), payee(&p2tr, 2)],
+                "more than a share",
+            ),
+            (vec![payee("6a0101", 1)], "is not P2PKH"),
+            (vec![payee("00zz", 1)], "is not hex"),
+            (too_many, "more than 256"),
+        ];
+        for (payees, problem) in cases {
+            let mut hub = TestHub::connect().await;
+            hub.send(Msg::SetRoot {
+                snapshot_seq: 7,
+                root: "11".repeat(32),
+                payees,
+            })
+            .await;
+            let Msg::Error { message } = hub.recv().await.msg else {
+                panic!("no Error for a list that is {problem}");
+            };
+            assert!(message.contains(problem), "{message:?} is not {problem:?}");
+            assert!(
+                read_frame(&mut hub.stream).await.unwrap().is_none(),
+                "the link stays open after {message:?}"
+            );
+        }
+    }
+
+    /// A share's SubmitResult waits for the share chain's verdict and says
+    /// what it was. Results go out as verdicts arrive, not in submit order.
+    #[tokio::test]
+    async fn submit_result_carries_the_share_chain_verdict() {
+        let mut hub = TestHub::connect().await;
+        let work = hub.set_root(Vec::new()).await;
+        let submit = hub.mine(&work, 0);
+        let (accepted_id, mut accepted) = hub.submit(submit).await;
+        let submit = hub.mine(&work, 1);
+        let (rejected_id, mut rejected) = hub.submit(submit).await;
+
+        let mtp = "Share timestamp 1747976802 is not greater than median time past 1747976803";
+        rejected
+            .outcome
+            .take()
+            .unwrap()
+            .send(Err(mtp.to_string()))
+            .unwrap();
+        assert_eq!(
+            hub.result(rejected_id).await,
+            (false, Some(mtp.to_string()))
+        );
+
+        accepted.outcome.take().unwrap().send(Ok(())).unwrap();
+        assert_eq!(hub.result(accepted_id).await, (true, None));
+    }
+
+    /// Without a verdict in time a share is reported not accepted, and the
+    /// link serves the hub while the share waits.
+    #[tokio::test(start_paused = true)]
+    async fn submit_result_without_a_verdict_times_out() {
+        let mut hub = TestHub::connect().await;
+        let work = hub.set_root(Vec::new()).await;
+        let submit = hub.mine(&work, 0);
+        let (id, mut emission) = hub.submit(submit).await;
+        let _undecided = emission.outcome.take();
+
+        let work = hub.set_root(Vec::new()).await;
+        assert!(matches!(work, Msg::Work { .. }), "{work:?}");
+
+        assert_eq!(hub.result(id).await, (false, Some(NO_VERDICT.to_string())));
+    }
 
     #[test]
     fn work_is_read_from_a_notify() {

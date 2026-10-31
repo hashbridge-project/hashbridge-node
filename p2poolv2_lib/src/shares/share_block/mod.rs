@@ -569,12 +569,12 @@ impl Decodable for MerkleBranches {
 mod tests {
     use super::*;
     use crate::accounting::payout::payout_distribution::{
-        append_proportional_distribution, include_address_and_cut,
+        append_window_distribution, include_address_and_cut,
     };
     use crate::accounting::payout::sharechain_pplns::pplns_window::{
-        COINBASE_MATURITY, PPLNS_WINDOW_SHARES,
+        COINBASE_MATURITY, PPLNS_WINDOW_SHARES, WindowWeights,
     };
-    use crate::shares::payee::payee_root;
+    use crate::shares::payee::{PayeeLimits, payee_root, payee_weight};
     use crate::shares::share_commitment::ShareCommitment;
     use crate::stratum::work::coinbase::{
         build_bitcoin_coinbase_transaction, parse_bitcoin_coinbase_fields,
@@ -584,7 +584,6 @@ mod tests {
     use bitcoin::ScriptBuf;
     use bitcoin::consensus::{deserialize, serialize};
     use bitcoin::transaction::Version;
-    use std::collections::HashMap;
     use std::str::FromStr;
 
     #[test]
@@ -845,7 +844,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "re-record share_blocks.json from the lab after the TDR 05 format change"]
     fn test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");
@@ -860,31 +858,52 @@ mod tests {
         // Build PPLNS distribution matching the production PplnsWindow logic:
         // skip the shares below the block that are not yet mature for it, then
         // pay the next PPLNS_WINDOW_SHARES shares, each weighted by its share
-        // chain difficulty (from header.bits). The fixture chain is shorter than
-        // COINBASE_MATURITY, so its shares are all always mature and every
-        // prior share is paid.
+        // chain difficulty (from header.bits) and split by its payee list
+        // (TDR 05). The fixture chain is shorter than COINBASE_MATURITY, so its
+        // shares are all always mature and every prior share is paid. The
+        // fixture's shares name no uncles.
         for (index, block) in blocks.iter().enumerate().skip(1) {
             let header = &block.header;
 
             // The block at fixture index `index` is at share chain height `index`.
             let immature_share_count =
                 (COINBASE_MATURITY - 1).min(index.saturating_sub(COINBASE_MATURITY));
-            let mut address_difficulty_map: HashMap<bitcoin::Address, u128> =
-                HashMap::with_capacity(4);
+            let mut window_weights = WindowWeights::default();
             for prior_index in (0..index)
                 .rev()
                 .skip(immature_share_count)
                 .take(PPLNS_WINDOW_SHARES)
             {
-                let prior_header = &blocks[prior_index].header;
-                let share_difficulty = prior_header.get_difficulty(network);
-                *address_difficulty_map
-                    .entry(prior_header.miner_bitcoin_address.clone())
-                    .or_insert(0) += share_difficulty.saturating_mul(difficulty_scale);
+                let prior = &blocks[prior_index];
+                assert!(
+                    prior.header.uncles.is_empty(),
+                    "fixture shares name no uncles"
+                );
+                let weight = prior
+                    .header
+                    .get_difficulty(network)
+                    .saturating_mul(difficulty_scale);
+                let fallback = prior.header.miner_bitcoin_address.clone();
+                let mut fallback_weight = weight;
+                for payee in &prior.payees {
+                    let address = bitcoin::Address::from_script(&payee.script, network)
+                        .expect("fixture payee scripts have addresses");
+                    let paid = payee_weight(weight, payee.part);
+                    fallback_weight -= paid;
+                    *window_weights.weights.entry(address.clone()).or_insert(0) += paid;
+                    *window_weights
+                        .contributions
+                        .entry(address)
+                        .or_default()
+                        .entry(fallback.clone())
+                        .or_insert(0) += paid;
+                }
+                *window_weights.weights.entry(fallback.clone()).or_insert(0) += fallback_weight;
+                window_weights.fallbacks.insert(fallback);
             }
 
             // Build outputs the same way the validator does
-            let mut outputs = Vec::with_capacity(address_difficulty_map.len() + 2);
+            let mut outputs = Vec::with_capacity(window_weights.weights.len() + 2);
             let remaining_after_donation = include_address_and_cut(
                 &mut outputs,
                 block
@@ -902,9 +921,10 @@ mod tests {
                 &header.fee_address,
                 header.fee,
             );
-            append_proportional_distribution(
-                &address_difficulty_map,
+            append_window_distribution(
+                &window_weights,
                 remaining_after_fees,
+                &PayeeLimits::for_network(network),
                 &mut outputs,
             )
             .unwrap_or_else(|error| {

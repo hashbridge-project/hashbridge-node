@@ -15,7 +15,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::handle_stratum_share::handle_stratum_share;
-use crate::stratum::emission::EmissionReceiver;
+use crate::stratum::emission::{EmissionReceiver, report_outcome};
 use tracing::{debug, error, info};
 
 /// Worker that processes emissions from the stratum server.
@@ -47,8 +47,9 @@ impl EmissionWorker {
     /// Runs the emission worker until the emissions channel is closed.
     pub async fn run(mut self) {
         info!("Emission worker started");
-        while let Some(emission) = self.emissions_rx.recv().await {
+        while let Some(mut emission) = self.emissions_rx.recv().await {
             debug!("Processing emission");
+            let outcome = emission.outcome.take();
             // Pass a reference to chain store handle to avoid clones on each loop
             match handle_stratum_share(emission, &self.chain_store_handle).await {
                 Ok(share_block) => {
@@ -58,7 +59,7 @@ impl EmissionWorker {
                     // after the block passes validation.
                     if let Err(e) = self
                         .validation_tx
-                        .send(ValidationEvent::ValidateShareBlock(share_block))
+                        .send(ValidationEvent::ValidateShareBlock(share_block, outcome))
                         .await
                     {
                         error!("Failed to send block to validation worker: {e}");
@@ -66,6 +67,7 @@ impl EmissionWorker {
                 }
                 Err(e) => {
                     error!("Error processing emission: {e}");
+                    report_outcome(outcome, Err(e.to_string()));
                 }
             }
         }
@@ -88,7 +90,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
 
     fn create_test_blocktemplate() -> BlockTemplate {
         BlockTemplate {
@@ -136,6 +138,7 @@ mod tests {
             bitcoin_coinbase: test_coinbase_transaction(1),
             coinbase_proof: CoinbaseProof::default(),
             payees: Vec::new(),
+            outcome: None,
         }
     }
 
@@ -163,7 +166,7 @@ mod tests {
         assert!(
             matches!(
                 validation_event,
-                Ok(Some(ValidationEvent::ValidateShareBlock(_)))
+                Ok(Some(ValidationEvent::ValidateShareBlock(..)))
             ),
             "Expected ValidationEvent::ValidateShareBlock"
         );
@@ -212,7 +215,7 @@ mod tests {
         assert!(
             matches!(
                 validation_rx.try_recv(),
-                Ok(ValidationEvent::ValidateShareBlock(_))
+                Ok(ValidationEvent::ValidateShareBlock(..))
             ),
             "Expected ValidationEvent::ValidateShareBlock from second emission"
         );
@@ -220,6 +223,54 @@ mod tests {
         assert!(
             validation_rx.try_recv().is_err(),
             "No more validation events expected"
+        );
+    }
+
+    /// A producer waiting on its share's verdict is answered when the share
+    /// cannot be stored, and otherwise handed on with the block to the
+    /// validation worker.
+    #[tokio::test]
+    async fn test_run_answers_or_hands_on_the_waiting_producer() {
+        let (emissions_tx, emissions_rx) = mpsc::channel::<Emission>(10);
+        let (validation_tx, mut validation_rx) = create_validation_channel();
+
+        let mut mock_chain_store = ChainStoreHandle::default();
+        let mut store_calls = 0;
+        mock_chain_store
+            .expect_add_share_block_and_organise_header()
+            .times(2)
+            .returning(move |_| {
+                store_calls += 1;
+                if store_calls == 1 {
+                    Err(StoreError::ChannelClosed)
+                } else {
+                    Ok(None)
+                }
+            });
+
+        let worker = EmissionWorker::new(emissions_rx, mock_chain_store, validation_tx);
+        let worker_handle = tokio::spawn(worker.run());
+
+        let (unstored_tx, unstored_rx) = oneshot::channel();
+        let mut emission = create_test_emission_with_commitment();
+        emission.outcome = Some(unstored_tx);
+        emissions_tx.send(emission).await.unwrap();
+        let (stored_tx, _stored_rx) = oneshot::channel();
+        let mut emission = create_test_emission_with_commitment();
+        emission.outcome = Some(stored_tx);
+        emissions_tx.send(emission).await.unwrap();
+        drop(emissions_tx);
+
+        worker_handle.await.unwrap();
+
+        let reason = unstored_rx.await.unwrap().unwrap_err();
+        assert!(reason.contains("Failed to add share to chain"), "{reason}");
+        assert!(
+            matches!(
+                validation_rx.try_recv(),
+                Ok(ValidationEvent::ValidateShareBlock(_, Some(_)))
+            ),
+            "Expected the stored share with its waiting producer"
         );
     }
 

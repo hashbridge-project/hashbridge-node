@@ -30,6 +30,8 @@ pub async fn handle_stratum_share(
         bitcoin_coinbase,
         coinbase_proof,
         payees,
+        // The emission worker answers it, from what this returns.
+        outcome: _,
     } = emission;
 
     let share_header = ShareHeader::from_commitment_and_header(
@@ -118,6 +120,7 @@ mod tests {
             bitcoin_coinbase: test_coinbase_transaction(1),
             coinbase_proof: CoinbaseProof::default(),
             payees: Vec::new(),
+            outcome: None,
         }
     }
 
@@ -285,6 +288,7 @@ mod tests {
             bitcoin_coinbase: test_coinbase_transaction(1),
             coinbase_proof: CoinbaseProof::default(),
             payees: Vec::new(),
+            outcome: None,
         };
 
         let result = handle_stratum_share(emission, &mock_chain_store).await;

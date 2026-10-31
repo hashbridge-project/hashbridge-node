@@ -192,6 +192,16 @@ requiring one would stall the chain permanently at the boundary.
 Both events concern the confirmed chain only. The candidate chain is maintained
 outside the worker, by the direct `organise_header` calls described above.
 
+### OrganiseEvent::ReportOutcome(BlockHash, ShareOutcomeSender)
+- **Purpose**: Tell the producer of a locally mined share the share chain's
+  verdict on it (the hub link answers a hub's submit with it)
+- **Sent by**: the ValidationWorker, just before the share's `Block` event,
+  when its `Emission` carried an `outcome` sender
+- **Behavior**: keeps the sender until the block is decided: `Ok` once it is
+  marked `BlockValid`, the reason when it fails chain-context validation or
+  is dropped. Senders whose waiters gave up are discarded. A failure in the
+  EmissionWorker or ValidationWorker answers the sender there instead.
+
 ## Key Components
 
 ### EmissionWorker (`node/emission_worker.rs`)
@@ -200,11 +210,14 @@ outside the worker, by the direct `organise_header` calls described above.
 - Calls `handle_stratum_share()` which builds the share, stores it, and
   organises its header onto the candidate chain
 - On success: sends
-  `ValidationEvent::ValidateShareBlock(share_block)` straight to the
+  `ValidationEvent::ValidateShareBlock(share_block, outcome)` straight to the
   ValidationWorker (avoiding a redundant store read). The ValidationWorker
   emits `OrganiseEvent::Block` for confirmed promotion and broadcasts to peers
   after validation succeeds, and `OrganiseEvent::InvalidBlock` when validation
   fails with `FailureKind::Consensus`.
+- `outcome` is the emission's optional verdict sender (see
+  `OrganiseEvent::ReportOutcome`); a share that cannot be stored answers it
+  here.
 
 ### handle_stratum_share (`shares/handle_stratum_share.rs`)
 - Async function that processes emissions. An `Emission` always carries a
@@ -251,6 +264,8 @@ so the proof of work binds the list too (see `payout-distribution.md`).
     Organisation Logic)
   - `InvalidBlock(blockhash)`: marks the block `Invalid` and advances the
     confirmed chain; no validation or promotion runs for it
+  - `ReportOutcome(blockhash, sender)`: keeps the sender until the block is
+    accepted or rejected
 - Error handling reacts to the validation failure kind (`FailureKind`):
   - `Consensus` (a rule broken with all data present): mark the block `Invalid`
     and continue; confirmation can then advance onto a valid sibling.
@@ -421,8 +436,8 @@ Within a single `WriteBatch`, reads from the DB return pre-batch (committed) sta
 ### ValidationWorker (`node/validation_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
 - Receives `ValidationEvent::ValidateBlockHash(BlockHash)` (peer blocks) or
-  `ValidationEvent::ValidateShareBlock(ShareBlock)` (locally mined, already in
-  hand) via bounded mpsc channel (capacity 8192)
+  `ValidationEvent::ValidateShareBlock(ShareBlock, outcome)` (locally mined,
+  already in hand) via bounded mpsc channel (capacity 8192)
 - Spawns capped concurrent validation tasks (semaphore sized to available CPUs)
 - Each task:
   1. Reads the share block from the chain store, unless the event carried it

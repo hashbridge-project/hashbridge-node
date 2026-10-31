@@ -86,6 +86,20 @@ only for its cache (plus `MAX_UNCLES_DEPTH` for uncles) and candidates above
 the tip, all well above that
 (`test_prune_target_is_below_every_list_the_window_reads`).
 
+The cache holds each payee list once (`SharedPayeeLists`). A hub derives one
+list per ledger snapshot and all its shares on that snapshot's jobs carry it,
+so those shares, and any uncle with the same list, share one copy. A list is
+looked up by the `payee_root` its header commits and shared only if it
+equals the stored list entry by entry, so the weights are exactly those of a
+copy per entry. After eviction, `prune_unreferenced_keys` drops the lists no
+cached entry carries, then frees the script keys no entry or its list
+names. A 256-payee list costs about 4 KiB, so a full cache whose every share
+carries its own takes about 510 MiB, and one whose lists each repeat over
+100 shares about 20 MiB (`benches/pplns_window.rs`). Sharing saves memory
+only: each share's weight is still split payee by payee, so a payout walk
+over 256-payee lists takes as long either way (about 0.5 s on a 2.5 GHz
+Sandy Bridge Xeon, against about 3 ms with no lists).
+
 ## Code map
 
 | What | Where |
@@ -95,6 +109,7 @@ the tip, all well above that
 | Paying height | `PplnsWindow::paying_height` |
 | Maturity skip | `PplnsWindow::immature_share_count` |
 | Window walk and weights | `accumulate_window_difficulty`, `add_entry_difficulty`, `KeyedWeights::split` |
+| Cached lists, one copy each | `SharedPayeeLists` (`sharechain_pplns/payee_lists.rs`), `PplnsWindow::prune_unreferenced_keys` |
 | Payee lists, limits, `payee_weight` | `shares/payee.rs` |
 | Entry point | `PplnsWindow::get_distribution_from_start_hash`, returning `WindowWeights` |
 | Producer | `Payout::fill_distribution_from_shares` (`sharechain_pplns/payout.rs`), from `build_output_distribution` (`stratum/work/notify.rs`) |

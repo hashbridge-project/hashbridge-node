@@ -9,6 +9,7 @@
 //! confirmed shares that reference uncles receive a 10% bonus per uncle.
 //! Each share's weight is split by its payee list (TDR 05).
 
+mod payee_lists;
 pub mod payout;
 pub mod pplns_window;
 mod script_keys;

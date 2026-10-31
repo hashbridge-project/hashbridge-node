@@ -2,15 +2,17 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The HashBridge hub's link to this node (ADR-006 step 3, spec §9 version 2).
+//! The HashBridge hub's link to this node (ADR-006 steps 3 and 4, spec §9
+//! version 3).
 //!
 //! A hub is a pool front end: it runs its own miners and sends this node only
 //! the shares that meet the share chain target. Over one authenticated
 //! connection the hub names its payout address and, before each job refresh,
-//! the snapshot root of its ledger. The node answers with work built by the
-//! same pipeline its stratum server uses, with the root committed in the
-//! coinbase, and takes the hub's shares through the same checks as a stratum
-//! submit.
+//! the snapshot root of its ledger with the snapshot's payee list (TDR 05).
+//! The node answers with work built by the same pipeline its stratum server
+//! uses, committing the root and the list, and takes the hub's shares through
+//! the same checks as a stratum submit. A share's `SubmitResult` waits for the
+//! share chain's verdict on it.
 //!
 //! Frames are a 4-byte big-endian length followed by a CBOR [`Envelope`].
 //! Byte strings travel as lowercase hex, and the work and submit fields use
@@ -23,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The message-set version. A peer speaking another version is refused.
-pub const HUB_IPC_VERSION: u16 = 2;
+pub const HUB_IPC_VERSION: u16 = 3;
 
 /// Largest frame accepted, in bytes. Work for a full block is a few kilobytes.
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -60,8 +62,14 @@ pub enum Msg {
         network: String,
         genesis: String,
     },
-    /// Commit this ledger root in every job from now on.
-    SetRoot { snapshot_seq: u32, root: String },
+    /// Commit this ledger root, and pay this list from each share's body, in
+    /// every job from now on.
+    SetRoot {
+        snapshot_seq: u32,
+        root: String,
+        /// The snapshot's payee list (TDR 05 section 4), sorted by script.
+        payees: Vec<IpcPayee>,
+    },
     /// A job. Fields as in `mining.notify`, plus the share chain target as a
     /// compact `share_bits` and the snapshot whose root the coinbase carries.
     Work {
@@ -87,8 +95,9 @@ pub enum Msg {
         version: String,
     },
     /// The outcome of a `Submit`, with the same envelope id. `hash` is the
-    /// bitcoin header hash; `share` says the node took it onto the share
-    /// chain, `block` that it met the bitcoin target.
+    /// bitcoin header hash; `share` says the share chain accepted the share
+    /// (stored it and passed it through chain-context validation), `block`
+    /// that it met the bitcoin target. Results can arrive out of order.
     SubmitResult {
         job_id: String,
         hash: String,
@@ -98,6 +107,14 @@ pub enum Msg {
     },
     /// Sent before the node closes the connection.
     Error { message: String },
+}
+
+/// A payee list entry: an output script in hex and its part of the share in
+/// units of 2^-32.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcPayee {
+    pub script: String,
+    pub part: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -188,6 +205,16 @@ mod tests {
             Msg::SetRoot {
                 snapshot_seq: 42,
                 root: "11".repeat(32),
+                payees: vec![
+                    IpcPayee {
+                        script: format!("0014{}", "44".repeat(20)),
+                        part: 0x4000_0000,
+                    },
+                    IpcPayee {
+                        script: format!("5120{}", "55".repeat(32)),
+                        part: 7,
+                    },
+                ],
             },
             Msg::Work {
                 job_id: "1a2b".into(),
@@ -246,7 +273,7 @@ mod tests {
         ));
 
         let frame = encode(&Envelope {
-            v: 1,
+            v: 2,
             id: 0,
             msg: Msg::Error {
                 message: "old".into(),
@@ -255,7 +282,7 @@ mod tests {
         let mut reader = frame.as_slice();
         assert!(matches!(
             read_frame(&mut reader).await,
-            Err(IpcError::Version(1))
+            Err(IpcError::Version(2))
         ));
     }
 
