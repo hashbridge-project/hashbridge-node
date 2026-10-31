@@ -8,6 +8,7 @@
 //! directly, without requiring a running node or API server.
 
 use bitcoin::BlockHash;
+use p2poolv2_lib::shares::payee::Payee;
 use p2poolv2_lib::store::Store;
 use p2poolv2_lib::store::dag_store::{DagEntry, MAX_UNCLES_DEPTH};
 use p2poolv2_lib::store::writer::StoreError;
@@ -458,13 +459,17 @@ struct ShareLookupOutput {
     parent: String,
     uncles: Vec<String>,
     miner_bitcoin_address: String,
-    share_witness_root: String,
+    /// The root of the share's payee list its header commits, hex.
+    payee_root: String,
     bits: String,
     time: String,
     bitcoin_header: BitcoinHeaderOutput,
     template_merkle_branches_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     bitcoin_coinbase_txid: Option<String>,
+    /// The share's payee list, for a full lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payees: Option<Vec<Payee>>,
 }
 
 fn build_share_output(
@@ -510,14 +515,17 @@ fn build_share_output(
         .unwrap_or_default()
         .len();
 
-    let bitcoin_coinbase_txid = if full {
+    let (bitcoin_coinbase_txid, payees) = if full {
         let share_block = store
             .get_share(blockhash)
             .ok_or_else(|| format!("Full share not found for blockhash {blockhash}"))?;
 
-        Some(share_block.bitcoin_coinbase.compute_txid().to_string())
+        (
+            Some(share_block.bitcoin_coinbase.compute_txid().to_string()),
+            Some(share_block.payees),
+        )
     } else {
-        None
+        (None, None)
     };
 
     Ok(ShareLookupOutput {
@@ -532,12 +540,13 @@ fn build_share_output(
             .map(|uncle| uncle.to_string())
             .collect(),
         miner_bitcoin_address: share_header.miner_bitcoin_address.to_string(),
-        share_witness_root: share_header.coinbase_proof.share_witness_root.to_string(),
+        payee_root: share_header.coinbase_proof.payee_root.to_string(),
         bits: format!("{:#x}", share_header.bits.to_consensus()),
         time: format_timestamp(share_header.time as u64),
         bitcoin_header: bitcoin_header_output,
         template_merkle_branches_count,
         bitcoin_coinbase_txid,
+        payees,
     })
 }
 
@@ -596,6 +605,7 @@ fn lookup_by_height(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p2poolv2_lib::shares::payee::payee_root;
     use p2poolv2_lib::test_utils::{genesis_for_tests, setup_test_chain_store_handle};
 
     /// Helper: set up a store with genesis and return the Store reference and temp dir.
@@ -708,6 +718,22 @@ mod tests {
         let genesis_hash = genesis.block_hash().to_string();
         let result = share_lookup(&store, Some(genesis_hash), None, true);
         assert!(result.is_ok());
+    }
+
+    /// A full lookup shows the payee list; both show the root it commits.
+    #[tokio::test]
+    async fn test_share_output_shows_payee_root_and_full_payees() {
+        let (store, _temp_dir) = setup_store_with_genesis().await;
+        let genesis_hash = genesis_for_tests().block_hash();
+
+        let header_only = build_share_output(&store, &genesis_hash, false).unwrap();
+        let full = build_share_output(&store, &genesis_hash, true).unwrap();
+
+        let empty_root = payee_root(&[]).to_string();
+        assert_eq!(header_only.payee_root, empty_root);
+        assert!(header_only.payees.is_none());
+        assert_eq!(full.payee_root, empty_root);
+        assert_eq!(full.payees, Some(Vec::new()));
     }
 
     #[tokio::test]

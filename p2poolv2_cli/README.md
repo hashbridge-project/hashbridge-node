@@ -81,7 +81,7 @@ Look up a single share by blockhash or height.
 ```sh
 p2poolv2_cli share --hash <blockhash>
 p2poolv2_cli share --height 42
-p2poolv2_cli share --height 42 --full   # include the bitcoin coinbase txid
+p2poolv2_cli share --height 42 --full   # include the bitcoin coinbase txid and payee list
 ```
 
 ### pplns-shares

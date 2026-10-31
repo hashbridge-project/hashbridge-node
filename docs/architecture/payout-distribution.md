@@ -14,17 +14,33 @@ scope.
 `p` = paying share height.
 
 1. **Outputs:** donation cut, then fee cut, then the remainder split over
-   the window by weighted difficulty.
+   the window by weighted difficulty, then the dust fold and output cap
+   (rule 6).
 2. **Anchor:** the window is walked from the paying share's
    `prev_share_blockhash`, never from a node's tip.
 3. **Maturity:** a share at height `h` is paid only if `h < N` or
    `p - h >= N`. The walk skips
    `min(N - 1, p.saturating_sub(N))` shares from the anchor, then takes `W`.
-4. **Weights:** share difficulty x 10. Each uncle of a paid share: the
-   uncle's miner gets 9/10 of its difficulty and the nephew's miner 1/10.
-   Uncles use no window slots.
-5. **Split:** addresses sorted by string, `amount * weight / total`
-   truncated, and the last address gets the remainder.
+4. **Weights:** a paid share weighs its difficulty x 10 plus 1/10 of each
+   uncle's difficulty; each uncle weighs 9/10 of its own. Uncles use no
+   window slots. Each weight `W` is split by the payee list of the share it
+   belongs to (TDR 05): payee `i` gets `floor(W * part_i / 2^32)` and the
+   share's fallback script, its `miner_bitcoin_address`, the rest. So the
+   nephew's bonus follows the nephew's list and the uncle's 9/10 the
+   uncle's. The window sums weights by script, and also keeps, per payee
+   script, the weight it got through each fallback.
+5. **Split:** scripts named by their address on the network and sorted by
+   that string, `amount * weight / total` truncated (the product in 256
+   bits, the total saturating at `u128::MAX`), and the last address gets
+   the remainder.
+6. **Fold:** over the split's outputs whose script is never a fallback in
+   the window, ascending by (amount, script bytes): fold a script when its
+   amount is below `dust_sats` or while more than `max_outputs` outputs
+   remain (each fold leaves one fewer). A folded script's weight moves to
+   the fallbacks it came through, and rule 5 runs once more. There is no
+   second fold. `max_outputs` is 500 and `dust_sats` 10,000 on mainnet and
+   546 on the test networks (`PayeeLimits::for_network`,
+   `shares/payee.rs`).
 
 ## Invariants
 
@@ -32,7 +48,13 @@ scope.
   the anchor only. No config, no bitcoin difficulty, no local tip, and no
   validation status. The producer and every validator must build identical
   outputs, so any change to the walk or weights is a consensus change.
-- **Payee is `miner_bitcoin_address`.**
+- **A share pays its payee list, and `miner_bitcoin_address` the rest.**
+  The list is in the share body, committed by the header's `payee_root`;
+  the window reads it from the `PayeeLists` column family. A list the
+  window needs and the store lacks is an error, never an empty list.
+- **Fallbacks never fold.** The cap bounds payees only, so a coinbase can
+  have more than `max_outputs` outputs when the window has that many
+  fallbacks.
 - **No fallback payee.** An empty window, zero total weight, an unresolved
   anchor or a store error is an `Err`. Never pay `bootstrap_address`: it
   is node-local.
@@ -58,7 +80,11 @@ these move with it.
 | Full-validation zone | `PAYOUT_DEPTH` | `is_in_pplns_zone` |
 | Body retention | `2 * PAYOUT_DEPTH` | `PRUNE_DEPTH` |
 
-See `pruning.md` for the two-window retention model.
+See `pruning.md` for the two-window retention model. Payee lists are pruned
+with bodies, below `PRUNE_DEPTH + PRUNE_INTERVAL`; the window reads lists
+only for its cache (plus `MAX_UNCLES_DEPTH` for uncles) and candidates above
+the tip, all well above that
+(`test_prune_target_is_below_every_list_the_window_reads`).
 
 ## Code map
 
@@ -68,10 +94,11 @@ See `pruning.md` for the two-window retention model.
 | Anchor walk | `PplnsWindow::resolve_start_hash`, `collect_candidate_headers` |
 | Paying height | `PplnsWindow::paying_height` |
 | Maturity skip | `PplnsWindow::immature_share_count` |
-| Window walk and weights | `accumulate_window_difficulty`, `add_entry_difficulty` |
-| Entry point | `PplnsWindow::get_distribution_from_start_hash` |
+| Window walk and weights | `accumulate_window_difficulty`, `add_entry_difficulty`, `KeyedWeights::split` |
+| Payee lists, limits, `payee_weight` | `shares/payee.rs` |
+| Entry point | `PplnsWindow::get_distribution_from_start_hash`, returning `WindowWeights` |
 | Producer | `Payout::fill_distribution_from_shares` (`sharechain_pplns/payout.rs`), from `build_output_distribution` (`stratum/work/notify.rs`) |
-| Cuts and split | `include_address_and_cut`, `append_proportional_distribution` (`accounting/payout/payout_distribution.rs`) |
+| Cuts, split and fold | `include_address_and_cut`, `append_proportional_distribution`, `append_window_distribution` (`accounting/payout/payout_distribution.rs`) |
 | Validator | `validate_bitcoin_payout` (`shares/validation/mod.rs`) |
 
 ## Tests that pin the rules
@@ -87,6 +114,9 @@ test with small values (for example 3 and 2).
 | Early shares stay mature | `test_distribution_keeps_early_shares_mature_after_bootstrap` |
 | Full skip at `p = 2N - 1` | `test_distribution_skips_full_maturity_after_early_shares_age_out` |
 | Truncated walk refused | `test_distribution_refuses_when_skip_and_window_exceed_cache` |
+| Lists split shares and uncles | `test_window_splits_share_and_uncle_weights_by_their_lists` |
+| TDR 05 vectors, fold included | `test_payee_list_window_vectors` (`p2poolv2_tests/test_data/payee_lists/vectors.json`) |
+| Fold by dust and by the cap | `test_window_distribution_folds_dust_into_the_fallback`, `test_window_distribution_folds_the_smallest_payee_beyond_the_cap` (`payout_distribution.rs`) |
 | Fixture coinbases match | `test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root` (`shares/share_block/mod.rs`, mirrors the walk by hand) |
 
 End to end, the sim `late-miner` scenario checks the maturity rule against real

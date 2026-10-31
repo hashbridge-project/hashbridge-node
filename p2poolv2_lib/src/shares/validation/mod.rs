@@ -7,14 +7,16 @@ mod bitcoin_block_validation;
 use super::share_block::{MAX_POOL_TARGET, ShareHeader};
 use crate::accounting::OutputPair;
 use crate::accounting::payout::payout_distribution::{
-    append_proportional_distribution, include_address_and_cut,
+    append_window_distribution, include_address_and_cut,
 };
 #[cfg(test)]
 #[mockall_double::double]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 #[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-use crate::accounting::payout::sharechain_pplns::pplns_window::{PAYOUT_DEPTH, WindowError};
+use crate::accounting::payout::sharechain_pplns::pplns_window::{
+    PAYOUT_DEPTH, WindowError, WindowWeights,
+};
 #[cfg(test)]
 #[mockall_double::double]
 use crate::pool_difficulty::PoolDifficulty;
@@ -26,8 +28,9 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::coinbase_proof::CoinbaseProof;
+use crate::shares::payee::{PayeeLimits, check_payees, payee_root};
 use crate::shares::share_block::{ShareBlock, is_terminal_blockhash};
-use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
+use crate::shares::share_commitment::ShareCommitment;
 use crate::sim_overrides;
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::MAX_UNCLES_DEPTH;
@@ -38,8 +41,7 @@ use crate::stratum::work::coinbase::{
 use crate::stratum::work::gbt::compute_merkle_root_from_branches;
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoin::{
-    Address, Amount, BlockHash, CompactTarget, Target, Transaction, TxMerkleNode,
-    transaction::Version,
+    Amount, BlockHash, CompactTarget, Target, Transaction, TxMerkleNode, transaction::Version,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -345,8 +347,8 @@ pub trait ShareValidator {
 
     /// Validate that the block's body is the one its header binds.
     ///
-    /// Shares carry no transactions of their own, so the header's proof must
-    /// carry `empty_share_witness_root()`. The bitcoin coinbase must have the
+    /// The payee list must keep the list rules (`check_payees`) and have the
+    /// root the header's proof carries. The bitcoin coinbase must have the
     /// txid the header's proof gives and no witness, which the txid does not
     /// cover.
     ///
@@ -359,8 +361,8 @@ pub trait ShareValidator {
     /// It reads only the block itself, so it runs before the block is buffered
     /// or stored. A failure there means a bad copy of the block, not a bad
     /// block: the copy is dropped and the hash stays fetchable. The one
-    /// exception is a non-empty share witness root, which is in the header,
-    /// so every copy fails it.
+    /// exception is a list with the header's root that breaks a list rule:
+    /// the root fixes the list, so every copy fails it.
     fn validate_body_matches_header(&self, share: &ShareBlock) -> Result<(), ValidationError>;
 
     /// Validate that the size of the share's bitcoin coinbase is within
@@ -618,7 +620,7 @@ impl DefaultShareValidator {
             .write()
             .expect("PPLNS window lock poisoned on write");
 
-        let address_difficulty_map = window
+        let window_weights = window
             .get_distribution_from_start_hash(share.header.prev_share_blockhash, chain_store_handle)
             .map_err(|error| match error {
                 // The anchor is below the confirmed entries this node's window
@@ -641,8 +643,12 @@ impl DefaultShareValidator {
         // divide it as the PPLNS window says.
         let coinbase_value = bitcoin_coinbase_value(&share.bitcoin_coinbase)?;
 
-        let expected_outputs =
-            Self::build_expected_outputs(&share.header, &address_difficulty_map, coinbase_value)?;
+        let expected_outputs = Self::build_expected_outputs(
+            &share.header,
+            &window_weights,
+            coinbase_value,
+            &PayeeLimits::for_network(window.network()),
+        )?;
         let expected_commitment_hash = ShareCommitment::from_share_block(share).hash();
 
         // The aux flags, extranonce, nanosecond timestamp, pool signature and
@@ -690,21 +696,23 @@ impl DefaultShareValidator {
         }
     }
 
-    /// Build the expected payout outputs from share header donation/fee and PPLNS distribution.
+    /// Build the expected payout outputs from share header donation/fee and PPLNS distribution,
+    /// with the dust fold and output cap of `limits`.
     ///
     /// When the PPLNS window is empty (bootstrap phase), returns an error.
     fn build_expected_outputs(
         share_header: &ShareHeader,
-        address_difficulty_map: &HashMap<Address, u128>,
+        window_weights: &WindowWeights,
         coinbase_value: u64,
+        limits: &PayeeLimits,
     ) -> Result<Vec<OutputPair>, ValidationError> {
-        if address_difficulty_map.is_empty() {
+        if window_weights.weights.is_empty() {
             return Err(ValidationError::consensus(
                 "Can't build output from empty distribution. There should be at least one payout address",
             ));
         }
 
-        let mut distribution = Vec::with_capacity(address_difficulty_map.len() + 2);
+        let mut distribution = Vec::with_capacity(window_weights.weights.len() + 2);
 
         let remaining_after_donation = include_address_and_cut(
             &mut distribution,
@@ -719,9 +727,10 @@ impl DefaultShareValidator {
             share_header.fee,
         );
 
-        append_proportional_distribution(
-            address_difficulty_map,
+        append_window_distribution(
+            window_weights,
             remaining_after_fees,
+            limits,
             &mut distribution,
         )
         .map_err(|error| {
@@ -747,14 +756,18 @@ impl ShareValidator for DefaultShareValidator {
     }
 
     fn validate_body_matches_header(&self, share: &ShareBlock) -> Result<(), ValidationError> {
-        // Shares carry no transactions, so the only root a share may commit
-        // is the empty one.
-        let share_witness_root = share.header.coinbase_proof.share_witness_root;
-        if share_witness_root != empty_share_witness_root() {
+        // The payee list is the one the header commits, and keeps the list
+        // rules (TDR 05). Another list is a bad copy; a committed list that
+        // breaks a rule is a bad block.
+        let committed_root = share.header.coinbase_proof.payee_root;
+        let body_root = payee_root(&share.payees);
+        if body_root != committed_root {
             return Err(ValidationError::consensus(format!(
-                "Share witness root {share_witness_root} is not the empty root; shares carry no transactions"
+                "Payee list root {body_root} is not the {committed_root} its header commits"
             )));
         }
+        check_payees(&share.payees)
+            .map_err(|error| ValidationError::consensus(format!("Invalid payee list: {error}")))?;
 
         // The bitcoin coinbase is not in the block hash. Its txid has to be the
         // one the header's proof gives, which the proof of work commits to
@@ -1089,6 +1102,7 @@ mockall::mock! {
 mod tests {
     use super::*;
     use crate::accounting::payout::sharechain_pplns::pplns_window::PPLNS_WINDOW_SHARES;
+    use crate::shares::payee::Payee;
     use crate::shares::share_commitment::ShareCommitment;
     use crate::shares::witness_commitment::WitnessCommitment;
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership};
@@ -1105,7 +1119,7 @@ mod tests {
     use bitcoin::pow::Work;
     use bitcoin::script::PushBytesBuf;
     use bitcoin::transaction::Version;
-    use bitcoin::{BlockHash, ScriptBuf, WitnessMerkleNode, hashes::Hash};
+    use bitcoin::{BlockHash, ScriptBuf, hashes::Hash};
     use mockall::predicate::*;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
@@ -2042,17 +2056,20 @@ mod tests {
     }
 
     /// Below the PPLNS depth the body check still runs: a block whose
-    /// header proof verifies but commits a non-empty share witness root is
-    /// rejected.
+    /// header proof verifies but whose body carries a list other than the
+    /// one it commits is rejected.
     #[test]
-    fn test_validate_below_pplns_depth_rejects_non_empty_share_witness_root() {
+    fn test_validate_below_pplns_depth_rejects_payee_root_mismatch() {
         let mut chain_store_handle = ChainStoreHandle::default();
-        let share_block = TestShareBlockBuilder::new()
+        let mut share_block = TestShareBlockBuilder::new()
             .prev_share_blockhash(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb5".to_string(),
             )
-            .share_witness_root(WitnessMerkleNode::from_byte_array([0x11; 32]))
             .build();
+        share_block.payees = vec![Payee {
+            script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111").unwrap(),
+            part: 1,
+        }];
 
         chain_store_handle
             .expect_has_status()
@@ -2063,7 +2080,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), FailureKind::Consensus);
         assert!(
-            error.to_string().contains("witness root"),
+            error.to_string().contains("Payee list root"),
             "unexpected error: {error}"
         );
     }
@@ -2112,16 +2129,52 @@ mod tests {
         assert!(error.to_string().contains("Invalid coinbase proof"));
     }
 
-    /// Shares carry no transactions, so the `share_witness_root` a header's
-    /// proof carries must be the empty root. A share mined committing another
-    /// root has a proof that verifies, and is rejected by the body check.
+    /// A body carrying another list than the one its header commits is a
+    /// bad copy: its root differs from the header's.
     #[test]
-    fn test_validate_body_matches_header_rejects_non_empty_share_witness_root() {
+    fn test_validate_body_matches_header_rejects_payee_root_mismatch() {
+        let mut share_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(
+                "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb5".to_string(),
+            )
+            .payees(vec![Payee {
+                script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                    .unwrap(),
+                part: 1 << 31,
+            }])
+            .build();
+        share_block.payees[0].part = 1 << 30;
+
+        let error = validator()
+            .validate_body_matches_header(&share_block)
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("Payee list root"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A share mined committing a list that breaks a list rule has a proof
+    /// that verifies, and is rejected by the body check.
+    #[test]
+    fn test_validate_body_matches_header_rejects_committed_list_breaking_a_rule() {
         let share_block = TestShareBlockBuilder::new()
             .prev_share_blockhash(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb5".to_string(),
             )
-            .share_witness_root(WitnessMerkleNode::from_byte_array([0x11; 32]))
+            .payees(vec![
+                Payee {
+                    script: ScriptBuf::from_hex("00142222222222222222222222222222222222222222")
+                        .unwrap(),
+                    part: 1,
+                },
+                Payee {
+                    script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                        .unwrap(),
+                    part: 1,
+                },
+            ])
             .build();
         let validator = validator();
         assert!(
@@ -2134,7 +2187,127 @@ mod tests {
             .validate_body_matches_header(&share_block)
             .unwrap_err();
         assert_eq!(error.kind(), FailureKind::Consensus);
-        assert!(error.to_string().contains("witness root"));
+        assert!(
+            error.to_string().contains("Invalid payee list"),
+            "unexpected error: {error}"
+        );
+    }
+
+    //* End to end for one share: it commits a non-empty list, so its proof
+    //* and body check pass, and its coinbase pays a window in which an
+    //* earlier share's list paid a payee: the window's fallback gets the
+    //* rest of that share, and the payee, below the test networks' dust,
+    //* folds back into it.
+    #[test]
+    fn test_share_with_payee_list_passes_validation() {
+        let fallback = crate::test_utils::parse_address_from_string(
+            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+        );
+        let payee = crate::test_utils::parse_address_from_string(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        );
+        let dust_payee = crate::test_utils::parse_address_from_string(
+            "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
+        );
+        let mut own_payees = vec![
+            Payee {
+                script: payee.script_pubkey(),
+                part: 1 << 31,
+            },
+            Payee {
+                script: dust_payee.script_pubkey(),
+                part: 1,
+            },
+        ];
+        own_payees.sort_by(|first, second| first.script.cmp(&second.script));
+        let mut share_block = TestShareBlockBuilder::new()
+            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
+            .payees(own_payees)
+            .build();
+        share_block.header.bitcoin_height = 840_000;
+        let commitment_hash = ShareCommitment::from_share_block(&share_block).hash();
+        let coinbase_tx = build_bitcoin_coinbase_transaction(
+            Version::TWO,
+            &[
+                OutputPair {
+                    address: fallback.clone(),
+                    amount: Amount::from_sat(62_500_002),
+                },
+                OutputPair {
+                    address: payee.clone(),
+                    amount: Amount::from_sat(250_000_008),
+                },
+            ],
+            share_block.header.bitcoin_height as i64,
+            PushBytesBuf::from(&[0u8]),
+            None,
+            b"P2Poolv2",
+            Some(commitment_hash),
+            TEST_COINBASE_NSECS,
+            Some(&[0u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE]),
+        )
+        .unwrap();
+        share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
+        share_block.bitcoin_coinbase = coinbase_tx;
+        share_block.header.coinbase_proof = CoinbaseProof::from_coinbase(
+            &share_block.bitcoin_coinbase,
+            payee_root(&share_block.payees),
+        )
+        .unwrap();
+
+        // Window weight 1,250,000: the payee has 1,000,000 of it, the dust
+        // payee 1 (250 sats of 312,500,010, below 546), and the fallback the
+        // rest, so the fallback is paid for 250,000.
+        let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
+        let fallback_clone = fallback.clone();
+        let payee_clone = payee.clone();
+        let dust_payee_clone = dust_payee.clone();
+        mock_window
+            .expect_get_distribution_from_start_hash()
+            .returning(move |_, _| {
+                Ok(WindowWeights {
+                    weights: HashMap::from([
+                        (fallback_clone.clone(), 249_999u128),
+                        (payee_clone.clone(), 1_000_000),
+                        (dust_payee_clone.clone(), 1),
+                    ]),
+                    contributions: HashMap::from([
+                        (
+                            payee_clone.clone(),
+                            HashMap::from([(fallback_clone.clone(), 1_000_000u128)]),
+                        ),
+                        (
+                            dust_payee_clone.clone(),
+                            HashMap::from([(fallback_clone.clone(), 1u128)]),
+                        ),
+                    ]),
+                    fallbacks: std::collections::HashSet::from([fallback_clone.clone()]),
+                })
+            });
+
+        let validator = validator();
+        validator
+            .validate_coinbase_proof(&share_block.header, &share_block.template_merkle_branches)
+            .unwrap();
+        validator
+            .validate_body_matches_header(&share_block)
+            .unwrap();
+        let result = validator.validate_bitcoin_payout(
+            &share_block,
+            &ChainStoreHandle::default(),
+            Arc::new(RwLock::new(mock_window)),
+        );
+        assert!(
+            result.is_ok(),
+            "Expected valid payout, got: {}",
+            result.unwrap_err()
+        );
     }
 
     #[test]
@@ -2354,9 +2527,12 @@ mod tests {
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
             .build()
             .header;
-        let empty_map = HashMap::new();
-        let result =
-            DefaultShareValidator::build_expected_outputs(&header, &empty_map, 5_000_000_000);
+        let result = DefaultShareValidator::build_expected_outputs(
+            &header,
+            &WindowWeights::default(),
+            5_000_000_000,
+            &PayeeLimits::for_network(bitcoin::Network::Signet),
+        );
         assert!(result.is_err());
         assert!(
             result
@@ -2385,9 +2561,13 @@ mod tests {
         difficulty_map.insert(address_b.clone(), 400u128);
 
         let total_amount = 1_000_000_000;
-        let outputs =
-            DefaultShareValidator::build_expected_outputs(&header, &difficulty_map, total_amount)
-                .unwrap();
+        let outputs = DefaultShareValidator::build_expected_outputs(
+            &header,
+            &WindowWeights::without_lists(difficulty_map),
+            total_amount,
+            &PayeeLimits::for_network(bitcoin::Network::Signet),
+        )
+        .unwrap();
 
         assert_eq!(outputs.len(), 2);
         let total_distributed: Amount = outputs.iter().map(|output| output.amount).sum();
@@ -2429,8 +2609,13 @@ mod tests {
         difficulty_map.insert(address_a.clone(), 1000u128);
 
         let total = 10_000_000_000;
-        let outputs =
-            DefaultShareValidator::build_expected_outputs(&header, &difficulty_map, total).unwrap();
+        let outputs = DefaultShareValidator::build_expected_outputs(
+            &header,
+            &WindowWeights::without_lists(difficulty_map),
+            total,
+            &PayeeLimits::for_network(bitcoin::Network::Signet),
+        )
+        .unwrap();
 
         // 3 outputs: donation, fee, miner
         assert_eq!(outputs.len(), 3);
@@ -2496,6 +2681,9 @@ mod tests {
 
         // Mock PplnsWindow returning matching 60/40 distribution
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         let addr_b_clone = address_b.clone();
         mock_window
@@ -2504,7 +2692,7 @@ mod tests {
                 let mut distribution = HashMap::with_capacity(2);
                 distribution.insert(addr_a_clone.clone(), 600u128);
                 distribution.insert(addr_b_clone.clone(), 400u128);
-                Ok(distribution)
+                Ok(WindowWeights::without_lists(distribution))
             });
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
@@ -2566,6 +2754,9 @@ mod tests {
 
         // Mock PplnsWindow returning 60/40 distribution
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         let addr_b_clone = address_b.clone();
         mock_window
@@ -2574,7 +2765,7 @@ mod tests {
                 let mut distribution = HashMap::with_capacity(2);
                 distribution.insert(addr_a_clone.clone(), 600u128);
                 distribution.insert(addr_b_clone.clone(), 400u128);
-                Ok(distribution)
+                Ok(WindowWeights::without_lists(distribution))
             });
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
@@ -2602,8 +2793,11 @@ mod tests {
         // Mock PplnsWindow returning empty distribution
         let mut mock_window = PplnsWindow::default();
         mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
+        mock_window
             .expect_get_distribution_from_start_hash()
-            .returning(|_, _| Ok(HashMap::new()));
+            .returning(|_, _| Ok(WindowWeights::default()));
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         let error = validator()
@@ -2646,6 +2840,9 @@ mod tests {
 
         let mut mock_window = PplnsWindow::default();
         mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
+        mock_window
             .expect_get_distribution_from_start_hash()
             .returning(|_, _| {
                 Err(WindowError::ReadFailure(
@@ -2681,6 +2878,9 @@ mod tests {
 
         let anchor = share_block.header.prev_share_blockhash;
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         mock_window
             .expect_get_distribution_from_start_hash()
             .returning(move |_, _| {
@@ -2778,10 +2978,18 @@ mod tests {
         share_block.bitcoin_coinbase = coinbase_tx;
 
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         mock_window
             .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .returning(move |_, _| {
+                Ok(WindowWeights::without_lists(HashMap::from([(
+                    addr_a_clone.clone(),
+                    1000u128,
+                )])))
+            });
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
@@ -2827,10 +3035,18 @@ mod tests {
         share_block.bitcoin_coinbase = coinbase_tx;
 
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         mock_window
             .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .returning(move |_, _| {
+                Ok(WindowWeights::without_lists(HashMap::from([(
+                    addr_a_clone.clone(),
+                    1000u128,
+                )])))
+            });
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
@@ -2878,10 +3094,18 @@ mod tests {
         share_block.bitcoin_coinbase = coinbase_tx;
 
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         mock_window
             .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 100u128)])));
+            .returning(move |_, _| {
+                Ok(WindowWeights::without_lists(HashMap::from([(
+                    addr_a_clone.clone(),
+                    100u128,
+                )])))
+            });
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         // The reconstructed coinbase will also have 1 sat to address_a,
@@ -2992,6 +3216,9 @@ mod tests {
 
         // Mock PplnsWindow returning 3 miners with difficulties 500, 300, 200
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let miner_a_clone = miner_a.clone();
         let miner_b_clone = miner_b.clone();
         let miner_c_clone = miner_c.clone();
@@ -3002,7 +3229,7 @@ mod tests {
                 distribution.insert(miner_a_clone.clone(), 500u128);
                 distribution.insert(miner_b_clone.clone(), 300u128);
                 distribution.insert(miner_c_clone.clone(), 200u128);
-                Ok(distribution)
+                Ok(WindowWeights::without_lists(distribution))
             });
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
@@ -3097,10 +3324,18 @@ mod tests {
 
         // Mock PplnsWindow returning 100% to address_a
         let mut mock_window = PplnsWindow::default();
+        mock_window
+            .expect_network()
+            .return_const(bitcoin::Network::Signet);
         let addr_a_clone = address_a.clone();
         mock_window
             .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .returning(move |_, _| {
+                Ok(WindowWeights::without_lists(HashMap::from([(
+                    addr_a_clone.clone(),
+                    1000u128,
+                )])))
+            });
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());

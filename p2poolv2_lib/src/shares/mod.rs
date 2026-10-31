@@ -7,6 +7,7 @@ pub mod coinbase_proof;
 pub(crate) mod compact_block;
 pub mod genesis;
 pub mod handle_stratum_share;
+pub mod payee;
 pub mod share_block;
 pub mod share_commitment;
 pub mod validation;

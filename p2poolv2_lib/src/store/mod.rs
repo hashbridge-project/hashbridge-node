@@ -31,8 +31,8 @@ pub mod writer;
 /// We use column families to store different types of data, so that compactions are independent for each type.
 /// Key Value stores in column families:
 /// - header: share headers
-/// - template_merkle_branches and bitcoin_coinbase: the rest of a share block's body.
-///   A stored bitcoin coinbase marks a stored body.
+/// - template_merkle_branches, bitcoin_coinbase and payee_lists: the rest of a
+///   share block's body. A stored bitcoin coinbase marks a stored body.
 #[allow(dead_code)]
 pub struct Store {
     path: String,
@@ -147,6 +147,8 @@ impl Store {
     /// this one does not (`OBSOLETE_COLUMN_FAMILIES`): RocksDB only opens a
     /// store when every column family it holds is named, so they are opened
     /// and then dropped. A read-only open may name a subset, so it leaves them.
+    /// A writable store also creates the column families this version adds,
+    /// such as `payee_lists`.
     pub fn new(path: String, read_only: bool) -> Result<Self, StoreError> {
         // Point-lookup CFs get bloom filters to speed up existence checks
         // and reject negative lookups without disk I/O.
@@ -195,6 +197,10 @@ impl Store {
 
         let bitcoin_coinbase_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::BitcoinCoinbase, RocksDbOptions::default());
+        // Point lookups by blockhash: the PPLNS window reads the lists of the
+        // shares it loads (TDR 05).
+        let payee_lists_cf =
+            ColumnFamilyDescriptor::new(ColumnFamily::PayeeLists, Self::cf_options_with_bloom());
         let found_blocks_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::FoundBlocks, RocksDbOptions::default());
 
@@ -210,6 +216,7 @@ impl Store {
             header_cf,
             template_merkle_branches_cf,
             bitcoin_coinbase_cf,
+            payee_lists_cf,
             found_blocks_cf,
         ];
 
@@ -836,6 +843,42 @@ mod tests {
             "names: {names:?}"
         );
         assert!(names.contains(&String::from(ColumnFamily::Header)));
+    }
+
+    /// A store written before payee lists has no `payee_lists` column family.
+    /// It opens, keeps its data and gains the family.
+    #[test]
+    fn test_store_without_payee_lists_column_family_opens_and_creates_it() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().to_str().unwrap().to_string();
+        let blockhash = BlockHash::from_byte_array([0x5b; 32]);
+        {
+            let store = Store::new(path.clone(), false).unwrap();
+            let mut batch = Store::get_write_batch();
+            store
+                .set_height_to_blockhash(&blockhash, 3, &mut batch)
+                .unwrap();
+            store.commit_batch(batch).unwrap();
+        }
+        {
+            let options = RocksDbOptions::default();
+            let names = DB::list_cf(&options, &path).unwrap();
+            let descriptors: Vec<ColumnFamilyDescriptor> = names
+                .iter()
+                .map(|name| ColumnFamilyDescriptor::new(name, Store::obsolete_cf_options()))
+                .collect();
+            let db = DB::open_cf_descriptors(&options, &path, descriptors).unwrap();
+            db.drop_cf(&ColumnFamily::PayeeLists).unwrap();
+        }
+        let names = DB::list_cf(&RocksDbOptions::default(), &path).unwrap();
+        assert!(!names.contains(&String::from(ColumnFamily::PayeeLists)));
+
+        let store = Store::new(path.clone(), false).unwrap();
+
+        assert_eq!(store.get_blockhashes_for_height(3), vec![blockhash]);
+        let names = DB::list_cf(&RocksDbOptions::default(), &path).unwrap();
+        assert!(names.contains(&String::from(ColumnFamily::PayeeLists)));
+        assert!(store.db.cf_handle(&ColumnFamily::PayeeLists).is_some());
     }
 
     #[test]

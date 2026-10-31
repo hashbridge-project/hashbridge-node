@@ -9,6 +9,8 @@ mod node_swarm_test;
 #[cfg(test)]
 mod organise_pipeline_test;
 #[cfg(test)]
+mod payee_list_test;
+#[cfg(test)]
 mod pruned_serving_test;
 #[cfg(test)]
 mod stratum_server_test;

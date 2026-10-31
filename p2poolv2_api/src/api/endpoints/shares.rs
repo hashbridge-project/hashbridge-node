@@ -9,8 +9,12 @@ use axum::{
     Json,
     extract::{Query, State},
 };
+use bitcoin::BlockHash;
+use p2poolv2_lib::shares::payee::Payee;
+use p2poolv2_lib::store::Store;
 use p2poolv2_lib::store::dag_store::ShareInfo;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Query parameters for the /shares endpoint.
@@ -27,14 +31,58 @@ pub struct SharesQuery {
 pub struct SharesResponse {
     pub from_height: u32,
     pub to_height: u32,
-    pub shares: Vec<ShareInfo>,
+    pub shares: Vec<SharesEntry>,
+}
+
+/// A confirmed share of the range with its payee list (TDR 05).
+#[derive(Serialize)]
+pub struct SharesEntry {
+    #[serde(flatten)]
+    pub share: ShareInfo,
+    /// The root of the share's payee list its header commits, hex.
+    pub payee_root: String,
+    /// The share's payee list in list order, `[]` for an empty list. Null
+    /// when the body is not stored: pruned, or not yet received.
+    pub payees: Option<Vec<Payee>>,
+}
+
+/// Add each share's payee root, from its header, and payee list, from its
+/// body.
+fn with_payee_lists(store: &Store, shares: Vec<ShareInfo>) -> Result<Vec<SharesEntry>, ApiError> {
+    let blockhashes: Vec<BlockHash> = shares.iter().map(|share| share.blockhash).collect();
+    let roots: HashMap<BlockHash, String> = store
+        .get_share_headers(&blockhashes)
+        .map_err(|error| ApiError::ServerError(format!("Failed to read share headers: {error}")))?
+        .into_iter()
+        .map(|(blockhash, header)| (blockhash, header.coinbase_proof.payee_root.to_string()))
+        .collect();
+    shares
+        .into_iter()
+        .map(|share| {
+            let payee_root = roots.get(&share.blockhash).cloned().ok_or_else(|| {
+                ApiError::ServerError(format!("Share header {} not found", share.blockhash))
+            })?;
+            let payees = store.get_payee_list(&share.blockhash).map_err(|error| {
+                ApiError::ServerError(format!(
+                    "Failed to read payee list for {}: {error}",
+                    share.blockhash
+                ))
+            })?;
+            Ok(SharesEntry {
+                share,
+                payee_root,
+                payees,
+            })
+        })
+        .collect()
 }
 
 /// Returns confirmed shares and their uncles for a height range.
 ///
 /// The response includes height and blockhash, to be used by block
-/// explorers. The share_headers endpoint instead returns raw share
-/// headers and optional merkle branches.
+/// explorers, and each share's payee root and list, which hubs read. The
+/// share_headers endpoint instead returns raw share headers and optional
+/// merkle branches.
 pub(crate) async fn shares(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SharesQuery>,
@@ -70,6 +118,7 @@ pub(crate) async fn shares(
     let shares = store
         .query_shares(from_height, to_height)
         .map_err(|error| ApiError::ServerError(format!("Failed to query shares: {error}")))?;
+    let shares = with_payee_lists(store, shares)?;
 
     Ok(Json(SharesResponse {
         from_height,
@@ -86,8 +135,11 @@ mod tests {
     use p2poolv2_lib::accounting::stats::metrics;
     use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
     use p2poolv2_lib::node::actor::NodeHandle;
+    use p2poolv2_lib::shares::payee::payee_root;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
-    use p2poolv2_lib::test_utils::{genesis_for_tests, setup_test_chain_store_handle};
+    use p2poolv2_lib::test_utils::{
+        TestShareBlockBuilder, confirm_test_block, genesis_for_tests, setup_test_chain_store_handle,
+    };
 
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
         let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
@@ -201,6 +253,67 @@ mod tests {
         assert_eq!(response.from_height, 0);
         assert_eq!(response.to_height, 0);
         assert!(!response.shares.is_empty());
+    }
+
+    /// Every entry of the range carries its payee root and list, in list
+    /// order, `[]` for an empty one: the hub reads lists this way.
+    #[tokio::test]
+    async fn test_shares_entries_carry_payee_root_and_payees() {
+        let node_handle = NodeHandle::new_for_test();
+        let (state, _temp_dir) = build_test_state(node_handle).await;
+        let genesis = genesis_for_tests();
+        state
+            .chain_store_handle
+            .init_or_setup_genesis(genesis.clone())
+            .await
+            .unwrap();
+        let payees = vec![
+            Payee {
+                script: bitcoin::ScriptBuf::from_hex(
+                    "00141111111111111111111111111111111111111111",
+                )
+                .unwrap(),
+                part: 7,
+            },
+            Payee {
+                script: bitcoin::ScriptBuf::from_hex(
+                    "51202222222222222222222222222222222222222222222222222222222222222222",
+                )
+                .unwrap(),
+                part: 1 << 30,
+            },
+        ];
+        let block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .time(1_700_000_001)
+            .payees(payees.clone())
+            .build();
+        confirm_test_block(&state.chain_store_handle, &block).await;
+
+        let query = Query(SharesQuery {
+            to: Some(1),
+            num: Some(2),
+        });
+        let response = shares(State(state), query).await.unwrap().0;
+
+        let json = serde_json::to_value(&response).unwrap();
+        let entries = json["shares"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["blockhash"], block.block_hash().to_string());
+        assert_eq!(entries[0]["payee_root"], payee_root(&payees).to_string());
+        assert_eq!(
+            entries[0]["payees"],
+            serde_json::json!([
+                {"script": "00141111111111111111111111111111111111111111", "part": 7},
+                {
+                    "script": "51202222222222222222222222222222222222222222222222222222222222222222",
+                    "part": 1073741824u32
+                },
+            ])
+        );
+        assert_eq!(entries[1]["blockhash"], genesis.block_hash().to_string());
+        assert_eq!(entries[1]["payees"], serde_json::json!([]));
+        assert_eq!(entries[1]["payee_root"], payee_root(&[]).to_string());
     }
 
     #[tokio::test]

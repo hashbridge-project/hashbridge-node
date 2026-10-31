@@ -19,6 +19,7 @@
 //! real coinbase ends with this header's commitment, which only its builder
 //! could have put there.
 
+use crate::shares::payee::{PayeeRoot, payee_root};
 use crate::shares::share_block::ShareHeader;
 use crate::shares::share_commitment::ShareCommitment;
 use crate::stratum::work::coinbase::{
@@ -28,7 +29,7 @@ use crate::stratum::work::gbt::compute_merkle_root_from_branches;
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::{Decodable, Encodable, serialize};
 use bitcoin::hashes::{Hash, HashEngine, sha256};
-use bitcoin::{Transaction, TxMerkleNode, Txid, WitnessMerkleNode};
+use bitcoin::{Transaction, TxMerkleNode, Txid};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -66,30 +67,29 @@ pub struct CoinbaseProof {
     /// Length in bytes of the coinbase prefix, a multiple of
     /// `SHA256_BLOCK_SIZE`.
     pub prefix_length: u32,
-    /// The share witness root, the one commitment input not otherwise on the
-    /// header. Shares carry no transactions of their own, so it is always
-    /// `empty_share_witness_root()`; the slot is kept so share hashes are
-    /// unchanged.
+    /// The root of the share's payee list (TDR 05), the one commitment input
+    /// not otherwise on the header: the list itself is in the body.
     ///
-    /// Carrying it unchecked is safe: it is part of the commitment preimage,
-    /// so reusing a bitcoin header under another root would need a second
-    /// preimage of the commitment hash. The admission gate checks it is the
-    /// empty root.
+    /// Header sync carries it unchecked, which is safe: it is part of the
+    /// commitment preimage, so reusing a bitcoin header under another root
+    /// would need a second preimage of the commitment hash. The admission gate
+    /// checks it is the root of the list the body carries.
     ///
-    /// Fixtures written before the rename carry it as `non_coinbase_root`;
-    /// both are all zeros.
-    #[serde(alias = "non_coinbase_root")]
-    pub share_witness_root: WitnessMerkleNode,
+    /// Fixtures written before the rename carry it as `share_witness_root` or
+    /// `non_coinbase_root`.
+    #[serde(alias = "share_witness_root", alias = "non_coinbase_root")]
+    pub payee_root: PayeeRoot,
 }
 
-/// An empty proof: no prefix. It never verifies. The genesis share carries it,
-/// and it is what fixtures without a proof deserialize to.
+/// An empty proof: no prefix, and the empty payee list's root. It never
+/// verifies. The genesis share carries it, and it is what fixtures without a
+/// proof deserialize to.
 impl Default for CoinbaseProof {
     fn default() -> Self {
         Self {
             midstate: [0; 32],
             prefix_length: 0,
-            share_witness_root: WitnessMerkleNode::all_zeros(),
+            payee_root: payee_root(&[]),
         }
     }
 }
@@ -99,7 +99,7 @@ impl CoinbaseProof {
     /// output, as built by `build_bitcoin_coinbase_transaction`.
     pub fn from_coinbase(
         coinbase: &Transaction,
-        share_witness_root: WitnessMerkleNode,
+        payee_root: PayeeRoot,
     ) -> Result<Self, CoinbaseProofError> {
         let serialized = serialize(coinbase);
         let prefix_length = serialized
@@ -116,7 +116,7 @@ impl CoinbaseProof {
         Ok(Self {
             midstate: engine.midstate().to_byte_array(),
             prefix_length: prefix_length as u32,
-            share_witness_root,
+            payee_root,
         })
     }
 
@@ -163,7 +163,7 @@ impl CoinbaseProof {
     /// is this one.
     pub fn coinbase_txid_for(&self, header: &ShareHeader) -> Result<Txid, CoinbaseProofError> {
         let commitment_hash =
-            ShareCommitment::from_share_header_and_root(header, self.share_witness_root).hash();
+            ShareCommitment::from_share_header_and_root(header, self.payee_root).hash();
         self.coinbase_txid(&commitment_hash, header.bitcoin_height)
     }
 
@@ -212,7 +212,7 @@ impl Encodable for CoinbaseProof {
     ) -> Result<usize, bitcoin::io::Error> {
         let mut length = self.midstate.consensus_encode(writer)?;
         length += self.prefix_length.consensus_encode(writer)?;
-        length += self.share_witness_root.consensus_encode(writer)?;
+        length += self.payee_root.as_byte_array().consensus_encode(writer)?;
         Ok(length)
     }
 }
@@ -224,7 +224,7 @@ impl Decodable for CoinbaseProof {
         Ok(Self {
             midstate: <[u8; 32]>::consensus_decode(reader)?,
             prefix_length: u32::consensus_decode(reader)?,
-            share_witness_root: WitnessMerkleNode::consensus_decode(reader)?,
+            payee_root: PayeeRoot::from_byte_array(<[u8; 32]>::consensus_decode(reader)?),
         })
     }
 }
@@ -357,9 +357,9 @@ mod tests {
     }
 
     #[test]
-    fn test_coinbase_proof_rejects_changed_share_witness_root() {
+    fn test_coinbase_proof_rejects_changed_payee_root() {
         let mut header = non_genesis_share_header();
-        header.coinbase_proof.share_witness_root = WitnessMerkleNode::from_byte_array([0x11; 32]);
+        header.coinbase_proof.payee_root = PayeeRoot::from_byte_array([0x11; 32]);
         assert!(CoinbaseProof::verify(&header, &[]).is_err());
     }
 
@@ -468,7 +468,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(CoinbaseProof::from_coinbase(&coinbase, WitnessMerkleNode::all_zeros()).is_err());
+        assert!(CoinbaseProof::from_coinbase(&coinbase, payee_root(&[])).is_err());
     }
 
     /// The proof built from a coinbase reproduces that coinbase's txid.
@@ -490,8 +490,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let proof =
-            CoinbaseProof::from_coinbase(&coinbase, WitnessMerkleNode::all_zeros()).unwrap();
+        let proof = CoinbaseProof::from_coinbase(&coinbase, payee_root(&[])).unwrap();
         assert_eq!(
             proof.coinbase_txid(&commitment_hash, 100).unwrap(),
             coinbase.compute_txid()

@@ -94,15 +94,19 @@ Returns confirmed shares and their uncles blockhashes for a height range.
 | `shares`      | `array`  | List of share objects        |
 
 Each share object contains: `blockhash`, `prev_blockhash`, `height`,
-`miner_bitcoin_address`, `timestamp`, `bits`, and an `uncles` array of uncle
+`miner_bitcoin_address`, `timestamp`, `bits`, an `uncles` array of uncle
 objects (each with `blockhash`, `prev_blockhash`, `miner_bitcoin_address`,
-`timestamp`, `height`).
+`timestamp`, `height`), `payee_root` (hex, the root of the share's payee list
+its header commits) and `payees`: the share's payee list in list order, each
+entry `{"script": "<hex>", "part": <u32>}`, `[]` for an empty list, or `null`
+when the body is not stored (pruned, or not yet received). An uncle's list is
+read from `/share?hash=`.
 
 ### GET /candidates
 
 Returns candidate (unconfirmed) shares and their uncle blockhashes for
 a height range. Same query parameters and response shape as `/shares`,
-but operates on the candidate chain.
+without `payee_root` and `payees`, but operates on the candidate chain.
 
 ### GET /share
 
@@ -126,7 +130,8 @@ Look up a single share by blockhash or by height.
 | `parent`                    | `string`        | Parent share blockhash                    |
 | `uncles`                    | `array`         | Uncle blockhashes                         |
 | `miner_bitcoin_address`     | `string`        | Miner bitcoin address                     |
-| `merkle_root`               | `string`        | Share merkle root                         |
+| `payee_root`                | `string`        | Root of the payee list the header commits (hex) |
+| `payees`                    | `array\|null`   | Payee list, `[{"script", "part"}]` in list order, with or without `full`; `null` when the body is not stored |
 | `bits`                      | `string`        | Compact target (hex)                      |
 | `time`                      | `string`        | Human-readable timestamp                  |
 | `bitcoin_header`            | `object`        | Embedded Bitcoin block header             |

@@ -29,6 +29,7 @@ pub async fn handle_stratum_share(
         template_merkle_branches,
         bitcoin_coinbase,
         coinbase_proof,
+        payees,
     } = emission;
 
     let share_header = ShareHeader::from_commitment_and_header(
@@ -42,6 +43,7 @@ pub async fn handle_stratum_share(
         header: share_header,
         template_merkle_branches,
         bitcoin_coinbase,
+        payees,
     };
 
     debug!("Built share {} to add", share_block.block_hash());
@@ -115,6 +117,7 @@ mod tests {
             template_merkle_branches: vec![],
             bitcoin_coinbase: test_coinbase_transaction(1),
             coinbase_proof: CoinbaseProof::default(),
+            payees: Vec::new(),
         }
     }
 
@@ -281,6 +284,7 @@ mod tests {
             ],
             bitcoin_coinbase: test_coinbase_transaction(1),
             coinbase_proof: CoinbaseProof::default(),
+            payees: Vec::new(),
         };
 
         let result = handle_stratum_share(emission, &mock_chain_store).await;

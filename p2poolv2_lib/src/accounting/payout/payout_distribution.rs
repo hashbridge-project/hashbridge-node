@@ -3,15 +3,31 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::accounting::OutputPair;
+use crate::accounting::payout::sharechain_pplns::pplns_window::WindowWeights;
 use crate::config::StratumConfig;
 #[cfg(test)]
 #[mockall_double::double]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
-use bitcoin::{Address, Amount, BlockHash};
+use crate::shares::payee::PayeeLimits;
+use bitcoin::{Address, Amount, BlockHash, ScriptBuf};
 use std::collections::HashMap;
 use std::error::Error;
+
+// The generated arithmetic trips these lints inside the external macro body,
+// where they cannot be fixed. An outer #[allow] on the macro invocation is
+// ignored, so the allow has to be an inner attribute on a wrapping module.
+mod u256 {
+    #![allow(clippy::manual_div_ceil, clippy::assign_op_pattern)]
+
+    uint::construct_uint! {
+        /// 256-bit unsigned integer for `amount * weight`, which a window's
+        /// weights can push past 128 bits (TDR 05 section 3).
+        pub struct U256(4);
+    }
+}
+use u256::U256;
 
 /// A trait for implementing a payout distribution.
 ///
@@ -121,12 +137,16 @@ pub(crate) fn include_address_and_cut(
 ///
 /// Entries are sorted by address string to ensure the remainder from
 /// integer truncation is always assigned to the same deterministic address.
+/// Each amount is `floor(total * weight / total_weight)`, the product taken in
+/// 256 bits; the total weight saturates at `u128::MAX`.
 pub(crate) fn append_proportional_distribution(
     address_difficulty_map: &HashMap<Address, u128>,
     total_amount: bitcoin::Amount,
     distribution: &mut Vec<OutputPair>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let total_difficulty: u128 = address_difficulty_map.values().sum();
+    let total_difficulty = address_difficulty_map
+        .values()
+        .fold(0u128, |total, difficulty| total.saturating_add(*difficulty));
     if total_difficulty == 0 {
         return Err(
             "Invalid total difficulty (0) when computing proportional payout"
@@ -142,15 +162,15 @@ pub(crate) fn append_proportional_distribution(
 
     let mut distributed_amount = bitcoin::Amount::ZERO;
     let entry_count = sorted_entries.len();
-    let total_sats = total_amount.to_sat() as u128;
+    let total_sats = U256::from(total_amount.to_sat());
 
     for (index, (address, difficulty)) in sorted_entries.into_iter().enumerate() {
         let amount = if index == entry_count - 1 {
             // Last address gets remainder from truncation
             total_amount - distributed_amount
         } else {
-            let amount_sats = (total_sats * *difficulty / total_difficulty) as u64;
-            bitcoin::Amount::from_sat(amount_sats)
+            let amount_sats = total_sats * U256::from(*difficulty) / U256::from(total_difficulty);
+            bitcoin::Amount::from_sat(amount_sats.as_u64())
         };
 
         distributed_amount += amount;
@@ -162,10 +182,247 @@ pub(crate) fn append_proportional_distribution(
     Ok(())
 }
 
+/// Appends the share chain window's outputs (TDR 05 section 3): the ADR-004
+/// split of `append_proportional_distribution`, then the dust fold and output
+/// cap.
+///
+/// Only scripts the window pays as payees, never as a share's fallback, can
+/// fold. Taken in ascending (amount, script) order, a script folds when its
+/// amount is below `dust_sats`, or while more than `max_outputs` outputs
+/// remain; each fold leaves one fewer. A folded script's weight moves to the
+/// fallbacks it came through, and the split runs once more over the rest.
+/// Which scripts fold is decided on the first split alone: there is no
+/// second fold.
+///
+/// The producer and the validator both build their outputs here, so they
+/// fold alike. The cuts already in `distribution` are kept.
+pub(crate) fn append_window_distribution(
+    window_weights: &WindowWeights,
+    total_amount: Amount,
+    limits: &PayeeLimits,
+    distribution: &mut Vec<OutputPair>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let cut_count = distribution.len();
+    append_proportional_distribution(&window_weights.weights, total_amount, distribution)?;
+    let folded = scripts_to_fold(&distribution[cut_count..], window_weights, limits);
+    if folded.is_empty() {
+        return Ok(());
+    }
+    distribution.truncate(cut_count);
+    append_proportional_distribution(
+        &weights_after_folding(window_weights, &folded),
+        total_amount,
+        distribution,
+    )
+}
+
+/// The payee-only outputs to fold: ascending by (amount, script), those below
+/// dust and then those beyond the output cap.
+fn scripts_to_fold(
+    outputs: &[OutputPair],
+    window_weights: &WindowWeights,
+    limits: &PayeeLimits,
+) -> Vec<Address> {
+    let mut candidates: Vec<(Amount, ScriptBuf, &Address)> = outputs
+        .iter()
+        .filter(|output| !window_weights.fallbacks.contains(&output.address))
+        .map(|output| {
+            (
+                output.amount,
+                output.address.script_pubkey(),
+                &output.address,
+            )
+        })
+        .collect();
+    candidates.sort_by(|first, second| (first.0, &first.1).cmp(&(second.0, &second.1)));
+
+    let mut remaining = outputs.len();
+    let mut folded = Vec::with_capacity(candidates.len());
+    for (amount, _, address) in candidates {
+        if amount.to_sat() < limits.dust_sats || remaining > limits.max_outputs {
+            folded.push(address.clone());
+            remaining -= 1;
+        }
+    }
+    folded
+}
+
+/// The window's weights with each folded script's weight moved to the
+/// fallbacks it came through. The total weight is unchanged.
+fn weights_after_folding(
+    window_weights: &WindowWeights,
+    folded: &[Address],
+) -> HashMap<Address, u128> {
+    let mut weights = window_weights.weights.clone();
+    for address in folded {
+        weights.remove(address);
+        for (fallback, weight) in window_weights
+            .contributions
+            .get(address)
+            .into_iter()
+            .flatten()
+            .filter(|(_, weight)| **weight > 0)
+        {
+            let fallback_weight = weights.entry(fallback.clone()).or_insert(0);
+            *fallback_weight = fallback_weight.saturating_add(*weight);
+        }
+    }
+    weights
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::parse_address_from_string;
+    use std::collections::HashSet;
+
+    /// Limits that fold nothing: no dust, and room for every output.
+    const NO_FOLD: PayeeLimits = PayeeLimits {
+        max_payees: 256,
+        max_outputs: 500,
+        dust_sats: 0,
+    };
+
+    /// A window where `fallback` mined every share and `payee_a` and
+    /// `payee_b` were paid through its lists.
+    fn window_with_two_payees(
+        fallback: &Address,
+        payee_a: &Address,
+        payee_b: &Address,
+    ) -> WindowWeights {
+        let mut contributions = HashMap::with_capacity(2);
+        contributions.insert(
+            payee_a.clone(),
+            HashMap::from([(fallback.clone(), 300u128)]),
+        );
+        contributions.insert(payee_b.clone(), HashMap::from([(fallback.clone(), 3u128)]));
+        WindowWeights {
+            weights: HashMap::from([
+                (fallback.clone(), 697u128),
+                (payee_a.clone(), 300),
+                (payee_b.clone(), 3),
+            ]),
+            contributions,
+            fallbacks: HashSet::from([fallback.clone()]),
+        }
+    }
+
+    /// 1,000 sats over weights 697/300/3: the payee with weight 3 gets 3
+    /// sats, below a dust of 10, so its weight goes to the fallback.
+    #[test]
+    fn test_window_distribution_folds_dust_into_the_fallback() {
+        let fallback = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let payee_a = parse_address_from_string("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let payee_b = parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
+        let window_weights = window_with_two_payees(&fallback, &payee_a, &payee_b);
+        let limits = PayeeLimits {
+            dust_sats: 10,
+            ..NO_FOLD
+        };
+
+        let mut outputs = Vec::new();
+        append_window_distribution(
+            &window_weights,
+            Amount::from_sat(1_000),
+            &limits,
+            &mut outputs,
+        )
+        .unwrap();
+
+        let amounts: HashMap<Address, u64> = outputs
+            .iter()
+            .map(|output| (output.address.clone(), output.amount.to_sat()))
+            .collect();
+        assert_eq!(amounts.len(), 2);
+        assert_eq!(amounts[&fallback], 700);
+        assert_eq!(amounts[&payee_a], 300);
+    }
+
+    /// With room for two outputs the smaller payee folds although it is not
+    /// dust; the fallback never folds.
+    #[test]
+    fn test_window_distribution_folds_the_smallest_payee_beyond_the_cap() {
+        let fallback = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let payee_a = parse_address_from_string("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let payee_b = parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
+        let window_weights = window_with_two_payees(&fallback, &payee_a, &payee_b);
+        let limits = PayeeLimits {
+            max_outputs: 2,
+            ..NO_FOLD
+        };
+
+        let mut outputs = Vec::new();
+        append_window_distribution(
+            &window_weights,
+            Amount::from_sat(1_000),
+            &limits,
+            &mut outputs,
+        )
+        .unwrap();
+
+        let paid: HashSet<Address> = outputs
+            .iter()
+            .map(|output| output.address.clone())
+            .collect();
+        assert_eq!(paid, HashSet::from([fallback.clone(), payee_a.clone()]));
+        let total: Amount = outputs.iter().map(|output| output.amount).sum();
+        assert_eq!(total, Amount::from_sat(1_000));
+    }
+
+    /// A cut already in the distribution stays first, and outputs after it
+    /// are the folded split.
+    #[test]
+    fn test_window_distribution_keeps_the_cuts() {
+        let fallback = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let payee_a = parse_address_from_string("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let payee_b = parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
+        let donation = parse_address_from_string(
+            "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+        );
+        let window_weights = window_with_two_payees(&fallback, &payee_a, &payee_b);
+        let limits = PayeeLimits {
+            dust_sats: 10,
+            ..NO_FOLD
+        };
+        let mut outputs = vec![OutputPair {
+            address: donation.clone(),
+            amount: Amount::from_sat(50),
+        }];
+
+        append_window_distribution(
+            &window_weights,
+            Amount::from_sat(1_000),
+            &limits,
+            &mut outputs,
+        )
+        .unwrap();
+
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].address, donation);
+        assert!(outputs[1..].iter().all(|output| output.address != payee_b));
+    }
+
+    /// Products past 128 bits still split exactly.
+    #[test]
+    fn test_proportional_distribution_with_weights_past_128_bit_products() {
+        let address_a = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let address_b = parse_address_from_string("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let address_difficulty_map = HashMap::from([
+            (address_a.clone(), u128::MAX / 4),
+            (address_b, u128::MAX / 4),
+        ]);
+
+        let mut result = Vec::new();
+        append_proportional_distribution(
+            &address_difficulty_map,
+            Amount::from_sat(2_100_000_000_000_000),
+            &mut result,
+        )
+        .unwrap();
+
+        assert_eq!(result[0].address, address_a);
+        assert_eq!(result[0].amount, Amount::from_sat(1_050_000_000_000_000));
+    }
 
     #[test]
     fn test_create_proportional_distribution() {

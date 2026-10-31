@@ -23,6 +23,11 @@ Differences from upstream so far:
 * No share chain address: a share header names only its bitcoin payout
   address, so `[stratum] miner_address`, the stratum `p2p=` password option,
   `p2poolv2_cli address` and the `p2poolv2_wallet` crate are gone.
+* Payee lists (HashBridge TDR 05): a share body can pay a list of scripts
+  directly, each a part of the share, committed by the header's `payee_root`;
+  the bitcoin payout address gets the rest. The PPLNS window splits each
+  share's weight by its list, and the coinbase folds payees below dust or
+  beyond 500 outputs back into the addresses they came through.
 
 The upstream README follows.
 

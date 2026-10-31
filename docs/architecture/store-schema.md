@@ -95,6 +95,24 @@ the pruner deletes it; `TemplateMerkleBranches` cannot serve as the marker,
 since header sync writes it too. Body data: deleted by the pruner below the
 prune target.
 
+### 1e. `PayeeLists` - Payee Lists
+
+The payee list a share block carries (TDR 05): the scripts the share pays
+directly, each with its part of the share in units of 2^-32. The header
+commits the list's root (`payee_root`, in its `CoinbaseProof`) but not the
+list, so the PPLNS window, which loads headers, reads lists from here.
+
+| Key                    | Value                                  | Notes |
+|------------------------|----------------------------------------|-------|
+| `blockhash` (32 bytes) | CompactSize(n), then per entry CompactSize(len), script, part as u32 LE | The bytes the root hashes. Written by `add_share_block` in the batch that writes `BitcoinCoinbase`, so a stored body always has its list; an empty list is the single byte 0x00 |
+
+`get_payee_lists` reads a batch with one `multi_get` and errors on a block
+with no list, which the window treats as an error rather than an empty list.
+Body data: deleted with `BitcoinCoinbase` by the pruner, below the prune
+target, which is far below every list the window reads (see
+`payout-distribution.md`). A writable `Store::new` creates the family in a
+store written before it existed.
+
 ---
 
 ### 2. `BlockIndex` - Parent->Children Index
@@ -143,8 +161,8 @@ The blocks that declare a block as an uncle. Uses the merge operator.
 
 ### Pruning
 
-`BitcoinCoinbase` and candidate `BlockHeight` entries are deleted below the
-prune target. Headers, metadata, the block index, `h:` and confirmed height
+`BitcoinCoinbase`, `PayeeLists` and candidate `BlockHeight` entries are
+deleted below the prune target. Headers, metadata, the block index, `h:` and confirmed height
 entries, `TemplateMerkleBranches`, `Uncles` and `FoundBlocks` are kept
 forever. See `pruning.md`.
 

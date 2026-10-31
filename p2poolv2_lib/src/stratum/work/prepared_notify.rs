@@ -10,9 +10,9 @@ use super::error::WorkError;
 use super::gbt::build_merkle_branches_for_template;
 use super::tracker::JobTracker;
 use crate::accounting::OutputPair;
+use crate::shares::payee::{Payee, payee_root};
 use crate::shares::share_commitment::{
     ShareCommitment, build_commitment_prefix, build_commitment_suffix, commitment_digest,
-    empty_share_witness_root,
 };
 use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
@@ -380,7 +380,7 @@ impl PreparedNotifyParamsBuilder {
             &self.fee_address,
             self.fee,
             &[0; 32],
-            empty_share_witness_root(),
+            payee_root(&[]),
         );
 
         Ok(PreparedNotifyParams {
@@ -470,7 +470,14 @@ pub(crate) fn build_notify_from_prepared(
     miner_bitcoin_address: Option<&Address>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
-    build_notify_with_signature(prepared, miner_bitcoin_address, None, None, tracker_handle)
+    build_notify_with_signature(
+        prepared,
+        miner_bitcoin_address,
+        None,
+        None,
+        &[],
+        tracker_handle,
+    )
 }
 
 /// coinbase2's static middle with the pool signature push replaced by
@@ -496,14 +503,21 @@ fn middle_with_signature(middle: &str, signature: &[u8]) -> Result<String, WorkE
 /// [`build_notify_from_prepared`] with an optional per-session pool signature
 /// (`mining.set_pool_signature`). A signature whose length differs from the
 /// configured one is ignored with an error log, so the session keeps getting work.
+///
+/// The commitment commits `hub_ledger_root` and the root of `payees`, and the
+/// job keeps the list so a share mined on it carries the list in its body
+/// (TDR 05). The list must already keep the list rules (`check_payees`): a
+/// share committing one that does not is invalid.
 pub(crate) fn build_notify_with_signature(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
     pool_signature: Option<&[u8]>,
     hub_ledger_root: Option<&[u8; 32]>,
+    payees: &[Payee],
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
     let root = hub_ledger_root.copied().unwrap_or([0; 32]);
+    let committed_payee_root = payee_root(payees);
     let fresh_time = SystemTimeProvider.seconds_since_epoch() as u32;
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
@@ -514,7 +528,7 @@ pub(crate) fn build_notify_with_signature(
         prev_share_blockhash: prepared.prev_share_blockhash,
         uncles: prepared.uncles.clone(),
         miner_bitcoin_address: bitcoin_address.clone(),
-        share_witness_root: empty_share_witness_root(),
+        payee_root: committed_payee_root,
         bits: prepared.bits,
         time: fresh_time,
         donation_address: prepared.donation_address.clone(),
@@ -527,21 +541,24 @@ pub(crate) fn build_notify_with_signature(
     // The hash the miner embeds in its bitcoin coinbase must be the hash of the
     // commitment we store, so derive one from the other rather than building
     // the same digest twice.
-    // The prepared suffix commits an all-zeros root; a hub's session rebuilds it.
-    let hub_suffix = hub_ledger_root.map(|root| {
+    // The prepared suffix commits an all-zeros hub root and the empty payee
+    // list; a hub's session, or a list, rebuilds it.
+    let session_suffix = (hub_ledger_root.is_some() || !payees.is_empty()).then(|| {
         build_commitment_suffix(
             &prepared.donation_address,
             prepared.donation,
             &prepared.fee_address,
             prepared.fee,
-            root,
-            empty_share_witness_root(),
+            &root,
+            committed_payee_root,
         )
     });
     let commitment_hash_hex = get_commitment_hex(
         &prepared.commitment_prefix,
         fresh_time,
-        hub_suffix.as_deref().unwrap_or(&prepared.commitment_suffix),
+        session_suffix
+            .as_deref()
+            .unwrap_or(&prepared.commitment_suffix),
         miner_bitcoin_address,
     );
 
@@ -583,6 +600,7 @@ pub(crate) fn build_notify_with_signature(
         prepared.coinbase1.clone(),
         coinbase2,
         share_commitment,
+        payees.to_vec(),
         nsecs,
         prepared.merkle_branches.clone(),
         job_id,
@@ -674,6 +692,7 @@ mod tests {
             Some(&address),
             Some(signature),
             None,
+            &[],
             &tracker_handle,
         )
         .unwrap();
@@ -693,6 +712,7 @@ mod tests {
             Some(&address),
             Some(b"too long for the slot"),
             None,
+            &[],
             &tracker_handle,
         )
         .unwrap();
@@ -718,6 +738,7 @@ mod tests {
                 Some(&address),
                 None,
                 hub_ledger_root,
+                &[],
                 &tracker_handle,
             )
             .unwrap();
@@ -734,6 +755,41 @@ mod tests {
             sent.push(commitment.hash());
         }
         assert_ne!(sent[0], sent[1], "the root changes the commitment");
+    }
+
+    /// A payee list's root lands in the stored commitment, the job keeps the
+    /// list, and the commitment hash in the coinbase is that commitment's
+    /// hash, so the proof of work covers the list.
+    #[tokio::test]
+    async fn test_payee_list_is_committed_and_kept_by_the_job() {
+        let template = Arc::new(test_template());
+        let tracker_handle = start_tracker_actor();
+        let prepared = test_notify_params_builder(template, false).build().unwrap();
+        let address = test_address();
+        let payees = vec![Payee {
+            script: bitcoin::ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                .unwrap(),
+            part: 1 << 31,
+        }];
+
+        let notify_json = build_notify_with_signature(
+            &prepared,
+            Some(&address),
+            None,
+            None,
+            &payees,
+            &tracker_handle,
+        )
+        .unwrap();
+
+        let (coinbase2, _) = coinbase2_of(&notify_json, &tracker_handle);
+        let parsed: serde_json::Value = serde_json::from_str(&notify_json).unwrap();
+        let job_id = u64::from_str_radix(parsed["params"][0].as_str().unwrap(), 16).unwrap();
+        let job = tracker_handle.get_job(JobId(job_id)).unwrap();
+        let commitment = job.share_commitment.unwrap();
+        assert_eq!(commitment.payee_root, payee_root(&payees));
+        assert_eq!(job.payees, payees);
+        assert!(coinbase2.contains(&hex::encode(commitment.hash().as_byte_array())));
     }
 
     #[tokio::test]
@@ -805,7 +861,7 @@ mod tests {
             prev_share_blockhash: BlockHash::all_zeros(),
             uncles: Vec::new(),
             miner_bitcoin_address: address,
-            share_witness_root: empty_share_witness_root(),
+            payee_root: payee_root(&[]),
             bits,
             time: commitment.time,
             donation_address: None,
@@ -865,7 +921,7 @@ mod tests {
             .expect("build should succeed");
 
         let bitcoin_address = test_address();
-        let share_witness_root = empty_share_witness_root();
+        let empty_payee_root = payee_root(&[]);
         let time = 1_700_000_000;
 
         let from_notify = get_commitment_hex(
@@ -879,7 +935,7 @@ mod tests {
             prev_share_blockhash: prepared.prev_share_blockhash,
             uncles: prepared.uncles.clone(),
             miner_bitcoin_address: bitcoin_address,
-            share_witness_root,
+            payee_root: empty_payee_root,
             bits: prepared.bits,
             time,
             donation_address: prepared.donation_address.clone(),

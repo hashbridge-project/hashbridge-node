@@ -110,9 +110,8 @@ pub fn build_sim_emission(params: SimShareParams<'_>) -> Result<BuiltShare, SimS
         .share_commitment
         .clone()
         .ok_or_else(|| SimShareError("job has no share commitment".into()))?;
-    let coinbase_proof =
-        CoinbaseProof::from_coinbase(&coinbase, share_commitment.share_witness_root)
-            .map_err(|e| SimShareError(format!("build coinbase proof: {e}")))?;
+    let coinbase_proof = CoinbaseProof::from_coinbase(&coinbase, share_commitment.payee_root)
+        .map_err(|e| SimShareError(format!("build coinbase proof: {e}")))?;
 
     let emission = Emission {
         header,
@@ -121,6 +120,7 @@ pub fn build_sim_emission(params: SimShareParams<'_>) -> Result<BuiltShare, SimS
         template_merkle_branches: job.template_merkle_branches.clone(),
         bitcoin_coinbase: coinbase.clone(),
         coinbase_proof,
+        payees: job.payees.clone(),
     };
 
     Ok(BuiltShare { emission, coinbase })

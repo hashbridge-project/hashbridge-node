@@ -7,10 +7,11 @@
 //! Computes payout distributions directly from the confirmed share chain,
 //! applying uncle weighting: uncles receive 90% of their work, and
 //! confirmed shares that reference uncles receive a 10% bonus per uncle.
+//! Each share's weight is split by its payee list (TDR 05).
 
-mod address_keys;
 pub mod payout;
 pub mod pplns_window;
+mod script_keys;
 
 pub use payout::Payout;
 #[cfg(test)]

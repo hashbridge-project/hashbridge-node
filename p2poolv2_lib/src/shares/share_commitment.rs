@@ -4,23 +4,13 @@
 
 use super::address_serde;
 use super::option_address_serde;
+use super::payee::{PayeeRoot, payee_root};
 use super::share_block::{ShareBlock, ShareHeader, encode_address};
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::io::Write;
-use bitcoin::{Address, BlockHash, CompactTarget, WitnessMerkleNode, hashes};
+use bitcoin::{Address, BlockHash, CompactTarget, hashes};
 use serde::Serialize;
-
-/// The `share_witness_root` every share commits to.
-///
-/// Shares carry no transactions of their own. The root is what the BIP141
-/// witness root of a share's transaction list was when shares carried one:
-/// with only the coinbase, whose leaf is all zeros, the root is that leaf.
-/// Keeping the field at this value leaves the commitment, the header and so
-/// every share hash as they were.
-pub(crate) fn empty_share_witness_root() -> WitnessMerkleNode {
-    WitnessMerkleNode::all_zeros()
-}
 
 /// Share commitment created by miner and embedded in the bitcoin
 /// coinbase to tie the share to the bitcoin weak block
@@ -45,10 +35,9 @@ pub struct ShareCommitment {
     /// Bitcoin address identifying the miner mining the share
     #[serde(serialize_with = "address_serde::serialize")]
     pub miner_bitcoin_address: Address,
-    /// Always `empty_share_witness_root()`: shares carry no transactions of
-    /// their own. The slot is kept so the commitment encoding, and every share
-    /// hash, is unchanged.
-    pub share_witness_root: WitnessMerkleNode,
+    /// The root of the share's payee list (TDR 05), which the share's body
+    /// carries.
+    pub payee_root: PayeeRoot,
     /// Share chain difficult as compact target
     pub bits: CompactTarget,
     /// Timestamp for the share, as set by the miner
@@ -117,20 +106,21 @@ pub(crate) fn build_commitment_prefix(
 }
 
 /// Serialize the commitment fields after time:
-/// donation_address + donation + fee_address + fee + share_witness_root.
+/// donation_address + donation + fee_address + fee + hub_ledger_root +
+/// payee_root.
 ///
 /// Shared across miners for a template. Worth pre-building: the addresses
 /// encode as their bech32 *strings*, so each one costs a checksum computation
 /// and an allocation that would otherwise repeat for every connected miner.
-/// `share_witness_root` belongs here for the same reason: it is the same for
-/// every miner.
+/// The two roots belong here for the same reason: they are the same for every
+/// miner of a template, or every job of a hub's session.
 pub(crate) fn build_commitment_suffix(
     donation_address: &Option<Address>,
     donation: Option<u16>,
     fee_address: &Option<Address>,
     fee: Option<u16>,
     hub_ledger_root: &[u8; 32],
-    share_witness_root: WitnessMerkleNode,
+    payee_root: PayeeRoot,
 ) -> Vec<u8> {
     let mut suffix = Vec::with_capacity(128);
     encode_optional_address(donation_address, &mut suffix)
@@ -145,9 +135,7 @@ pub(crate) fn build_commitment_suffix(
         .consensus_encode(&mut suffix)
         .expect("encoding fee should never fail");
     suffix.extend_from_slice(hub_ledger_root);
-    share_witness_root
-        .consensus_encode(&mut suffix)
-        .expect("encoding share witness root should never fail");
+    suffix.extend_from_slice(payee_root.as_byte_array());
     suffix
 }
 
@@ -208,7 +196,7 @@ impl ShareCommitment {
             &self.fee_address,
             self.fee,
             &self.hub_ledger_root,
-            self.share_witness_root,
+            self.payee_root,
         );
         commitment_digest(
             &prefix,
@@ -220,28 +208,24 @@ impl ShareCommitment {
 
     /// Reconstruct a ShareCommitment from a share block.
     ///
-    /// Uses `empty_share_witness_root()` rather than the root the header's
-    /// proof carries: the body check rejects a proof carrying any other root,
-    /// and this keeps a commitment rebuilt from a block independent of the
-    /// proof. The only caller is `validate_bitcoin_payout`.
+    /// Uses the root of the payee list the body carries rather than the root
+    /// the header's proof carries: the body check rejects a block whose two
+    /// roots differ, and this keeps a commitment rebuilt from a block
+    /// independent of the proof. The only caller is `validate_bitcoin_payout`.
     pub fn from_share_block(share: &ShareBlock) -> Self {
-        Self::from_share_header_and_root(&share.header, empty_share_witness_root())
+        Self::from_share_header_and_root(&share.header, payee_root(&share.payees))
     }
 
-    /// Reconstruct a ShareCommitment from a share header and a share witness
-    /// root.
+    /// Reconstruct a ShareCommitment from a share header and a payee root.
     ///
     /// Header sync uses the root from the header's `CoinbaseProof`, so it can
     /// check the commitment without the block body.
-    pub fn from_share_header_and_root(
-        header: &ShareHeader,
-        share_witness_root: WitnessMerkleNode,
-    ) -> Self {
+    pub fn from_share_header_and_root(header: &ShareHeader, payee_root: PayeeRoot) -> Self {
         Self {
             prev_share_blockhash: header.prev_share_blockhash,
             uncles: header.uncles.clone(),
             miner_bitcoin_address: header.miner_bitcoin_address.clone(),
-            share_witness_root,
+            payee_root,
             bits: header.bits,
             time: header.time,
             donation_address: header.donation_address.clone(),
@@ -275,25 +259,14 @@ pub(crate) fn encode_optional_address<W: Write + ?Sized>(
 mod tests {
     use super::*;
     use crate::shares::coinbase_proof::CoinbaseProof;
+    use crate::shares::payee::Payee;
     use crate::shares::share_block::ShareHeader;
     use crate::stratum::work::block_template::BlockTemplate;
     use crate::test_utils::create_test_commitment;
     use crate::test_utils::test_coinbase_transaction;
     use bitcoin::hashes::Hash;
-    use bitcoin::{CompressedPublicKey, Network, ScriptBuf, TxMerkleNode, Wtxid, merkle_tree};
+    use bitcoin::{CompressedPublicKey, Network, ScriptBuf, TxMerkleNode};
     use std::str::FromStr;
-
-    /// The constant is the BIP141 witness root of a transaction list holding
-    /// only the coinbase, whose leaf is all zeros: the value every share
-    /// committed while shares carried transactions.
-    #[test]
-    fn test_empty_share_witness_root_is_the_root_of_the_lone_coinbase_leaf() {
-        let lone_coinbase_leaf = Wtxid::all_zeros().to_raw_hash();
-        let root = merkle_tree::calculate_root(std::iter::once(lone_coinbase_leaf))
-            .map(WitnessMerkleNode::from_raw_hash);
-
-        assert_eq!(root, Some(empty_share_witness_root()));
-    }
 
     #[test]
     fn test_hash_produces_valid_sha256() {
@@ -350,16 +323,34 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 
-    /// The root slot is still digested, so a header whose proof carries
-    /// another root rebuilds another commitment.
+    /// The payee root is digested, so a header whose proof carries another
+    /// root rebuilds another commitment.
     #[test]
-    fn test_hash_uniqueness_different_share_witness_root() {
+    fn test_hash_uniqueness_different_payee_root() {
         let commitment1 = create_test_commitment();
         let mut commitment2 = create_test_commitment();
 
-        commitment2.share_witness_root = WitnessMerkleNode::from_byte_array([0x01; 32]);
+        commitment2.payee_root = PayeeRoot::from_byte_array([0x01; 32]);
 
         assert_ne!(commitment1.hash(), commitment2.hash());
+    }
+
+    /// A block's commitment takes its root from the list the body carries.
+    #[test]
+    fn test_from_share_block_commits_the_body_payee_root() {
+        let payees = vec![Payee {
+            script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111").unwrap(),
+            part: 1 << 31,
+        }];
+        let mut commitment = create_test_commitment();
+        commitment.payee_root = payee_root(&payees);
+        let expected_hash = commitment.hash();
+        let mut share_block = block_from_commitment(commitment);
+        share_block.payees = payees;
+
+        let reconstructed = ShareCommitment::from_share_block(&share_block);
+
+        assert_eq!(reconstructed.hash(), expected_hash);
     }
 
     #[test]
@@ -445,6 +436,7 @@ mod tests {
             header,
             template_merkle_branches: vec![],
             bitcoin_coinbase: coinbase,
+            payees: Vec::new(),
         }
     }
 

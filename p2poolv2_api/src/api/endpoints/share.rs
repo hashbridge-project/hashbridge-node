@@ -10,6 +10,7 @@ use axum::{
 };
 use bitcoin::BlockHash;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
+use p2poolv2_lib::shares::payee::Payee;
 use p2poolv2_lib::store::dag_store::MAX_UNCLES_DEPTH;
 use p2poolv2_lib::store::writer::StoreError;
 use p2poolv2_lib::utils::time_provider::format_timestamp;
@@ -51,7 +52,12 @@ pub struct ShareLookupOutput {
     pub parent: String,
     pub uncles: Vec<String>,
     pub miner_bitcoin_address: String,
-    pub share_witness_root: String,
+    /// The root of the share's payee list (TDR 05) its header commits, hex.
+    pub payee_root: String,
+    /// The share's payee list in list order, `[]` for an empty list, with or
+    /// without `full`. Null when the body is not stored: pruned, or not yet
+    /// received.
+    pub payees: Option<Vec<Payee>>,
     /// The hub's snapshot root the share commits (ADR-006 4.1), hex; all
     /// zeros for a share no hub mined.
     pub hub_ledger_root: String,
@@ -122,6 +128,12 @@ fn build_share_output(
         .unwrap_or_default()
         .len();
 
+    let payees = store.get_payee_list(blockhash).map_err(|error| {
+        ApiError::ServerError(format!(
+            "Failed to read payee list for {blockhash}: {error}"
+        ))
+    })?;
+
     let below_prune_height = height.is_some_and(|height| height < prune_height);
     let (bitcoin_coinbase_txid, pruned) = if full {
         match chain_store_handle.get_share(blockhash) {
@@ -152,7 +164,8 @@ fn build_share_output(
             .map(|uncle| uncle.to_string())
             .collect(),
         miner_bitcoin_address: share_header.miner_bitcoin_address.to_string(),
-        share_witness_root: share_header.coinbase_proof.share_witness_root.to_string(),
+        payee_root: share_header.coinbase_proof.payee_root.to_string(),
+        payees,
         hub_ledger_root: hex::encode(share_header.hub_ledger_root),
         bits: format!("{:#x}", share_header.bits.to_consensus()),
         time: format_timestamp(share_header.time as u64),
@@ -264,9 +277,11 @@ mod tests {
     use p2poolv2_lib::accounting::stats::metrics;
     use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
     use p2poolv2_lib::node::actor::NodeHandle;
+    use p2poolv2_lib::shares::payee::payee_root;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
     use p2poolv2_lib::test_utils::{
-        build_confirmed_test_chain, genesis_for_tests, setup_test_chain_store_handle,
+        TestShareBlockBuilder, build_confirmed_test_chain, confirm_test_block, genesis_for_tests,
+        setup_test_chain_store_handle,
     };
 
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
@@ -452,6 +467,103 @@ mod tests {
         let result = build_share_output(&chain_store_handle, &blocks[1].block_hash(), true, 0);
 
         assert!(matches!(result, Err(ApiError::NotFound(_))));
+    }
+
+    /// A share's payee list and root, in JSON, with and without `full`: the
+    /// hub reads uncles' lists this way.
+    #[tokio::test]
+    async fn test_share_lookup_by_hash_carries_payee_root_and_payees() {
+        let node_handle = NodeHandle::new_for_test();
+        let (state, _temp_dir) = build_test_state(node_handle).await;
+        let genesis = genesis_for_tests();
+        state
+            .chain_store_handle
+            .init_or_setup_genesis(genesis.clone())
+            .await
+            .unwrap();
+        let payees = vec![Payee {
+            script: bitcoin::ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                .unwrap(),
+            part: 1 << 31,
+        }];
+        let block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .time(1_700_000_001)
+            .payees(payees.clone())
+            .build();
+        confirm_test_block(&state.chain_store_handle, &block).await;
+        let expected_payees = serde_json::json!([{
+            "script": "00141111111111111111111111111111111111111111",
+            "part": 2147483648u32,
+        }]);
+
+        let header_only = share(
+            State(state.clone()),
+            Query(ShareLookupQuery {
+                hash: Some(block.block_hash().to_string()),
+                height: None,
+                full: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let full = share(
+            State(state),
+            Query(ShareLookupQuery {
+                hash: Some(block.block_hash().to_string()),
+                height: None,
+                full: Some(true),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let header_only = serde_json::to_value(&header_only[0]).unwrap();
+        assert_eq!(header_only["payee_root"], payee_root(&payees).to_string());
+        assert_eq!(header_only["payees"], expected_payees);
+        let full = serde_json::to_value(&full[0]).unwrap();
+        assert_eq!(full["payee_root"], payee_root(&payees).to_string());
+        assert_eq!(full["payees"], expected_payees);
+    }
+
+    /// The genesis share's list is empty, shown as `[]`.
+    #[tokio::test]
+    async fn test_share_lookup_shows_empty_payee_list() {
+        let node_handle = NodeHandle::new_for_test();
+        let (state, _temp_dir) = build_test_state(node_handle).await;
+        let genesis = genesis_for_tests();
+        state
+            .chain_store_handle
+            .init_or_setup_genesis(genesis.clone())
+            .await
+            .unwrap();
+
+        let query = Query(ShareLookupQuery {
+            hash: Some(genesis.block_hash().to_string()),
+            height: None,
+            full: None,
+        });
+        let output = share(State(state), query).await.unwrap().0;
+
+        let json = serde_json::to_value(&output[0]).unwrap();
+        assert_eq!(json["payees"], serde_json::json!([]));
+        assert_eq!(json["payee_root"], payee_root(&[]).to_string());
+    }
+
+    /// A pruned body has no list: `payees` is null, the root still shown.
+    #[tokio::test]
+    async fn test_share_lookup_of_pruned_share_has_null_payees() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
+        chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
+
+        let output =
+            build_share_output(&chain_store_handle, &blocks[1].block_hash(), false, 3).unwrap();
+
+        assert!(output.payees.is_none());
+        assert_eq!(output.payee_root, payee_root(&[]).to_string());
     }
 
     #[tokio::test]

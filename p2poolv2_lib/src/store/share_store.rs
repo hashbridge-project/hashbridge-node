@@ -4,6 +4,7 @@
 
 use super::block_tx_metadata::BlockMetadata;
 use super::{ColumnFamily, Store, writer::StoreError};
+use crate::shares::payee::{Payee, decode_payees, encode_payees};
 use crate::shares::share_block::{MerkleBranches, ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::store::block_tx_metadata::ChainMembership;
 use crate::store::block_tx_metadata::Status::{BlockValid, HeaderValid, Invalid, Pending};
@@ -22,9 +23,10 @@ impl Store {
     /// target, whose body would be deleted again; this also closes the race
     /// between a block passing the receiver's check and a prune committing.
     /// Stores the header in the Header CF, template merkle branches in
-    /// TemplateMerkleBranches CF, and the bitcoin coinbase in BitcoinCoinbase
-    /// CF, which marks the body stored (see `share_block_exists`). All writes
-    /// are done in a single atomic batch.
+    /// TemplateMerkleBranches CF, the payee list in PayeeLists CF, and the
+    /// bitcoin coinbase in BitcoinCoinbase CF, which marks the body stored
+    /// (see `share_block_exists`). All writes are done in a single atomic
+    /// batch, so a stored body always has its list.
     pub fn add_share_block(
         &self,
         share: &ShareBlock,
@@ -55,6 +57,7 @@ impl Store {
         self.add_template_merkle_branches(&blockhash, &branches, batch)?;
 
         self.add_bitcoin_coinbase(&blockhash, &share.bitcoin_coinbase, batch)?;
+        self.add_payee_list(&blockhash, &share.payees, batch)?;
 
         // Update block index for parent
         self.update_block_index(&share.header.prev_share_blockhash, &blockhash, batch)?;
@@ -163,6 +166,63 @@ impl Store {
         Ok(())
     }
 
+    /// Store the payee list a share block carries, keyed by the
+    /// consensus-serialized blockhash, encoded as the list's root preimage.
+    fn add_payee_list(
+        &self,
+        blockhash: &BlockHash,
+        payees: &[Payee],
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<(), StoreError> {
+        let column_family = self.db.cf_handle(&ColumnFamily::PayeeLists).unwrap();
+        let key = consensus::serialize(blockhash);
+        let mut value = Vec::new();
+        encode_payees(payees, &mut value)?;
+        batch.put_cf::<&[u8], Vec<u8>>(&column_family, &key, value);
+        Ok(())
+    }
+
+    /// Retrieve the payee list of a stored share block.
+    ///
+    /// Returns `None` when no list is stored: a header held without its
+    /// body, or a pruned body.
+    pub fn get_payee_list(&self, blockhash: &BlockHash) -> Result<Option<Vec<Payee>>, StoreError> {
+        let column_family = self.db.cf_handle(&ColumnFamily::PayeeLists).unwrap();
+        let key = consensus::serialize(blockhash);
+        match self.db.get_cf::<&[u8]>(&column_family, &key) {
+            Ok(Some(data)) => Ok(Some(decode_payees(&mut data.as_slice())?)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(StoreError::Database(error.to_string())),
+        }
+    }
+
+    /// Retrieve the payee lists of stored share blocks, in input order, with
+    /// one `multi_get_cf`.
+    ///
+    /// A block with no stored list is an error, never an empty list: the
+    /// PPLNS window reads lists only for blocks whose bodies it must have.
+    pub fn get_payee_lists(
+        &self,
+        blockhashes: &[BlockHash],
+    ) -> Result<Vec<Vec<Payee>>, StoreError> {
+        let column_family = self.db.cf_handle(&ColumnFamily::PayeeLists).unwrap();
+        let keys: Vec<_> = blockhashes
+            .iter()
+            .map(|blockhash| (&column_family, consensus::serialize(blockhash)))
+            .collect();
+        let results = self.db.multi_get_cf(keys);
+        let mut payee_lists = Vec::with_capacity(blockhashes.len());
+        for (blockhash, result) in blockhashes.iter().zip(results) {
+            let data = result
+                .map_err(|error| StoreError::Database(error.to_string()))?
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!("No payee list stored for {blockhash}"))
+                })?;
+            payee_lists.push(decode_payees(&mut data.as_slice())?);
+        }
+        Ok(payee_lists)
+    }
+
     /// Retrieve the bitcoin coinbase of a stored share block.
     ///
     /// Returns `None` when no coinbase is stored, which is the case for a
@@ -263,9 +323,9 @@ impl Store {
     }
 
     /// Get a share from the store by reconstructing it from the Header,
-    /// TemplateMerkleBranches and BitcoinCoinbase CFs.
+    /// TemplateMerkleBranches, BitcoinCoinbase and PayeeLists CFs.
     ///
-    /// Returns None if the header or bitcoin coinbase is missing.
+    /// Returns None if the header, bitcoin coinbase or payee list is missing.
     pub fn get_share(&self, blockhash: &BlockHash) -> Option<ShareBlock> {
         let header = match self.get_share_header(blockhash) {
             Ok(Some(header)) => header,
@@ -273,10 +333,12 @@ impl Store {
         };
         let bitcoin_coinbase = self.get_bitcoin_coinbase(blockhash).ok()??;
         let template_merkle_branches = self.get_template_merkle_branches(blockhash).ok()?;
+        let payees = self.get_payee_list(blockhash).ok()??;
         Some(ShareBlock {
             header,
             template_merkle_branches,
             bitcoin_coinbase,
+            payees,
         })
     }
 
@@ -1297,6 +1359,57 @@ mod tests {
 
     /// The bitcoin coinbase is not in the header, so it is stored beside the
     /// block and comes back with it.
+    #[test]
+    fn test_payee_list_round_trip() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+        let share = TestShareBlockBuilder::new()
+            .payees(vec![
+                Payee {
+                    script: bitcoin::ScriptBuf::from_hex(
+                        "00141111111111111111111111111111111111111111",
+                    )
+                    .unwrap(),
+                    part: 1 << 30,
+                },
+                Payee {
+                    script: bitcoin::ScriptBuf::from_hex(
+                        "51202222222222222222222222222222222222222222222222222222222222222222",
+                    )
+                    .unwrap(),
+                    part: 1 << 31,
+                },
+            ])
+            .build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&share, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let blockhash = share.block_hash();
+
+        assert_eq!(
+            store.get_payee_list(&blockhash).unwrap(),
+            Some(share.payees.clone())
+        );
+        assert_eq!(
+            store.get_payee_lists(&[blockhash]).unwrap(),
+            vec![share.payees.clone()]
+        );
+        assert_eq!(store.get_share(&blockhash), Some(share));
+    }
+
+    #[test]
+    fn test_get_payee_lists_errors_for_a_block_without_a_list() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+        let blockhash = bitcoin::BlockHash::from_byte_array([0x42; 32]);
+
+        assert_eq!(store.get_payee_list(&blockhash).unwrap(), None);
+        assert!(matches!(
+            store.get_payee_lists(&[blockhash]),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
     #[test]
     fn test_bitcoin_coinbase_round_trip() {
         let temp_dir = tempdir().unwrap();

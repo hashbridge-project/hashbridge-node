@@ -4,20 +4,22 @@
 
 //! Incremental PPLNS window cache for share chain payout computation.
 //!
-//! `PplnsWindow` caches confirmed share headers and their uncle data,
-//! allowing incremental updates (loading only newly confirmed headers)
-//! instead of re-reading the full window from RocksDB on every notify.
+//! `PplnsWindow` caches confirmed share headers, their payee lists and their
+//! uncle data, allowing incremental updates (loading only newly confirmed
+//! headers) instead of re-reading the full window from RocksDB on every
+//! notify.
 
-use super::address_keys::AddressKeys;
+use super::script_keys::ScriptKeys;
 #[cfg(test)]
 #[mockall_double::double]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
+use crate::shares::payee::{Payee, payee_weight};
 use crate::shares::share_block::ShareHeader;
-use bitcoin::Address;
 use bitcoin::BlockHash;
+use bitcoin::{Address, Script};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -130,12 +132,24 @@ struct ConfirmedEntry {
     blockhash: BlockHash,
     /// Confirmed chain height of this entry.
     height: u32,
-    /// Internal key mapping the miner address in AddressKeys.
+    /// Internal key of the share's fallback script, its miner address, in
+    /// ScriptKeys.
     internal_key: usize,
     /// Difficulty of the share
     difficulty: u128,
+    /// The share's payee list, read from the `PayeeLists` column family.
+    payees: Vec<PayeeEntry>,
     /// Uncle entries, if any, referenced by the share
     uncle_entries: Vec<UncleEntry>,
+}
+
+/// A payee of a cached share or uncle.
+#[derive(Clone)]
+struct PayeeEntry {
+    /// Internal key of the payee's script in ScriptKeys.
+    internal_key: usize,
+    /// The payee's part of the share, in units of 2^-32 of it.
+    part: u32,
 }
 
 /// Why accumulating the window stopped.
@@ -152,11 +166,98 @@ enum WindowStopReason {
 }
 
 /// A cached uncle entry with only the fields needed for payout.
+#[derive(Clone)]
 struct UncleEntry {
-    /// Internal key mapping the miner address in AddressKeys.
+    /// Internal key of the uncle's fallback script, its miner address, in
+    /// ScriptKeys.
     internal_key: usize,
     /// Base difficulty of the uncle share before weighting.
     difficulty: u128,
+    /// The uncle's payee list.
+    payees: Vec<PayeeEntry>,
+}
+
+/// What a PPLNS window pays (TDR 05 section 2), each script named by its
+/// address on the window's network.
+///
+/// The weights are what the ADR-004 split divides; the contributions and the
+/// fallbacks are what the dust fold and output cap need
+/// (`payout_distribution::append_window_distribution`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowWeights {
+    /// The weight of every script with a weight.
+    pub weights: HashMap<Address, u128>,
+    /// For each script paid as a payee, the weight it got through each
+    /// fallback script (`contrib[script][fallback]` in TDR 05).
+    pub contributions: HashMap<Address, HashMap<Address, u128>>,
+    /// The fallback script of every share and uncle in the window. These are
+    /// never folded.
+    pub fallbacks: HashSet<Address>,
+}
+
+#[cfg(test)]
+impl WindowWeights {
+    /// The weights of a window whose shares carry no payee lists: every
+    /// script is a fallback, so nothing folds.
+    pub(crate) fn without_lists(weights: HashMap<Address, u128>) -> Self {
+        Self {
+            fallbacks: weights.keys().cloned().collect(),
+            weights,
+            contributions: HashMap::new(),
+        }
+    }
+}
+
+/// Window weights by internal key, accumulated over a walk.
+struct KeyedWeights {
+    /// The weight of each key.
+    weights: Vec<u128>,
+    /// For each key paid as a payee, (fallback key, weight) pairs. A script
+    /// is usually paid through one or two fallbacks, so a short list beats a
+    /// map.
+    contributions: Vec<Vec<(usize, u128)>>,
+    /// Whether each key is the fallback of a share or uncle in the window.
+    is_fallback: Vec<bool>,
+}
+
+impl KeyedWeights {
+    fn new(key_count: usize) -> Self {
+        Self {
+            weights: vec![0; key_count],
+            contributions: vec![Vec::new(); key_count],
+            is_fallback: vec![false; key_count],
+        }
+    }
+
+    /// Split `weight` by a share's payee list: each payee gets
+    /// `payee_weight(weight, part)` and the fallback the rest (TDR 05
+    /// section 2). Sums saturate.
+    fn split(&mut self, weight: u128, fallback_key: usize, payees: &[PayeeEntry]) {
+        let mut fallback_weight = weight;
+        for payee in payees {
+            let weight_paid = payee_weight(weight, payee.part);
+            fallback_weight = fallback_weight.saturating_sub(weight_paid);
+            self.add(payee.internal_key, weight_paid);
+            self.add_contribution(payee.internal_key, fallback_key, weight_paid);
+        }
+        self.add(fallback_key, fallback_weight);
+        self.is_fallback[fallback_key] = true;
+    }
+
+    fn add(&mut self, key: usize, weight: u128) {
+        self.weights[key] = self.weights[key].saturating_add(weight);
+    }
+
+    fn add_contribution(&mut self, payee_key: usize, fallback_key: usize, weight: u128) {
+        let contributions = &mut self.contributions[payee_key];
+        match contributions
+            .iter_mut()
+            .find(|(key, _)| *key == fallback_key)
+        {
+            Some((_, total)) => *total = total.saturating_add(weight),
+            None => contributions.push((fallback_key, weight)),
+        }
+    }
 }
 
 /// Candidate headers collected while walking backward from the anchor to a
@@ -231,8 +332,8 @@ pub struct PplnsWindow {
     cached_tip_blockhash: Option<BlockHash>,
     /// The height of the highest confirmed share in the cache.
     cached_top_height: Option<u32>,
-    /// Address internal key mapping
-    address_keys: AddressKeys,
+    /// Script internal key mapping: fallback and payee scripts.
+    script_keys: ScriptKeys,
     /// Bitcoin network used for computing integer difficulty from Target.
     pub(crate) network: bitcoin::Network,
     /// Number of shares in the payout window. Defaults to
@@ -251,7 +352,7 @@ impl PplnsWindow {
             confirmed_entries: VecDeque::with_capacity(INITIAL_ENTRIES_CAPACITY),
             cached_tip_blockhash: None,
             cached_top_height: None,
-            address_keys: AddressKeys::default(),
+            script_keys: ScriptKeys::default(),
             network,
             max_window_shares: PPLNS_WINDOW_SHARES,
             maturity_skip: COINBASE_MATURITY,
@@ -297,8 +398,9 @@ impl PplnsWindow {
     ///
     /// The walk first skips the shares that are not yet mature for the paying
     /// share -- the share whose parent is `start_hash` -- and then pays the
-    /// next `max_window_shares` shares, each weighted by its difficulty;
-    /// bitcoin difficulty plays no part. A share at height `h` is mature for a
+    /// next `max_window_shares` shares, each weighted by its difficulty and
+    /// split by its payee list; bitcoin difficulty plays no part. A share at
+    /// height `h` is mature for a
     /// paying share at height `p` when `p - h >= maturity_skip`, or when
     /// `h < maturity_skip`: the first
     /// `maturity_skip` shares are always mature for payout, so a young chain
@@ -327,18 +429,18 @@ impl PplnsWindow {
         &mut self,
         start_hash: BlockHash,
         chain_store_handle: &ChainStoreHandle,
-    ) -> Result<HashMap<Address, u128>, WindowError> {
+    ) -> Result<WindowWeights, WindowError> {
         let (candidate_entries, confirmed_start_index) =
             self.resolve_start_hash(start_hash, chain_store_handle)?;
         let paying_height = self.paying_height(&candidate_entries, confirmed_start_index);
         let immature_share_count = self.immature_share_count(paying_height);
 
-        let mut difficulty_by_key = vec![0u128; self.address_keys.len()];
+        let mut keyed_weights = KeyedWeights::new(self.script_keys.len());
         let stop_reason = self.accumulate_window_difficulty(
             &candidate_entries,
             confirmed_start_index,
             immature_share_count,
-            &mut difficulty_by_key,
+            &mut keyed_weights,
         );
 
         if stop_reason == WindowStopReason::OutOfEntries && !self.reaches_chain_start() {
@@ -352,7 +454,7 @@ impl PplnsWindow {
             });
         }
 
-        Ok(self.collect_distribution(&difficulty_by_key))
+        self.collect_distribution(&keyed_weights)
     }
 
     /// Whether the oldest cached entry is the first block of the chain, so a
@@ -435,7 +537,8 @@ impl PplnsWindow {
     }
 
     /// Convert collected candidate headers into ConfirmedEntry values
-    /// by resolving their difficulty and uncle data from the store.
+    /// by resolving their difficulty, payee lists and uncle data from the
+    /// store.
     fn build_entries_from_headers(
         &mut self,
         candidate_headers: &[(BlockHash, ShareHeader)],
@@ -447,17 +550,24 @@ impl PplnsWindow {
             .collect();
         let uncle_lookup_table =
             self.build_uncle_entry_lookup_table(chain_store_handle, &all_uncle_hashes)?;
+        let blockhashes: Vec<BlockHash> = candidate_headers
+            .iter()
+            .map(|(blockhash, _)| *blockhash)
+            .collect();
+        let payee_lists = chain_store_handle.get_payee_lists(&blockhashes)?;
 
         let entries = candidate_headers
             .iter()
-            .map(|(blockhash, header)| {
+            .zip(payee_lists)
+            .map(|((blockhash, header), payees)| {
                 let difficulty = header.get_difficulty(self.network);
                 let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
                 self.build_confirmed_entry(
                     *blockhash,
                     0,
-                    header.miner_bitcoin_address.clone(),
+                    &header.miner_bitcoin_address.script_pubkey(),
                     difficulty,
+                    &payees,
                     uncle_entries,
                 )
             })
@@ -503,7 +613,7 @@ impl PplnsWindow {
 
     /// Walk the candidate entries and then the confirmed entries from the
     /// confirmed entry point, skip the first `immature_share_count`, and
-    /// accumulate difficulty per address for the next `max_window_shares`.
+    /// accumulate weight per script for the next `max_window_shares`.
     ///
     /// Returns the reason the walk stopped. `OutOfEntries` means the cache
     /// itself ran out, which is the one stop reason that is not a property of
@@ -514,7 +624,7 @@ impl PplnsWindow {
         candidate_entries: &[ConfirmedEntry],
         confirmed_start_index: usize,
         immature_share_count: usize,
-        difficulty_by_key: &mut [u128],
+        keyed_weights: &mut KeyedWeights,
     ) -> WindowStopReason {
         let mut consumed = 0;
         for entry in candidate_entries
@@ -524,7 +634,7 @@ impl PplnsWindow {
             .take(self.max_window_shares)
         {
             consumed += 1;
-            Self::add_entry_difficulty(entry, difficulty_by_key);
+            Self::add_entry_difficulty(entry, keyed_weights);
         }
 
         // Distinguish "counted a full window" from "the cache ran out": only
@@ -536,64 +646,127 @@ impl PplnsWindow {
         }
     }
 
-    /// Credit one share to the distribution: its miner gets the share's
-    /// scaled difficulty plus the nephew bonus for each uncle it includes,
-    /// and each uncle's miner gets the uncle weight.
-    fn add_entry_difficulty(entry: &ConfirmedEntry, difficulty_by_key: &mut [u128]) {
+    /// Credit one share to the distribution: the share's scaled difficulty
+    /// plus the nephew bonus for each uncle it includes is split by the
+    /// share's payee list, and each uncle's weight by the uncle's list.
+    fn add_entry_difficulty(entry: &ConfirmedEntry, keyed_weights: &mut KeyedWeights) {
         let mut nephew_bonus: u128 = 0;
         for uncle_entry in &entry.uncle_entries {
-            difficulty_by_key[uncle_entry.internal_key] = difficulty_by_key
-                [uncle_entry.internal_key]
-                .saturating_add(uncle_entry.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT));
+            keyed_weights.split(
+                uncle_entry.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT),
+                uncle_entry.internal_key,
+                &uncle_entry.payees,
+            );
             nephew_bonus = nephew_bonus
                 .saturating_add(uncle_entry.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
         }
 
-        difficulty_by_key[entry.internal_key] = difficulty_by_key[entry.internal_key]
-            .saturating_add(
-                entry
-                    .difficulty
-                    .saturating_mul(DIFFICULTY_SCALE)
-                    .saturating_add(nephew_bonus),
-            );
+        keyed_weights.split(
+            entry
+                .difficulty
+                .saturating_mul(DIFFICULTY_SCALE)
+                .saturating_add(nephew_bonus),
+            entry.internal_key,
+            &entry.payees,
+        );
     }
 
-    /// Free address-key slots no longer referenced by any cached entry.
+    /// Free script-key slots no longer referenced by any cached entry.
     ///
-    /// A miner address is retained while it appears as a share miner or an
-    /// uncle miner in any `confirmed_entries` slot (including the eviction
+    /// A script is retained while it is the fallback or a payee of a share
+    /// or an uncle in any `confirmed_entries` slot (including the eviction
     /// buffer past the window, since those entries stay cached).
     /// Once its last referencing entry leaves the cache -- via eviction or a
-    /// reorg -- the slot is freed so the `AddressKeys` interner stays bounded
-    /// and its linear `key_for` scan does not grow without bound. Runs after
-    /// eviction in `update`; replaces the stale-key cleanup that the removed
-    /// tip-anchored `get_distribution` performed inline.
+    /// reorg -- the slot is freed so the `ScriptKeys` interner stays bounded.
+    /// Runs after eviction in `update`; replaces the stale-key cleanup that
+    /// the removed tip-anchored `get_distribution` performed inline.
     fn prune_unreferenced_keys(&mut self) {
-        let mut referenced = vec![false; self.address_keys.len()];
+        let mut referenced = vec![false; self.script_keys.len()];
         for entry in &self.confirmed_entries {
             referenced[entry.internal_key] = true;
+            for payee in &entry.payees {
+                referenced[payee.internal_key] = true;
+            }
             for uncle_entry in &entry.uncle_entries {
                 referenced[uncle_entry.internal_key] = true;
+                for payee in &uncle_entry.payees {
+                    referenced[payee.internal_key] = true;
+                }
             }
         }
         for (index, is_referenced) in referenced.iter().enumerate() {
             if !is_referenced {
-                self.address_keys.remove(index);
+                self.script_keys.remove(index);
             }
         }
     }
 
-    /// Convert the Vec-based difficulty accumulation into a HashMap<Address, u128>.
-    fn collect_distribution(&self, difficulty_by_key: &[u128]) -> HashMap<Address, u128> {
-        let mut result = HashMap::with_capacity(difficulty_by_key.len());
-        for (index, difficulty) in difficulty_by_key.iter().enumerate() {
-            if *difficulty > 0
-                && let Some(address) = self.address_keys.value_for(index)
-            {
-                result.insert(address.clone(), *difficulty);
+    /// Name the keyed weights by address on the window's network.
+    ///
+    /// Every fallback script is a miner address's and every payee script is
+    /// standard, so each has an address; a script without one is an error
+    /// rather than a silently dropped output.
+    fn collect_distribution(
+        &self,
+        keyed_weights: &KeyedWeights,
+    ) -> Result<WindowWeights, WindowError> {
+        let key_count = keyed_weights.weights.len();
+        let payee_count = keyed_weights
+            .contributions
+            .iter()
+            .filter(|contributions| !contributions.is_empty())
+            .count();
+        let fallback_count = keyed_weights
+            .is_fallback
+            .iter()
+            .filter(|is_fallback| **is_fallback)
+            .count();
+        let mut window_weights = WindowWeights {
+            weights: HashMap::with_capacity(key_count),
+            contributions: HashMap::with_capacity(payee_count),
+            fallbacks: HashSet::with_capacity(fallback_count),
+        };
+        for index in 0..key_count {
+            let weight = keyed_weights.weights[index];
+            let contributions = &keyed_weights.contributions[index];
+            let is_fallback = keyed_weights.is_fallback[index];
+            if weight > 0 || !contributions.is_empty() || is_fallback {
+                let address = self.address_for_key(index)?;
+                if weight > 0 {
+                    window_weights.weights.insert(address.clone(), weight);
+                }
+                if !contributions.is_empty() {
+                    let mut by_fallback = HashMap::with_capacity(contributions.len());
+                    for (fallback_key, contribution) in contributions {
+                        by_fallback.insert(self.address_for_key(*fallback_key)?, *contribution);
+                    }
+                    window_weights
+                        .contributions
+                        .insert(address.clone(), by_fallback);
+                }
+                if is_fallback {
+                    window_weights.fallbacks.insert(address);
+                }
             }
         }
-        result
+        Ok(window_weights)
+    }
+
+    /// The address of the script interned at `key`, on the window's network.
+    fn address_for_key(&self, key: usize) -> Result<Address, WindowError> {
+        let script = self
+            .script_keys
+            .value_for(key)
+            .ok_or_else(|| WindowError::ReadFailure(format!("no script for key {key}").into()))?;
+        Address::from_script(script, self.network).map_err(|error| {
+            WindowError::ReadFailure(
+                format!(
+                    "window script {} has no address: {error}",
+                    script.to_hex_string()
+                )
+                .into(),
+            )
+        })
     }
 
     /// Update the cache from the chain store incrementally.
@@ -734,8 +907,12 @@ impl PplnsWindow {
 
     /// Load confirmed headers for a height range and add them to the cache.
     ///
-    /// Fetches headers from the chain store, resolves uncle data and builds
-    /// confirmed entries. New entries are prepended (newest at front).
+    /// Fetches headers and their payee lists from the chain store, resolves
+    /// uncle data and builds confirmed entries. New entries are prepended
+    /// (newest at front). A share or uncle whose list is not stored is an
+    /// error, never an empty list: a confirmed share's body, and its uncles',
+    /// are stored before it is confirmed, and pruning stops below the window
+    /// (`test_prune_target_is_below_every_list_the_window_reads`).
     fn load_range(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -752,22 +929,31 @@ impl PplnsWindow {
         let all_uncle_hashes = collect_unique_uncle_hashes(&confirmed_headers);
         let uncle_lookup_table =
             self.build_uncle_entry_lookup_table(chain_store_handle, &all_uncle_hashes)?;
+        let blockhashes: Vec<BlockHash> = confirmed_headers
+            .iter()
+            .map(|result| result.blockhash)
+            .collect();
+        let payee_lists = chain_store_handle.get_payee_lists(&blockhashes)?;
 
         // Headers arrive newest-to-oldest. Reverse to oldest-first so
         // the newest entry ends up at position 0 in the deque after push_front.
-        for ConfirmedHeaderResult {
-            height,
-            blockhash,
-            header,
-        } in confirmed_headers.into_iter().rev()
+        for (
+            ConfirmedHeaderResult {
+                height,
+                blockhash,
+                header,
+            },
+            payees,
+        ) in confirmed_headers.into_iter().zip(payee_lists).rev()
         {
             let difficulty = header.get_difficulty(self.network);
             let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
-                header.miner_bitcoin_address,
+                &header.miner_bitcoin_address.script_pubkey(),
                 difficulty,
+                &payees,
                 uncle_entries,
             );
             self.confirmed_entries.push_front(entry);
@@ -806,38 +992,62 @@ impl PplnsWindow {
         }
     }
 
-    /// Build a ConfirmedEntry, resolving the miner address to an internal key.
+    /// Build a ConfirmedEntry, resolving the fallback and payee scripts to
+    /// internal keys.
     fn build_confirmed_entry(
         &mut self,
         blockhash: BlockHash,
         height: u32,
-        miner_address: Address,
+        fallback: &Script,
         difficulty: u128,
+        payees: &[Payee],
         uncle_entries: Vec<UncleEntry>,
     ) -> ConfirmedEntry {
-        let internal_key = self.address_keys.key_for(miner_address);
+        let internal_key = self.script_keys.key_for(fallback);
+        let payees = self.build_payee_entries(payees);
 
         ConfirmedEntry {
             blockhash,
             height,
             difficulty,
+            payees,
             uncle_entries,
             internal_key,
         }
     }
 
-    /// Build an UncleEntry, resolving the miner address to an internal key.
-    fn build_uncle_entry(&mut self, miner_address: Address, difficulty: u128) -> UncleEntry {
-        let internal_key = self.address_keys.key_for(miner_address);
+    /// Build an UncleEntry, resolving the fallback and payee scripts to
+    /// internal keys.
+    fn build_uncle_entry(
+        &mut self,
+        fallback: &Script,
+        difficulty: u128,
+        payees: &[Payee],
+    ) -> UncleEntry {
+        let internal_key = self.script_keys.key_for(fallback);
+        let payees = self.build_payee_entries(payees);
         UncleEntry {
             internal_key,
             difficulty,
+            payees,
         }
+    }
+
+    /// Resolve a payee list's scripts to internal keys.
+    fn build_payee_entries(&mut self, payees: &[Payee]) -> Vec<PayeeEntry> {
+        payees
+            .iter()
+            .map(|payee| PayeeEntry {
+                internal_key: self.script_keys.key_for(&payee.script),
+                part: payee.part,
+            })
+            .collect()
     }
 
     /// Build uncle entries and return a hashmap of uncle block hash
     /// -> uncle entry.
-    /// The uncle headers are queried in a batch header query.
+    /// The uncle headers are queried in a batch header query, and the
+    /// payee lists of those found in a batch list query.
     fn build_uncle_entry_lookup_table(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
@@ -848,10 +1058,23 @@ impl PplnsWindow {
         }
 
         let uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
+        if uncle_headers.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let found_hashes: Vec<BlockHash> = uncle_headers
+            .iter()
+            .map(|(blockhash, _)| *blockhash)
+            .collect();
+        let payee_lists = chain_store_handle.get_payee_lists(&found_hashes)?;
+
         let mut uncle_lookup = HashMap::with_capacity(uncle_headers.len());
-        for (blockhash, header) in uncle_headers {
+        for ((blockhash, header), payees) in uncle_headers.into_iter().zip(payee_lists) {
             let difficulty = header.get_difficulty(self.network);
-            let uncle_entry = self.build_uncle_entry(header.miner_bitcoin_address, difficulty);
+            let uncle_entry = self.build_uncle_entry(
+                &header.miner_bitcoin_address.script_pubkey(),
+                difficulty,
+                &payees,
+            );
             uncle_lookup.insert(blockhash, uncle_entry);
         }
         Ok(uncle_lookup)
@@ -883,10 +1106,7 @@ fn resolve_uncle_entries(
     let mut entries = Vec::with_capacity(uncle_hashes.len());
     for uncle_hash in uncle_hashes {
         if let Some(uncle_entry) = uncle_lookup.get(uncle_hash) {
-            entries.push(UncleEntry {
-                difficulty: uncle_entry.difficulty,
-                internal_key: uncle_entry.internal_key,
-            });
+            entries.push(uncle_entry.clone());
         } else {
             tracing::warn!("Uncle header not found for {uncle_hash}, skipping");
         }
@@ -901,6 +1121,7 @@ impl PplnsWindow {
     /// Accepts confirmed shares and uncles as tuples of primitives,
     /// bypassing the chain store. Confirmed shares should be ordered
     /// newest-to-oldest. Uncle data is provided as (miner_address_string, difficulty).
+    /// The shares carry no payee lists.
     #[allow(clippy::type_complexity)] // benchmark-only shim: tuples mirror the store rows verbatim
     pub fn populate_for_benchmark(
         &mut self,
@@ -919,7 +1140,11 @@ impl PplnsWindow {
                     .parse::<bitcoin::Address<_>>()
                     .unwrap()
                     .assume_checked();
-                uncle_entries.push(self.build_uncle_entry(uncle_miner, uncle_difficulty));
+                uncle_entries.push(self.build_uncle_entry(
+                    &uncle_miner.script_pubkey(),
+                    uncle_difficulty,
+                    &[],
+                ));
             }
 
             let miner_address = miner_address_string
@@ -930,8 +1155,9 @@ impl PplnsWindow {
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
-                miner_address,
+                &miner_address.script_pubkey(),
                 difficulty,
+                &[],
                 uncle_entries,
             );
             self.confirmed_entries.push_back(entry);
@@ -964,27 +1190,32 @@ mockall::mock! {
             &mut self,
             start_hash: BlockHash,
             chain_store_handle: &ChainStoreHandle,
-        ) -> Result<HashMap<Address, u128>, WindowError>;
+        ) -> Result<WindowWeights, WindowError>;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounting::payout::payout_distribution::append_window_distribution;
     use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
+    use crate::shares::payee::{PARTS_PER_SHARE, PayeeLimits};
     use crate::shares::share_block::ShareHeader;
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
+    use crate::store::dag_store::MAX_UNCLES_DEPTH;
     use crate::test_utils::{
         PUBKEY_2G, PUBKEY_3G, PUBKEY_4G, PUBKEY_5G, PUBKEY_G, build_test_header,
         build_test_header_with_uncles,
     };
-    use bitcoin::Work;
     use bitcoin::hashes::Hash;
+    use bitcoin::{Amount, ScriptBuf, Work};
+    use serde::Deserialize;
 
     /// Network used for test difficulty calculations.
     const TEST_NETWORK: bitcoin::Network = bitcoin::Network::Signet;
 
-    /// Create a ConfirmedEntry from a ShareHeader with no uncles.
+    /// Create a ConfirmedEntry from a ShareHeader with no uncles and no
+    /// payee list.
     fn entry_from_header(
         window: &mut PplnsWindow,
         header: &ShareHeader,
@@ -993,8 +1224,9 @@ mod tests {
         window.build_confirmed_entry(
             header.block_hash(),
             height,
-            header.miner_bitcoin_address.clone(),
+            &header.miner_bitcoin_address.script_pubkey(),
             header.get_difficulty(TEST_NETWORK),
+            &[],
             Vec::new(),
         )
     }
@@ -1009,8 +1241,9 @@ mod tests {
         window.build_confirmed_entry(
             header.block_hash(),
             height,
-            header.miner_bitcoin_address.clone(),
+            &header.miner_bitcoin_address.script_pubkey(),
             header.get_difficulty(TEST_NETWORK),
+            &[],
             uncle_entries,
         )
     }
@@ -1018,8 +1251,9 @@ mod tests {
     /// Create an UncleEntry from a ShareHeader for test setup.
     fn uncle_entry_from_header(window: &mut PplnsWindow, header: &ShareHeader) -> UncleEntry {
         window.build_uncle_entry(
-            header.miner_bitcoin_address.clone(),
+            &header.miner_bitcoin_address.script_pubkey(),
             header.get_difficulty(TEST_NETWORK),
+            &[],
         )
     }
 
@@ -1083,6 +1317,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1112,6 +1348,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(initial_headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1138,6 +1376,9 @@ mod tests {
             .expect_get_confirmed_headers_in_range()
             .withf(|from, to| *from == 5 && *to == 6)
             .returning(move |_, _| Ok(new_headers.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -1167,6 +1408,9 @@ mod tests {
         mock1
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(batch1_clone.clone()));
+        mock1
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock1
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -1206,6 +1450,9 @@ mod tests {
             .expect_get_confirmed_headers_in_range()
             .withf(|from, to| *from == 3 && *to == 5)
             .returning(move |_, _| Ok(batch2_clone.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -1257,6 +1504,9 @@ mod tests {
             .withf(|from, to| *from == 6 && *to == 8)
             .returning(move |_, _| Ok(batch3_clone.clone()));
         mock3
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
+        mock3
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1282,6 +1532,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(2)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1308,6 +1560,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_a_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1331,6 +1585,9 @@ mod tests {
         mock2
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_b_clone.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -1383,13 +1640,14 @@ mod tests {
         window.confirmed_entries.push_back(entry_a);
 
         // Pad so the total exceeds the retained capacity (window cap + buffer).
-        let padding_address = header_a.miner_bitcoin_address.clone();
+        let padding_script = header_a.miner_bitcoin_address.script_pubkey();
         for index in 0..capacity {
             let entry = window.build_confirmed_entry(
                 BlockHash::all_zeros(),
                 index as u32 + 2,
-                padding_address.clone(),
+                &padding_script,
                 1u128,
+                &[],
                 Vec::new(),
             );
             window.confirmed_entries.push_back(entry);
@@ -1426,7 +1684,8 @@ mod tests {
                 header2.block_hash(),
                 &MockChainStoreHandle::default(),
             )
-            .expect("tip should be in window");
+            .expect("tip should be in window")
+            .weights;
 
         assert_eq!(result.len(), 2);
         assert_eq!(
@@ -1463,7 +1722,8 @@ mod tests {
                 header2.block_hash(),
                 &MockChainStoreHandle::default(),
             )
-            .expect("header2 should be in window");
+            .expect("header2 should be in window")
+            .weights;
         assert_eq!(result.len(), 2);
         assert_eq!(
             result[&header2.miner_bitcoin_address],
@@ -1481,7 +1741,8 @@ mod tests {
                 header1.block_hash(),
                 &MockChainStoreHandle::default(),
             )
-            .expect("header1 should be in window");
+            .expect("header1 should be in window")
+            .weights;
         assert_eq!(result.len(), 1);
         assert_eq!(
             result[&header1.miner_bitcoin_address],
@@ -1540,7 +1801,8 @@ mod tests {
                 nephew_header.block_hash(),
                 &MockChainStoreHandle::default(),
             )
-            .expect("nephew should be in window");
+            .expect("nephew should be in window")
+            .weights;
 
         // Uncle gets UNCLE_SCALED_WEIGHT (9) times its difficulty
         let expected_uncle_weight = uncle_difficulty * UNCLE_SCALED_WEIGHT;
@@ -1587,6 +1849,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1624,6 +1888,9 @@ mod tests {
         mock2
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(short_headers_clone.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -1695,6 +1962,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_a_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1759,6 +2028,9 @@ mod tests {
             .withf(|from, to| *from == 3 && *to == 4)
             .returning(move |_, _| Ok(new_fork_clone.clone()));
         mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
+        mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1790,6 +2062,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(2)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_a_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1802,7 +2076,8 @@ mod tests {
         // All 3 shares are by PUBKEY_G
         let dist = window
             .get_distribution_from_start_hash(tip_a, &MockChainStoreHandle::default())
-            .expect("tip should be in window");
+            .expect("tip should be in window")
+            .weights;
         assert_eq!(dist.len(), 1);
         assert_eq!(dist[miner_g], 3 * difficulty * DIFFICULTY_SCALE);
 
@@ -1842,6 +2117,9 @@ mod tests {
             .withf(|from, to| *from == 2 && *to == 2)
             .returning(move |_, _| Ok(fork_headers_clone.clone()));
         mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
+        mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1852,7 +2130,8 @@ mod tests {
         // Now: 2 shares by PUBKEY_G (heights 0-1) + 1 share by PUBKEY_2G (height 2)
         let dist = window
             .get_distribution_from_start_hash(fork_hash, &MockChainStoreHandle::default())
-            .expect("fork tip should be in window");
+            .expect("fork tip should be in window")
+            .weights;
         assert_eq!(dist.len(), 2);
         assert_eq!(
             dist[miner_g],
@@ -1879,6 +2158,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -1910,9 +2191,9 @@ mod tests {
         window.confirmed_entries.push_back(entry_b);
         window.confirmed_entries.push_back(entry_a);
 
-        assert_eq!(window.address_keys.len(), 2);
-        assert!(window.address_keys.value_for(miner_a_key).is_some());
-        assert!(window.address_keys.value_for(miner_b_key).is_some());
+        assert_eq!(window.script_keys.len(), 2);
+        assert!(window.script_keys.value_for(miner_a_key).is_some());
+        assert!(window.script_keys.value_for(miner_b_key).is_some());
 
         // Evict miner A's entry (oldest, at back)
         window.confirmed_entries.pop_back();
@@ -1921,11 +2202,11 @@ mod tests {
         window.prune_unreferenced_keys();
 
         assert!(
-            window.address_keys.value_for(miner_a_key).is_none(),
+            window.script_keys.value_for(miner_a_key).is_none(),
             "stale key for evicted miner should be removed"
         );
         assert!(
-            window.address_keys.value_for(miner_b_key).is_some(),
+            window.script_keys.value_for(miner_b_key).is_some(),
             "active miner key should be preserved"
         );
     }
@@ -1947,7 +2228,7 @@ mod tests {
         window.confirmed_entries.push_back(entry_b);
         window.confirmed_entries.push_back(entry_a);
 
-        assert_eq!(window.address_keys.len(), 3);
+        assert_eq!(window.script_keys.len(), 3);
 
         // Nothing has left the cache, so pruning keeps every key -- retention
         // depends only on whether an entry references the key, not on whether
@@ -1955,15 +2236,15 @@ mod tests {
         window.prune_unreferenced_keys();
 
         assert!(
-            window.address_keys.value_for(0).is_some(),
+            window.script_keys.value_for(0).is_some(),
             "cached miner key should be preserved"
         );
         assert!(
-            window.address_keys.value_for(1).is_some(),
+            window.script_keys.value_for(1).is_some(),
             "cached miner key should be preserved"
         );
         assert!(
-            window.address_keys.value_for(2).is_some(),
+            window.script_keys.value_for(2).is_some(),
             "cached miner key should be preserved"
         );
     }
@@ -1984,14 +2265,14 @@ mod tests {
         window.confirmed_entries.push_back(entry_b);
         window.confirmed_entries.push_back(entry_a);
 
-        assert_eq!(window.address_keys.len(), 2);
+        assert_eq!(window.script_keys.len(), 2);
 
         // Evict miner A, then trigger cleanup
         window.confirmed_entries.pop_back();
         window.prune_unreferenced_keys();
 
         assert!(
-            window.address_keys.value_for(miner_a_key).is_none(),
+            window.script_keys.value_for(miner_a_key).is_none(),
             "stale key should be removed after cleanup"
         );
 
@@ -2007,13 +2288,13 @@ mod tests {
             "new miner should reuse the freed key slot"
         );
         assert_eq!(
-            window.address_keys.value_for(miner_c_key),
-            Some(&header_c.miner_bitcoin_address),
-            "freed slot should now hold the new miner address"
+            window.script_keys.value_for(miner_c_key),
+            Some(&header_c.miner_bitcoin_address.script_pubkey()),
+            "freed slot should now hold the new miner script"
         );
         // Total slots should still be 2, not grown to 3
         assert_eq!(
-            window.address_keys.len(),
+            window.script_keys.len(),
             2,
             "address keys should not grow when freed slots are available"
         );
@@ -2050,7 +2331,7 @@ mod tests {
         window.prune_unreferenced_keys();
 
         assert!(
-            window.address_keys.value_for(uncle_miner_key).is_some(),
+            window.script_keys.value_for(uncle_miner_key).is_some(),
             "uncle miner key referenced by a cached nephew should be preserved"
         );
     }
@@ -2074,6 +2355,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -2086,7 +2369,8 @@ mod tests {
 
         let distribution = window
             .get_distribution_from_start_hash(tip_hash, &MockChainStoreHandle::default())
-            .expect("tip should be in window");
+            .expect("tip should be in window")
+            .weights;
         assert!(
             !distribution.contains_key(&evicted_only_miner),
             "miner present only in evicted entries should not be paid"
@@ -2098,12 +2382,14 @@ mod tests {
 
         // The interner slot for the evicted-only miner must be freed; the
         // active miner's slot must survive.
+        let evicted_only_script = evicted_only_miner.script_pubkey();
+        let active_script = active_miner.script_pubkey();
         let mut freed_evicted_miner = true;
         let mut kept_active_miner = false;
-        for index in 0..window.address_keys.len() {
-            match window.address_keys.value_for(index) {
-                Some(address) if *address == evicted_only_miner => freed_evicted_miner = false,
-                Some(address) if *address == active_miner => kept_active_miner = true,
+        for index in 0..window.script_keys.len() {
+            match window.script_keys.value_for(index) {
+                Some(script) if *script == evicted_only_script => freed_evicted_miner = false,
+                Some(script) if *script == active_script => kept_active_miner = true,
                 _ => {}
             }
         }
@@ -2133,6 +2419,8 @@ mod tests {
             .returning(move |_| Ok(metadata_at_height(top_height)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_a_clone.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -2166,6 +2454,9 @@ mod tests {
         mock2
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers_b_clone.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock2
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
@@ -2258,6 +2549,9 @@ mod tests {
         mock_store
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
+        mock_store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
 
         assert_eq!(
             share_c.prev_share_blockhash,
@@ -2345,11 +2639,15 @@ mod tests {
         mock1
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(to_parent.clone()));
+        mock1
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         window.update(&mock1).unwrap();
 
         let before = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .expect("parent is in the window at the tip");
+            .expect("parent is in the window at the tip")
+            .weights;
 
         // Update 2: tip = sibling (height 4). Simple extension -> loads
         // sibling, evicts the oldest (a) -> cache [sibling, parent, c, b].
@@ -2374,11 +2672,15 @@ mod tests {
         mock2
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(to_sibling.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         window.update(&mock2).unwrap();
 
         let after = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .expect("parent is still in the window after the sibling promotion");
+            .expect("parent is still in the window after the sibling promotion")
+            .weights;
 
         assert_eq!(
             before, after,
@@ -2439,11 +2741,15 @@ mod tests {
         mock1
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(to_parent.clone()));
+        mock1
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         window.update(&mock1).unwrap();
 
         let before = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .expect("the anchor has a full window of cached entries below it");
+            .expect("the anchor has a full window of cached entries below it")
+            .weights;
 
         // Tip = sibling (height 4). Cache becomes [sibling, parent, c, b]:
         // the anchor is now one entry behind the tip and `a` has been evicted.
@@ -2467,11 +2773,15 @@ mod tests {
         mock2
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(to_sibling.clone()));
+        mock2
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         window.update(&mock2).unwrap();
 
         let after = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .expect("the anchor still has a full window of cached entries below it");
+            .expect("the anchor still has a full window of cached entries below it")
+            .weights;
 
         assert_eq!(
             before, after,
@@ -2526,12 +2836,16 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(cached.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, MAX_SHARES);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         // parent, c and b: the last three shares, one miner each; `a` is
         // outside the window.
@@ -2581,12 +2895,16 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(cached.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, MAX_SHARES);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(parent_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 4);
         assert!(distribution.contains_key(&a.miner_bitcoin_address));
@@ -2644,6 +2962,8 @@ mod tests {
             .returning(|_| Ok(metadata_at_height(4)));
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(all_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         window.update(&mock).unwrap();
 
         // Cache is capped at MAX_SHARES + 1, so it holds [sibling, parent, c, b]
@@ -2681,12 +3001,16 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 2);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(tip_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 2);
         assert!(distribution.contains_key(&height_three_miner));
@@ -2718,6 +3042,9 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 2);
         window.update(&store).unwrap();
         let mut candidate_store = MockChainStoreHandle::default();
@@ -2728,10 +3055,14 @@ mod tests {
         candidate_store
             .expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
+        candidate_store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
 
         let distribution = window
             .get_distribution_from_start_hash(candidate_hash, &candidate_store)
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 2);
         assert!(distribution.contains_key(&height_three_miner));
@@ -2758,6 +3089,9 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 2);
         window.update(&store).unwrap();
 
@@ -2786,12 +3120,16 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 10);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(tip_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 2);
     }
@@ -2814,12 +3152,16 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 10);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(tip_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 3);
         assert!(!distribution.contains_key(&height_three_miner));
@@ -2845,15 +3187,478 @@ mod tests {
         store
             .expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 3, 10);
         window.update(&store).unwrap();
 
         let distribution = window
             .get_distribution_from_start_hash(tip_hash, &MockChainStoreHandle::default())
-            .unwrap();
+            .unwrap()
+            .weights;
 
         assert_eq!(distribution.len(), 3);
         assert!(!distribution.contains_key(&height_four_miner));
         assert!(!distribution.contains_key(&height_three_miner));
+    }
+
+    /// A P2WPKH script whose program is twenty `byte`s.
+    fn payee_script(byte: u8) -> ScriptBuf {
+        let mut bytes = vec![0x00, 0x14];
+        bytes.extend([byte; 20]);
+        ScriptBuf::from_bytes(bytes)
+    }
+
+    fn address_of(script: &ScriptBuf) -> Address {
+        Address::from_script(script, TEST_NETWORK).unwrap()
+    }
+
+    //* Body pruning deletes lists with bodies, below the prune target, which
+    //* trails the confirmed tip by `PRUNE_DEPTH + PRUNE_INTERVAL`. The window
+    //* reads lists only when it loads entries: the cache, at most
+    //* `cache_capacity` below the confirmed tip, the uncles of those entries,
+    //* at most `MAX_UNCLES_DEPTH` deeper, and candidates above the tip. So
+    //* every list the window can reach is above the prune target.
+    #[test]
+    fn test_prune_target_is_below_every_list_the_window_reads() {
+        let window = PplnsWindow::new(TEST_NETWORK);
+        let deepest_list_read = window.cache_capacity() + MAX_UNCLES_DEPTH as usize;
+        assert!(deepest_list_read < PRUNE_DEPTH + PRUNE_INTERVAL);
+    }
+
+    //* A share at height 1 with an uncle, over a share at height 0. The
+    //* nephew's weight 10 * d + d_uncle is split by the nephew's list, the
+    //* uncle's 9 * d_uncle by the uncle's, and the share at height 0, with
+    //* no list, pays its miner all of its weight.
+    #[test]
+    fn test_window_splits_share_and_uncle_weights_by_their_lists() {
+        let genesis = BlockHash::all_zeros().to_string();
+        let uncle = build_test_header(&genesis, PUBKEY_3G, 2);
+        let uncle_hash = uncle.block_hash();
+        let base = build_test_header(&genesis, PUBKEY_G, 2);
+        let nephew = build_test_header_with_uncles(
+            &base.block_hash().to_string(),
+            PUBKEY_2G,
+            3,
+            vec![uncle_hash],
+        );
+        let nephew_hash = nephew.block_hash();
+        let nephew_payee = payee_script(0x11);
+        let uncle_payee = payee_script(0x22);
+        let lists = HashMap::from([
+            (
+                nephew_hash,
+                vec![Payee {
+                    script: nephew_payee.clone(),
+                    part: 1 << 31,
+                }],
+            ),
+            (
+                uncle_hash,
+                vec![Payee {
+                    script: uncle_payee.clone(),
+                    part: 1 << 30,
+                }],
+            ),
+            (base.block_hash(), Vec::new()),
+        ]);
+        let headers = vec![
+            ConfirmedHeaderResult {
+                height: 1,
+                blockhash: nephew_hash,
+                header: nephew.clone(),
+            },
+            ConfirmedHeaderResult {
+                height: 0,
+                blockhash: base.block_hash(),
+                header: base.clone(),
+            },
+        ];
+        let uncle_clone = uncle.clone();
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_chain_tip()
+            .returning(move || Ok(nephew_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(1)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(headers.clone()));
+        store
+            .expect_get_share_headers()
+            .returning(move |_| Ok(vec![(uncle_hash, uncle_clone.clone())]));
+        store
+            .expect_get_payee_lists()
+            .returning(move |blockhashes| {
+                Ok(blockhashes
+                    .iter()
+                    .map(|blockhash| lists[blockhash].clone())
+                    .collect())
+            });
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, 10);
+        window.update(&store).unwrap();
+
+        let result = window
+            .get_distribution_from_start_hash(nephew_hash, &MockChainStoreHandle::default())
+            .unwrap();
+
+        let uncle_difficulty = uncle.get_difficulty(TEST_NETWORK);
+        let uncle_weight = uncle_difficulty * UNCLE_SCALED_WEIGHT;
+        let nephew_weight = nephew.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE
+            + uncle_difficulty * NEPHEW_SCALED_BONUS;
+        let base_weight = base.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE;
+        let nephew_payee_weight = nephew_weight / 2;
+        let uncle_payee_weight = uncle_weight / 4;
+        assert_eq!(result.weights.len(), 5);
+        assert_eq!(
+            result.weights[&address_of(&nephew_payee)],
+            nephew_payee_weight
+        );
+        assert_eq!(
+            result.weights[&nephew.miner_bitcoin_address],
+            nephew_weight - nephew_payee_weight
+        );
+        assert_eq!(
+            result.weights[&address_of(&uncle_payee)],
+            uncle_payee_weight
+        );
+        assert_eq!(
+            result.weights[&uncle.miner_bitcoin_address],
+            uncle_weight - uncle_payee_weight
+        );
+        assert_eq!(result.weights[&base.miner_bitcoin_address], base_weight);
+        assert_eq!(
+            result.contributions[&address_of(&nephew_payee)],
+            HashMap::from([(nephew.miner_bitcoin_address.clone(), nephew_payee_weight)])
+        );
+        assert_eq!(
+            result.contributions[&address_of(&uncle_payee)],
+            HashMap::from([(uncle.miner_bitcoin_address.clone(), uncle_payee_weight)])
+        );
+        assert_eq!(
+            result.fallbacks,
+            HashSet::from([
+                nephew.miner_bitcoin_address.clone(),
+                uncle.miner_bitcoin_address.clone(),
+                base.miner_bitcoin_address.clone(),
+            ])
+        );
+    }
+
+    /// A list taking the whole share leaves its fallback no weight, but the
+    /// fallback is still one, so it never folds.
+    #[test]
+    fn test_list_taking_the_whole_share_keeps_its_fallback_a_fallback() {
+        let header = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        let payee = payee_script(0x11);
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, 10);
+        let entry = window.build_confirmed_entry(
+            header.block_hash(),
+            0,
+            &header.miner_bitcoin_address.script_pubkey(),
+            header.get_difficulty(TEST_NETWORK),
+            &[Payee {
+                script: payee.clone(),
+                part: u32::MAX,
+            }],
+            Vec::new(),
+        );
+        window.confirmed_entries.push_back(entry);
+
+        let result = window
+            .get_distribution_from_start_hash(header.block_hash(), &MockChainStoreHandle::default())
+            .unwrap();
+
+        let weight = header.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE;
+        let payee_part = weight * u128::from(u32::MAX) / u128::from(PARTS_PER_SHARE);
+        assert_eq!(result.weights[&address_of(&payee)], payee_part);
+        assert_eq!(
+            result.weights.get(&header.miner_bitcoin_address).copied(),
+            Some(weight - payee_part).filter(|weight| *weight > 0)
+        );
+        assert!(result.fallbacks.contains(&header.miner_bitcoin_address));
+    }
+
+    /// A list the store does not hold is an error, never an empty list.
+    #[test]
+    fn test_update_errors_when_a_payee_list_is_missing() {
+        let (headers, tip_hash) = build_test_chain(2, &[PUBKEY_G]);
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(tip_hash));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(1)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(headers.clone()));
+        store.expect_get_payee_lists().returning(|_| {
+            Err(crate::store::writer::StoreError::NotFound(
+                "no payee list".into(),
+            ))
+        });
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+
+        let error = window.update(&store).unwrap_err();
+
+        assert!(error.to_string().contains("no payee list"), "{error}");
+    }
+
+    /// The interner keeps a payee script while a cached entry lists it.
+    #[test]
+    fn test_prune_preserves_payee_keys_of_cached_entries() {
+        let header = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        let payee = payee_script(0x11);
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        let entry = window.build_confirmed_entry(
+            header.block_hash(),
+            0,
+            &header.miner_bitcoin_address.script_pubkey(),
+            header.get_difficulty(TEST_NETWORK),
+            &[Payee {
+                script: payee.clone(),
+                part: 1,
+            }],
+            Vec::new(),
+        );
+        let payee_key = entry.payees[0].internal_key;
+        window.confirmed_entries.push_back(entry);
+
+        window.prune_unreferenced_keys();
+
+        assert_eq!(window.script_keys.value_for(payee_key), Some(&payee));
+    }
+
+    //* A reorg replaces the share at height 2, whose list paid one script,
+    //* with a share whose list pays another. The window pays the new list
+    //* and nothing of the old one.
+    #[test]
+    fn test_reorg_replaces_the_payee_lists_of_reorged_shares() {
+        let (headers_a, tip_a) = build_test_chain(3, &[PUBKEY_G]);
+        let old_payee = payee_script(0x11);
+        let new_payee = payee_script(0x22);
+        let old_payee_clone = old_payee.clone();
+        let mut store = MockChainStoreHandle::default();
+        let headers_a_clone = headers_a.clone();
+        store.expect_get_chain_tip().returning(move || Ok(tip_a));
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(headers_a_clone.clone()));
+        store
+            .expect_get_payee_lists()
+            .returning(move |blockhashes| {
+                Ok(blockhashes
+                    .iter()
+                    .map(|blockhash| {
+                        if *blockhash == tip_a {
+                            vec![Payee {
+                                script: old_payee_clone.clone(),
+                                part: 1 << 31,
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect())
+            });
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        window.update(&store).unwrap();
+        let before = window
+            .get_distribution_from_start_hash(tip_a, &MockChainStoreHandle::default())
+            .unwrap();
+        assert!(before.weights.contains_key(&address_of(&old_payee)));
+
+        let preserved_hash_at_1 = headers_a[1].blockhash;
+        let fork_header = build_test_header(&preserved_hash_at_1.to_string(), PUBKEY_2G, 2);
+        let fork_hash = fork_header.block_hash();
+        let fork_headers = vec![ConfirmedHeaderResult {
+            height: 2,
+            blockhash: fork_hash,
+            header: fork_header.clone(),
+        }];
+        let new_payee_clone = new_payee.clone();
+        let mut store2 = MockChainStoreHandle::default();
+        store2
+            .expect_get_chain_tip()
+            .returning(move || Ok(fork_hash));
+        store2
+            .expect_get_block_metadata()
+            .returning(|_| Ok(metadata_at_height(2)));
+        store2
+            .expect_get_confirmed_at_height()
+            .returning(move |height| match height {
+                2 => Ok(fork_hash),
+                1 => Ok(preserved_hash_at_1),
+                _ => Err(crate::store::writer::StoreError::NotFound(
+                    "not needed".into(),
+                )),
+            });
+        store2
+            .expect_get_confirmed_headers_in_range()
+            .withf(|from, to| *from == 2 && *to == 2)
+            .returning(move |_, _| Ok(fork_headers.clone()));
+        store2
+            .expect_get_payee_lists()
+            .withf(move |blockhashes| *blockhashes == [fork_hash])
+            .returning(move |_| {
+                Ok(vec![vec![Payee {
+                    script: new_payee_clone.clone(),
+                    part: 1 << 31,
+                }]])
+            });
+        window.update(&store2).unwrap();
+
+        let after = window
+            .get_distribution_from_start_hash(fork_hash, &MockChainStoreHandle::default())
+            .unwrap();
+
+        assert!(!after.weights.contains_key(&address_of(&old_payee)));
+        let fork_weight = fork_header.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE;
+        assert_eq!(after.weights[&address_of(&new_payee)], fork_weight / 2);
+        assert_eq!(
+            after.weights[&fork_header.miner_bitcoin_address],
+            fork_weight - fork_weight / 2
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct VectorUncle {
+        script: ScriptBuf,
+        difficulty: String,
+        #[serde(default)]
+        payees: Vec<Payee>,
+    }
+
+    #[derive(Deserialize)]
+    struct VectorShare {
+        script: ScriptBuf,
+        difficulty: String,
+        #[serde(default)]
+        payees: Vec<Payee>,
+        #[serde(default)]
+        uncles: Vec<VectorUncle>,
+    }
+
+    #[derive(Deserialize)]
+    struct VectorLimits {
+        max_payees: usize,
+        max_outputs: usize,
+        dust_sats: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct VectorInput {
+        chain: String,
+        limits: VectorLimits,
+        total_sats: u64,
+        window: Vec<VectorShare>,
+    }
+
+    #[derive(Deserialize)]
+    struct VectorOutput {
+        script: ScriptBuf,
+        value: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct VectorOutputs {
+        outputs: Vec<VectorOutput>,
+    }
+
+    #[derive(Deserialize)]
+    struct WindowVector {
+        input: VectorInput,
+        output: VectorOutputs,
+    }
+
+    #[derive(Deserialize)]
+    struct Vectors {
+        windows: Vec<WindowVector>,
+    }
+
+    //* Every window in the TDR 05 vectors
+    //* (`p2poolv2_tests/test_data/payee_lists`): the cache holds the vector's
+    //* window, newest first and ending at height 0, with no maturity skip,
+    //* and the outputs are the window's distribution after the fold, with
+    //* the vector's limits and no cuts. No store is read: the anchor is the
+    //* newest cached entry.
+    #[test]
+    fn test_payee_list_window_vectors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../p2poolv2_tests/test_data/payee_lists/vectors.json");
+        let vectors: Vectors =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(vectors.windows.len(), 40);
+
+        for (index, vector) in vectors.windows.iter().enumerate() {
+            let input = &vector.input;
+            let network = match input.chain.as_str() {
+                "mainnet" => bitcoin::Network::Bitcoin,
+                "signet" => bitcoin::Network::Signet,
+                "testnet4" => bitcoin::Network::Testnet4,
+                "regtest" => bitcoin::Network::Regtest,
+                other => panic!("window {index}: unknown chain {other}"),
+            };
+            let share_count = input.window.len();
+            let mut window = PplnsWindow::new_with_window_sizes(network, 0, share_count);
+            for (position, share) in input.window.iter().enumerate() {
+                let uncle_entries = share
+                    .uncles
+                    .iter()
+                    .map(|uncle| {
+                        window.build_uncle_entry(
+                            &uncle.script,
+                            uncle.difficulty.parse().unwrap(),
+                            &uncle.payees,
+                        )
+                    })
+                    .collect();
+                let entry = window.build_confirmed_entry(
+                    BlockHash::from_byte_array([position as u8 + 1; 32]),
+                    (share_count - 1 - position) as u32,
+                    &share.script,
+                    share.difficulty.parse().unwrap(),
+                    &share.payees,
+                    uncle_entries,
+                );
+                window.confirmed_entries.push_back(entry);
+            }
+            let limits = PayeeLimits {
+                max_payees: input.limits.max_payees,
+                max_outputs: input.limits.max_outputs,
+                dust_sats: input.limits.dust_sats,
+            };
+
+            let window_weights = window
+                .get_distribution_from_start_hash(
+                    BlockHash::from_byte_array([1; 32]),
+                    &MockChainStoreHandle::default(),
+                )
+                .unwrap_or_else(|error| panic!("window {index}: {error}"));
+            let mut outputs = Vec::new();
+            append_window_distribution(
+                &window_weights,
+                Amount::from_sat(input.total_sats),
+                &limits,
+                &mut outputs,
+            )
+            .unwrap_or_else(|error| panic!("window {index}: {error}"));
+
+            let paid: Vec<(ScriptBuf, u64)> = outputs
+                .iter()
+                .map(|output| (output.address.script_pubkey(), output.amount.to_sat()))
+                .collect();
+            let expected: Vec<(ScriptBuf, u64)> = vector
+                .output
+                .outputs
+                .iter()
+                .map(|output| (output.script.clone(), output.value))
+                .collect();
+            assert_eq!(paid, expected, "window {index}");
+        }
     }
 }

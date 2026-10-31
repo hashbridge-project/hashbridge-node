@@ -226,11 +226,13 @@ async fn send_work<W: AsyncWrite + Unpin>(
     let root: [u8; 32] = signature[ROOT_TAG.len()..]
         .try_into()
         .expect("SetRoot checked the root is 32 bytes");
+    // Hubs send no payee list until step 4 of TDR 05 (SetRoot carries one).
     let notify = build_notify_with_signature(
         &prepared,
         Some(&session.payout),
         Some(signature),
         Some(&root),
+        &[],
         &ctx.tracker,
     )
     .map_err(|error| LinkError::Refused(format!("building work: {}", error.message)))?;
@@ -351,8 +353,7 @@ async fn submit(
     let mut share = false;
     match &job.share_commitment {
         Some(commitment) if bitcoin::Target::from_compact(commitment.bits).is_met_by(hash) => {
-            match CoinbaseProof::from_coinbase(&validation.coinbase, commitment.share_witness_root)
-            {
+            match CoinbaseProof::from_coinbase(&validation.coinbase, commitment.payee_root) {
                 Ok(coinbase_proof) => {
                     let emission = Emission {
                         header: validation.header,
@@ -361,6 +362,7 @@ async fn submit(
                         template_merkle_branches: job.template_merkle_branches.clone(),
                         bitcoin_coinbase: validation.coinbase.clone(),
                         coinbase_proof,
+                        payees: job.payees.clone(),
                     };
                     if ctx.emissions_tx.send(emission).await.is_ok() {
                         share = true;

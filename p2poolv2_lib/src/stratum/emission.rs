@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::shares::coinbase_proof::CoinbaseProof;
+use crate::shares::payee::Payee;
 use crate::shares::share_commitment::ShareCommitment;
 use crate::stratum::work::block_template::BlockTemplate;
 use bitcoin::Transaction;
@@ -28,6 +29,9 @@ pub struct Emission {
     /// Midstate proof of the commitment in the bitcoin coinbase, built where
     /// the full coinbase is still in hand, at submission.
     pub coinbase_proof: CoinbaseProof,
+    /// The job's payee list, whose root the commitment commits; the share
+    /// block's body carries it.
+    pub payees: Vec<Payee>,
 }
 
 pub type EmissionSender = mpsc::Sender<Emission>;

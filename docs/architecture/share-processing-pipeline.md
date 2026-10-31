@@ -237,9 +237,10 @@ coinbase. The PPLNS window, `append_proportional_distribution` and
 `validate_bitcoin_payout` use it, and `ShareCommitment::hash()` digests it, so
 the proof of work binds it.
 
-`ShareCommitment::hash()` also digests `share_witness_root`. Shares carry no
-transactions of their own, so the root is always `empty_share_witness_root()`
-(all zeros, the BIP141 root of a lone coinbase leaf).
+A share may also pay a list of scripts directly (TDR 05): its body's
+`payees`, each with a part of the share in units of 2^-32, the address
+getting the rest. `ShareCommitment::hash()` digests the list's `payee_root`,
+so the proof of work binds the list too (see `payout-distribution.md`).
 
 ### OrganiseWorker (`node/organise_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
@@ -567,9 +568,9 @@ witness commitment, whose pattern it does not match. The zero-padding output
 makes everything before the commitment output a whole number of SHA256 blocks.
 
 `ShareHeader.coinbase_proof` (`shares/coinbase_proof.rs`) carries the SHA256
-midstate of that prefix, its length, and `share_witness_root`. A verifier:
+midstate of that prefix, its length, and `payee_root`. A verifier:
 
-1. rebuilds the commitment from the header fields and `share_witness_root`;
+1. rebuilds the commitment from the header fields and `payee_root`;
 2. resumes SHA256 from the midstate over the commitment output and locktime,
    and hashes again, giving the coinbase txid;
 3. folds the coinbase merkle branch, giving the bitcoin merkle root, and
@@ -590,8 +591,9 @@ The block body is not in the block hash, so it is checked against the header
 before it is stored. `validate_body_matches_header` runs at the admission gate
 and again in both validation paths, reading only the block itself:
 
-1. the proof's `share_witness_root` is `empty_share_witness_root()`, since
-   shares carry no transactions;
+1. the payee list keeps the list rules (`check_payees`: at most 256
+   standard scripts, sorted and unique, positive parts summing to at most a
+   share) and has the proof's `payee_root`;
 2. the bitcoin coinbase has the txid the proof gives
    (`CoinbaseProof::coinbase_txid_for`) and no witness, which a txid does not
    cover.

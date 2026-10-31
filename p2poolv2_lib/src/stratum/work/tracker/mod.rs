@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::block_template::BlockTemplate;
+use crate::shares::payee::Payee;
 use crate::shares::share_commitment::ShareCommitment;
 use bitcoin::BlockHash;
 use dashmap::DashMap;
@@ -43,6 +44,9 @@ pub struct JobDetails {
     pub coinbase2: String,
     pub generation_timestamp: u64,
     pub share_commitment: Option<ShareCommitment>,
+    /// The payee list whose root the commitment commits (TDR 05): the body
+    /// of a share mined on this job carries it.
+    pub payees: Vec<Payee>,
     /// Nanosecond timestamp embedded in the coinbase scriptSig for this job.
     pub coinbase_nsecs: u64,
     /// Merkle branches for the template transactions (excluding coinbase).
@@ -82,6 +86,7 @@ impl JobTracker {
         coinbase1: String,
         coinbase2: String,
         share_commitment: Option<ShareCommitment>,
+        payees: Vec<Payee>,
         coinbase_nsecs: u64,
         template_merkle_branches: Vec<bitcoin::TxMerkleNode>,
         job_id: JobId,
@@ -97,6 +102,7 @@ impl JobTracker {
                     .unwrap_or_default()
                     .as_secs(),
                 share_commitment,
+                payees,
                 coinbase_nsecs,
                 template_merkle_branches,
             },
@@ -263,6 +269,7 @@ mod tests {
             "cb1".to_string(),
             "cb2".to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -289,6 +296,7 @@ mod tests {
             "cb1".to_string(),
             "cb2".to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             JobId(1),
@@ -335,6 +343,7 @@ mod tests {
             "old_cb1".to_string(),
             "old_cb2".to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             old_job_id,
@@ -356,6 +365,7 @@ mod tests {
             "new_cb1".to_string(),
             "new_cb2".to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             new_job_id,
@@ -382,6 +392,7 @@ mod tests {
             "actor_cb1".to_string(),
             "actor_cb2".to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             JobId(3),
@@ -412,6 +423,7 @@ mod tests {
             "cb1".to_string(),
             "cb2".to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,

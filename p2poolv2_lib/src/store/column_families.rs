@@ -16,6 +16,7 @@ pub enum ColumnFamily {
     Header,
     TemplateMerkleBranches,
     BitcoinCoinbase,
+    PayeeLists,
     FoundBlocks,
 }
 
@@ -33,6 +34,7 @@ impl ColumnFamily {
             ColumnFamily::Header => "header",
             ColumnFamily::TemplateMerkleBranches => "template_merkle_branches",
             ColumnFamily::BitcoinCoinbase => "bitcoin_coinbase",
+            ColumnFamily::PayeeLists => "payee_lists",
             ColumnFamily::FoundBlocks => "found_blocks",
         }
     }

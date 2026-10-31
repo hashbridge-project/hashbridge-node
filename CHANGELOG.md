@@ -12,14 +12,31 @@ wire. Share hashes, every network's genesis hash and the protocol string
 change with the header, so nodes on either side of it cannot exchange shares,
 and a store written before it holds another chain: start from a new one.
 
+### Added
+
+- Payee lists (HashBridge TDR 05). A share block's body ends with a list of
+  up to 256 standard scripts (P2PKH, P2SH, P2WPKH, P2WSH, P2TR), sorted and
+  unique, each with a positive part of the share in units of 2^-32, the parts
+  summing to at most a whole share; `miner_bitcoin_address` gets the rest.
+  The header's coinbase proof and the share commitment carry the list's
+  `payee_root` (SHA256d of its encoding) in the slot the share witness root
+  held, and the admission check rejects a body whose list breaks a rule or
+  has another root. The list is stored in a new `payee_lists` column family
+  (created when an existing store opens) and pruned with the body. The PPLNS
+  window splits each share's and uncle's weight by its list, and the
+  coinbase then folds payees that are never a fallback, below the dust limit
+  (10,000 sats on mainnet, 546 elsewhere) or beyond 500 outputs, into the
+  fallbacks they came through. Every producer passes an empty list for now.
+  `/share` and `/shares` report each share's `payee_root` and `payees`, and
+  the CLI `share` its `payee_root` (and `payees` with `--full`). The genesis
+  share commits the empty list, so every genesis hash changes again.
+
 ### Changed
 
 - A share block is its header, its bitcoin coinbase and that coinbase's
   merkle branch. It no longer carries a transaction list, so the P2P
   `ShareBlock` message drops it. Share block JSON with a `transactions` key
   still loads, and the key is ignored.
-- Every share commits the empty share witness root (all zeros, the value
-  every share already carried), and block validation rejects any other.
 - A stored bitcoin coinbase now marks a stored block body.
 - Opening a store drops the column families of the transaction layer
   (`block_txids`, `txids_blocks`, `bitcoin_txids`, `inputs`, `outputs`, `tx`,

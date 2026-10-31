@@ -784,7 +784,7 @@ mod tests {
     /// - Each non-genesis block's bits match the ASERT-calculated target
     /// - Each non-genesis block's bitcoin header hash meets the share target
     #[test]
-    #[ignore = "re-record share_blocks.json from the lab after the step 2 format change"]
+    #[ignore = "re-record share_blocks.json from the lab after the TDR 05 format change"]
     fn test_share_sync_fixture_chain_validity() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

@@ -191,12 +191,15 @@ impl Store {
         Ok(bodies)
     }
 
-    /// Delete a block's bitcoin coinbase. The merkle branch is kept, since a
-    /// header is served with it, so the coinbase's absence is what marks the
-    /// body pruned.
+    /// Delete a block's bitcoin coinbase and payee list. The merkle branch is
+    /// kept, since a header is served with it, so the coinbase's absence is
+    /// what marks the body pruned.
     fn delete_block_body_keys(&self, blockhash: &BlockHash, batch: &mut rocksdb::WriteBatch) {
+        let key = consensus::serialize(blockhash);
         let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
-        batch.delete_cf(&bitcoin_coinbase_cf, consensus::serialize(blockhash));
+        batch.delete_cf(&bitcoin_coinbase_cf, &key);
+        let payee_lists_cf = self.db.cf_handle(&ColumnFamily::PayeeLists).unwrap();
+        batch.delete_cf(&payee_lists_cf, &key);
     }
 }
 
@@ -414,6 +417,21 @@ mod tests {
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
 
         assert!(store.get_bitcoin_coinbase(&pruned_hash).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_prune_deletes_payee_list_with_the_body() {
+        let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
+        let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
+        let store = chain_store_handle.store_handle().store();
+        let pruned_hash = blocks[2].block_hash();
+        let kept_hash = blocks[3].block_hash();
+        assert!(store.get_payee_list(&pruned_hash).unwrap().is_some());
+
+        chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
+
+        assert!(store.get_payee_list(&pruned_hash).unwrap().is_none());
+        assert!(store.get_payee_list(&kept_hash).unwrap().is_some());
     }
 
     #[tokio::test]

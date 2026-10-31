@@ -10,6 +10,7 @@
 
 use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_INTERVAL;
 use crate::accounting::payout::simple_pplns::SimplePplnsShare;
+use crate::shares::payee::Payee;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::{BlockValidSearch, ShareDag, UncleInfo};
@@ -182,6 +183,17 @@ impl ChainStoreHandle {
             .next()
             .map(|(_, header)| header)
             .ok_or(StoreError::NotFound(share_hash.to_string()))
+    }
+
+    /// Get the payee lists of stored share blocks, in input order.
+    ///
+    /// A block without a stored list is a `NotFound` error, never an empty
+    /// list.
+    pub fn get_payee_lists(
+        &self,
+        blockhashes: &[BlockHash],
+    ) -> Result<Vec<Vec<Payee>>, StoreError> {
+        self.store_handle.store().get_payee_lists(blockhashes)
     }
 
     /// Get headers for a locator.
@@ -953,6 +965,7 @@ mockall::mock! {
         pub fn get_shares_at_height(&self, height: u32) -> Result<HashMap<BlockHash, ShareBlock>, StoreError>;
         pub fn get_share_headers(&self, share_hashes: &[BlockHash]) -> Result<Vec<(BlockHash, ShareHeader)>, StoreError>;
         pub fn get_share_header(&self, share_hash: &BlockHash) -> Result<ShareHeader, StoreError>;
+        pub fn get_payee_lists(&self, blockhashes: &[BlockHash]) -> Result<Vec<Vec<Payee>>, StoreError>;
         pub fn get_found_blocks(&self) -> Result<Vec<FoundBlock>, StoreError>;
         pub fn get_headers_for_locator(&self, block_hashes: &[BlockHash], stop_block_hash: &BlockHash, limit: usize) -> Result<Vec<ShareHeader>, StoreError>;
         pub fn get_blockhashes_for_locator(&self, locator: &[BlockHash], stop_block_hash: &BlockHash, max_blockhashes: usize) -> Result<Vec<BlockHash>, StoreError>;

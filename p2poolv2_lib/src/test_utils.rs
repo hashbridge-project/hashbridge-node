@@ -20,13 +20,13 @@ use crate::pool_difficulty::PoolDifficulty;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::shares::coinbase_proof::CoinbaseProof;
 #[cfg(any(test, feature = "test-utils"))]
+use crate::shares::payee::{Payee, payee_root};
+#[cfg(any(test, feature = "test-utils"))]
 use crate::shares::share_block::{ShareBlock, ShareHeader, empty_bitcoin_coinbase};
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::hashes::Hash;
 #[cfg(any(test, feature = "test-utils"))]
-use bitcoin::{
-    Address, Block, BlockHash, CompactTarget, CompressedPublicKey, WitnessMerkleNode, block::Header,
-};
+use bitcoin::{Address, Block, BlockHash, CompactTarget, CompressedPublicKey, block::Header};
 #[cfg(any(test, feature = "test-utils"))]
 use std::str::FromStr;
 
@@ -37,7 +37,7 @@ use crate::accounting::OutputPair;
 use crate::pool_difficulty::MockPoolDifficulty;
 #[cfg(test)]
 use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
-use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
+use crate::shares::share_commitment::ShareCommitment;
 #[cfg(test)]
 use crate::shares::witness_commitment::WitnessCommitment;
 #[cfg(test)]
@@ -369,7 +369,7 @@ pub fn create_test_commitment() -> ShareCommitment {
         .unwrap(),
         uncles: vec![],
         miner_bitcoin_address: btcaddress,
-        share_witness_root: empty_share_witness_root(),
+        payee_root: payee_root(&[]),
         // Use signet-easy target so test bitcoin headers can meet pool difficulty.
         // In production, calculate_target_clamped ensures pool target is never
         // harder than bitcoin difficulty.
@@ -520,7 +520,7 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         prev_share_blockhash: BlockHash::all_zeros(),
         uncles: vec![],
         miner_bitcoin_address: miner_bitcoin_address.clone(),
-        share_witness_root: empty_share_witness_root(),
+        payee_root: payee_root(&[]),
         bits: CompactTarget::from_consensus(0x1b4188f5),
         time: 1700000000u32,
         donation_address: None,
@@ -551,9 +551,8 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         Some(&[0u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE]),
     )
     .expect("Failed to build bitcoin coinbase for test");
-    let coinbase_proof =
-        CoinbaseProof::from_coinbase(&bitcoin_coinbase, empty_share_witness_root())
-            .expect("Failed to build coinbase proof for test");
+    let coinbase_proof = CoinbaseProof::from_coinbase(&bitcoin_coinbase, payee_root(&[]))
+        .expect("Failed to build coinbase proof for test");
 
     let mut bitcoin_transactions = Vec::with_capacity(template_transactions.len() + 1);
     bitcoin_transactions.push(bitcoin_coinbase.clone());
@@ -599,6 +598,7 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         header: share_header,
         template_merkle_branches,
         bitcoin_coinbase,
+        payees: Vec::new(),
     }
 }
 
@@ -613,7 +613,7 @@ pub struct TestShareBlockBuilder {
     nonce: Option<u32>,
     bits: Option<CompactTarget>,
     time: Option<u32>,
-    share_witness_root: Option<WitnessMerkleNode>,
+    payees: Vec<Payee>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -662,11 +662,11 @@ impl TestShareBlockBuilder {
         self
     }
 
-    /// Commit `share_witness_root` instead of the empty root, for tests of
-    /// the rule that every share commits the empty root. The coinbase proof
-    /// carries it too, so the proof still verifies.
-    pub fn share_witness_root(mut self, share_witness_root: WitnessMerkleNode) -> Self {
-        self.share_witness_root = Some(share_witness_root);
+    /// Carry `payees` in the body and commit their root, in the commitment
+    /// and the coinbase proof, so the proof verifies. The list is not
+    /// checked, so tests of the list rules can build any list.
+    pub fn payees(mut self, payees: Vec<Payee>) -> Self {
+        self.payees = payees;
         self
     }
 
@@ -689,7 +689,7 @@ impl TestShareBlockBuilder {
                 .as_str(),
             self.uncles,
             &btcaddress,
-            self.share_witness_root,
+            self.payees,
             self.work,
             self.nonce,
             self.bits,
@@ -729,6 +729,7 @@ pub fn empty_share_block_from_header(header: ShareHeader) -> ShareBlock {
         header,
         template_merkle_branches: vec![],
         bitcoin_coinbase: empty_bitcoin_coinbase(),
+        payees: Vec::new(),
     }
 }
 
@@ -741,6 +742,7 @@ pub fn valid_share_block_from_fixture() -> ShareBlock {
         header,
         template_merkle_branches: vec![],
         bitcoin_coinbase: empty_bitcoin_coinbase(),
+        payees: Vec::new(),
     }
 }
 
@@ -756,7 +758,7 @@ fn test_share_block(
     prev_share_blockhash: &str,
     uncles: Vec<BlockHash>,
     btcaddress: &Address,
-    share_witness_root: Option<WitnessMerkleNode>,
+    payees: Vec<Payee>,
     work: Option<u32>,
     nonce: Option<u32>,
     bits: Option<CompactTarget>,
@@ -767,7 +769,7 @@ fn test_share_block(
     ));
     let share_time = time.unwrap_or(1700000000u32);
     let prev_blockhash = BlockHash::from_str(prev_share_blockhash).unwrap();
-    let share_witness_root = share_witness_root.unwrap_or_else(empty_share_witness_root);
+    let committed_root = payee_root(&payees);
 
     let (bitcoin_header, coinbase_proof, bitcoin_coinbase) = match bitcoin_block {
         // A caller-supplied bitcoin block has no share commitment in its
@@ -789,7 +791,7 @@ fn test_share_block(
                 prev_share_blockhash: prev_blockhash,
                 uncles: uncles.clone(),
                 miner_bitcoin_address: btcaddress.clone(),
-                share_witness_root,
+                payee_root: committed_root,
                 bits: share_bits,
                 time: share_time,
                 donation_address: None,
@@ -814,9 +816,8 @@ fn test_share_block(
                 None,
             )
             .expect("Failed to build bitcoin coinbase for test");
-            let coinbase_proof =
-                CoinbaseProof::from_coinbase(&bitcoin_coinbase, share_witness_root)
-                    .expect("Failed to build coinbase proof for test");
+            let coinbase_proof = CoinbaseProof::from_coinbase(&bitcoin_coinbase, committed_root)
+                .expect("Failed to build coinbase proof for test");
 
             let template_merkle_root = bitcoin::merkle_tree::calculate_root(
                 [bitcoin_coinbase.clone()]
@@ -861,6 +862,7 @@ fn test_share_block(
         header,
         template_merkle_branches: vec![],
         bitcoin_coinbase,
+        payees,
     }
 }
 

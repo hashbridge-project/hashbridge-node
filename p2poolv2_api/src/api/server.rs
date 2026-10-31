@@ -716,6 +716,7 @@ mod tests {
             "".to_string(),
             coinbase2_hex,
             None,
+            Vec::new(),
             p2poolv2_lib::test_utils::TEST_COINBASE_NSECS,
             vec![],
             job_id,

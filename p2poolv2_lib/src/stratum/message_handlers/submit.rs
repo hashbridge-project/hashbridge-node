@@ -181,7 +181,7 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
                     // chain. Hashrate and vardiff accounting still run below.
                     match CoinbaseProof::from_coinbase(
                         &validation_result.coinbase,
-                        commitment.share_witness_root,
+                        commitment.payee_root,
                     ) {
                         Ok(coinbase_proof) => {
                             stratum_context
@@ -193,6 +193,7 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
                                     template_merkle_branches: job.template_merkle_branches.clone(),
                                     bitcoin_coinbase: validation_result.coinbase.clone(),
                                     coinbase_proof,
+                                    payees: job.payees.clone(),
                                 })
                                 .await
                                 .map_err(|e| {
@@ -369,6 +370,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             merkle_branches,
             job_id,
@@ -451,6 +453,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -532,6 +535,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -624,6 +628,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -1032,7 +1037,7 @@ mod handle_submit_tests {
         let share = emissions_rx.try_recv().unwrap();
         let expected_proof = CoinbaseProof::from_coinbase(
             &share.bitcoin_coinbase,
-            share.share_commitment.share_witness_root,
+            share.share_commitment.payee_root,
         )
         .unwrap();
         assert_eq!(share.coinbase_proof, expected_proof);
@@ -1122,6 +1127,7 @@ mod handle_submit_tests {
             "cb1".to_string(),
             "cb2".to_string(),
             Some(create_test_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             tracker_handle.get_next_job_id(),
@@ -1220,6 +1226,7 @@ mod handle_submit_tests {
             "deadbeef".to_string(),
             "cafebabe".to_string(),
             None,
+            Vec::new(),
             0,
             vec![],
             job_id,
@@ -1302,6 +1309,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -1380,6 +1388,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -1547,6 +1556,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_hard_pool_difficulty_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             merkle_branches,
             job_id,
@@ -1631,6 +1641,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             Some(create_hard_pool_difficulty_commitment()),
+            Vec::new(),
             TEST_COINBASE_NSECS,
             merkle_branches,
             job_id,
@@ -1718,6 +1729,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,
@@ -1801,6 +1813,7 @@ mod handle_submit_tests {
             notify.params.coinbase1.to_string(),
             notify.params.coinbase2.to_string(),
             None,
+            Vec::new(),
             TEST_COINBASE_NSECS,
             vec![],
             job_id,

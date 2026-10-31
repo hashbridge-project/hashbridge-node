@@ -6,6 +6,7 @@ pub mod short_ids;
 
 use crate::shares::coinbase_proof::{CoinbaseProof, MAX_COINBASE_MERKLE_BRANCH_LENGTH};
 use crate::shares::genesis;
+use crate::shares::payee::{Payee, decode_payees, encode_payees};
 use crate::shares::share_commitment::ShareCommitment;
 use crate::sim_overrides;
 use bitcoin::consensus::encode::Error::ParseFailed;
@@ -337,7 +338,8 @@ impl Decodable for ShareHeader {
 /// Captures a block on the share chain.
 ///
 /// This captures the share chain header, the bitcoin coinbase and its merkle
-/// branch. A share carries no transactions of its own.
+/// branch, and the share's payee list. A share carries no transactions of its
+/// own.
 ///
 /// Deserializing ignores keys it does not know, so JSON written while shares
 /// still carried a `transactions` list loads, with the list dropped.
@@ -361,6 +363,15 @@ pub struct ShareBlock {
     /// different coinbase is a bad copy rather than another block.
     #[serde(default = "empty_bitcoin_coinbase")]
     pub bitcoin_coinbase: Transaction,
+    /// The scripts this share pays directly, each with its part of the share
+    /// (TDR 05); the header's `miner_bitcoin_address` gets the rest.
+    ///
+    /// Not part of the block hash either. The header's coinbase proof carries
+    /// the list's `payee_root`, which the commitment digests, and the
+    /// admission gate checks the list has that root before the block is
+    /// stored.
+    #[serde(default)]
+    pub payees: Vec<Payee>,
 }
 
 /// The bitcoin coinbase of a block written before `ShareBlock` carried one:
@@ -464,12 +475,13 @@ impl ShareBlock {
             header,
             template_merkle_branches: vec![],
             bitcoin_coinbase,
+            payees: Vec::new(),
         })
     }
 }
 
 /// Encode ShareBlock using rust-bitcoin Encodable support: the header, the
-/// coinbase merkle branch and the bitcoin coinbase.
+/// coinbase merkle branch, the bitcoin coinbase and the payee list.
 impl Encodable for ShareBlock {
     fn consensus_encode<W: bitcoin::io::Write + ?Sized>(
         &self,
@@ -483,6 +495,7 @@ impl Encodable for ShareBlock {
             len += node.consensus_encode(w)?;
         }
         len += self.bitcoin_coinbase.consensus_encode(w)?;
+        len += encode_payees(&self.payees, w)?;
         Ok(len)
     }
 }
@@ -503,10 +516,12 @@ impl Decodable for ShareBlock {
             template_merkle_branches.push(TxMerkleNode::consensus_decode(r)?);
         }
         let bitcoin_coinbase = Transaction::consensus_decode(r)?;
+        let payees = decode_payees(r)?;
         Ok(ShareBlock {
             header,
             template_merkle_branches,
             bitcoin_coinbase,
+            payees,
         })
     }
 }
@@ -559,7 +574,8 @@ mod tests {
     use crate::accounting::payout::sharechain_pplns::pplns_window::{
         COINBASE_MATURITY, PPLNS_WINDOW_SHARES,
     };
-    use crate::shares::share_commitment::{ShareCommitment, empty_share_witness_root};
+    use crate::shares::payee::payee_root;
+    use crate::shares::share_commitment::ShareCommitment;
     use crate::stratum::work::coinbase::{
         build_bitcoin_coinbase_transaction, parse_bitcoin_coinbase_fields,
     };
@@ -610,7 +626,7 @@ mod tests {
         let share = ShareBlock::build_genesis_for_network(bitcoin::Network::Signet).unwrap();
         assert_eq!(
             share.block_hash().to_string(),
-            "cfba327914931a844fb8a14167c54277492d597be9e17160d989d13ca5323d90"
+            "e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703"
         );
     }
 
@@ -648,7 +664,7 @@ mod tests {
         let btcaddress = Address::p2wpkh(&pubkey, bitcoin::Network::Signet);
 
         let commitment = ShareCommitment {
-            share_witness_root: empty_share_witness_root(),
+            payee_root: payee_root(&[]),
             prev_share_blockhash: BlockHash::from_str(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb4",
             )
@@ -700,17 +716,59 @@ mod tests {
         assert_eq!(decoded, original);
     }
 
-    /// The encoding is the header, the merkle branch and the bitcoin coinbase,
-    /// with nothing between them.
+    /// The encoding is the header, the merkle branch, the bitcoin coinbase
+    /// and the payee list, with nothing between them.
     #[test]
-    fn test_share_block_encoding_is_header_branch_and_coinbase() {
-        let block = TestShareBlockBuilder::new().build();
+    fn test_share_block_encoding_is_header_branch_coinbase_and_payees() {
+        let block = TestShareBlockBuilder::new()
+            .payees(vec![Payee {
+                script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                    .unwrap(),
+                part: 7,
+            }])
+            .build();
 
         let mut expected = serialize(&block.header);
         expected.extend(serialize(&block.template_merkle_branches));
         expected.extend(serialize(&block.bitcoin_coinbase));
+        encode_payees(&block.payees, &mut expected).unwrap();
 
         assert_eq!(serialize(&block), expected);
+    }
+
+    #[test]
+    fn test_share_block_with_payees_round_trips() {
+        let original = TestShareBlockBuilder::new()
+            .payees(vec![
+                Payee {
+                    script: ScriptBuf::from_hex("00141111111111111111111111111111111111111111")
+                        .unwrap(),
+                    part: 1 << 30,
+                },
+                Payee {
+                    script: ScriptBuf::from_hex(
+                        "51202222222222222222222222222222222222222222222222222222222222222222",
+                    )
+                    .unwrap(),
+                    part: 1 << 31,
+                },
+            ])
+            .build();
+
+        let decoded: ShareBlock = deserialize(&serialize(&original)).unwrap();
+        assert_eq!(decoded, original);
+
+        let from_json: ShareBlock =
+            serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap();
+        assert_eq!(from_json, original);
+    }
+
+    /// The genesis share pays no list, and its proof commits the empty list.
+    #[test]
+    fn test_genesis_commits_the_empty_payee_list() {
+        let share = ShareBlock::build_genesis_for_network(bitcoin::Network::Signet).unwrap();
+        assert!(share.payees.is_empty());
+        assert_eq!(share.header.coinbase_proof.payee_root, payee_root(&[]));
     }
 
     /// JSON written while shares carried a `transactions` list still loads,
@@ -787,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "re-record share_blocks.json from the lab after the step 2 format change"]
+    #[ignore = "re-record share_blocks.json from the lab after the TDR 05 format change"]
     fn test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

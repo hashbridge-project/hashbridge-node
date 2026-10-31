@@ -5,12 +5,13 @@
 //! Share chain PPLNS payout distribution implementation.
 //!
 //! Walks the confirmed share chain, applies uncle weighting (9/10 for uncles,
-//! 1/10 bonus for nephews), and distributes payouts proportionally by
-//! weighted difficulty.
+//! 1/10 bonus for nephews), splits each share's weight by its payee list, and
+//! distributes payouts proportionally by weight, with the dust fold and
+//! output cap (TDR 05).
 
 use crate::accounting::OutputPair;
 use crate::accounting::payout::payout_distribution::{
-    PayoutDistribution, append_proportional_distribution,
+    PayoutDistribution, append_window_distribution,
 };
 use crate::accounting::payout::sharechain_pplns::pplns_window::PplnsWindow;
 #[cfg(test)]
@@ -18,6 +19,7 @@ use crate::accounting::payout::sharechain_pplns::pplns_window::PplnsWindow;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
+use crate::shares::payee::PayeeLimits;
 use bitcoin::{Address, Amount, BlockHash};
 use std::error::Error;
 use std::sync::{Arc, RwLock};
@@ -101,12 +103,12 @@ impl PayoutDistribution for Payout {
             .into());
         }
 
-        let address_difficulty_map =
-            window.get_distribution_from_start_hash(anchor, chain_store_handle)?;
+        let window_weights = window.get_distribution_from_start_hash(anchor, chain_store_handle)?;
 
-        append_proportional_distribution(
-            &address_difficulty_map,
+        append_window_distribution(
+            &window_weights,
             remaining_total_amount,
+            &PayeeLimits::for_network(window.network()),
             distribution,
         )?;
 
@@ -194,6 +196,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -244,6 +248,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -315,6 +321,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -371,6 +379,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(move |_| Ok(uncle_headers.clone()));
 
@@ -453,6 +463,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(move |_| Ok(uncle_headers.clone()));
 
@@ -530,6 +542,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -600,6 +614,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(|_| Ok(Vec::new()));
 
@@ -677,6 +693,8 @@ mod tests {
         });
         mock.expect_get_confirmed_headers_in_range()
             .returning(move |_, _| Ok(confirmed_headers.clone()));
+        mock.expect_get_payee_lists()
+            .returning(|blockhashes| Ok(vec![Vec::new(); blockhashes.len()]));
         mock.expect_get_share_headers()
             .returning(move |_| Ok(uncle_headers.clone()));
 
