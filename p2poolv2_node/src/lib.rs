@@ -19,7 +19,7 @@ use p2poolv2_lib::accounting::payout::sharechain_pplns;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
 use p2poolv2_lib::hub_ipc;
-use p2poolv2_lib::hub_ipc::server::HubIpcContext;
+use p2poolv2_lib::hub_ipc::server::{ChainSyncGate, HubIpcContext};
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::pool_difficulty::PoolDifficulty;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
@@ -293,6 +293,13 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             error!("Failed to create the bitcoind client for the hub link: {e}");
             ExitCode::FAILURE
         })?;
+        if !hub_ipc.wait_for_chain_sync {
+            info!("Hub IPC does not wait for share chain sync: hubs get work at once");
+        }
+        let chain_store_for_hub_ipc = chain_store_handle.clone();
+        let chain_sync = ChainSyncGate::new(hub_ipc.wait_for_chain_sync, move || {
+            chain_store_for_hub_ipc.is_current()
+        });
         let ctx = HubIpcContext {
             token: hub_ipc.token,
             network: stratum_config.network,
@@ -302,6 +309,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             template_rx: template_rx.clone(),
             emissions_tx: emissions_tx.clone(),
             bitcoindrpc_client,
+            chain_sync,
         };
         let exit_sender_hub_ipc = exit_sender.clone();
         tokio::spawn(async move {

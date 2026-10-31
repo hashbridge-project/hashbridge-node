@@ -133,6 +133,10 @@ p2poolv2_cli --help
    keeping the listen address on the host or a private network, and give
    `[stratum] pool_signature` exactly 36 bytes: a hub's jobs carry
    `"HBR1" || root` in its place.
+.. The node sends hubs no work until its share chain is current (its tip
+   at most five minutes old), so a node joining a federation does not mine
+   on a stale tip. On the first node of a new federation, which never
+   becomes current on its own, set `[hub_ipc] wait_for_chain_sync = false`.
 . Run P2Poolv2 `p2poolv2 config.toml`
 . Point your hub at the `[hub_ipc]` address with the same token. Miners
   connect to the hub, not to the node: the node runs no stratum server.

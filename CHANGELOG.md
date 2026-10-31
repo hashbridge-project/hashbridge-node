@@ -33,6 +33,9 @@ and a store written before it holds another chain: start from a new one.
   `/share` and `/shares` report each share's `payee_root` and `payees`, and
   the CLI `share` its `payee_root` (and `payees` with `--full`). The genesis
   share commits the empty list, so every genesis hash changes again.
+- `[hub_ipc] wait_for_chain_sync` (default `true`): hubs connect at once but
+  get no work until the share chain is first current; set it `false` on a
+  new federation's first node.
 
 ### Changed
 
@@ -91,6 +94,8 @@ and a store written before it holds another chain: start from a new one.
   `shares_rejected_total`, `best_share`, `best_share_ever`,
   `pool_difficulty`, `last_update_seconds` and the `user_*` and `worker_*`
   series; the stats files under `logging.stats_dir` are no longer written.
+  The Grafana users and workers dashboards go with them, and the node
+  dashboards keep only their uptime and P2P health panels.
   The config keys `[stratum] hostname`, `port`, `start_difficulty`,
   `minimum_difficulty`, `maximum_difficulty`, `solo_address`,
   `bootstrap_address`, `ignore_difficulty`, `max_connections`,

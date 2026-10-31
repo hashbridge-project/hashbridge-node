@@ -22,13 +22,19 @@ use futures::stream::FuturesUnordered;
 use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 /// How long a new connection has to send `Hello`.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a link holding work back looks at the share chain again, besides
+/// on every template refresh.
+const SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a share sent to the share chain waits for its verdict before its
 /// `SubmitResult` says it was not accepted.
@@ -49,6 +55,45 @@ pub struct HubIpcContext {
     pub emissions_tx: EmissionSender,
     #[cfg_attr(feature = "sim", allow(dead_code))]
     pub bitcoindrpc_client: BitcoindRpcClient,
+    /// Holds work back until the share chain is current.
+    pub chain_sync: ChainSyncGate,
+}
+
+/// Whether hubs may have work yet (`[hub_ipc] wait_for_chain_sync`). Work on
+/// a stale share chain tip would have every share it finds orphaned.
+///
+/// The gate opens the first time the share chain is current and stays open
+/// for the life of the node, as the stratum server's wait did: a federation
+/// whose tip ages because no shares were found must not then refuse the
+/// work that would extend it.
+#[derive(Clone)]
+pub struct ChainSyncGate {
+    open: Arc<AtomicBool>,
+    is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ChainSyncGate {
+    /// With `wait`, a gate that opens once `is_current` says the share chain
+    /// is current. Without, a gate open from the start, which never asks.
+    pub fn new(wait: bool, is_current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        ChainSyncGate {
+            open: Arc::new(AtomicBool::new(!wait)),
+            is_current: Arc::new(is_current),
+        }
+    }
+
+    /// Whether work may go out, looking at the share chain while the gate is
+    /// shut.
+    fn is_open(&self) -> bool {
+        if self.open.load(Ordering::Acquire) {
+            return true;
+        }
+        let current = (self.is_current)();
+        if current {
+            self.open.store(true, Ordering::Release);
+        }
+        current
+    }
 }
 
 /// Accept hubs on `listen`: `tcp://host:port`, or `unix:///path` on unix.
@@ -116,10 +161,13 @@ enum LinkError {
 
 /// The hub's state on this connection.
 struct HubSession {
+    agent: String,
     payout: Address,
     extranonce1_hex: String,
     /// What the hub's last `SetRoot` named, which every job commits.
     root: Option<HubRoot>,
+    /// Work is being held back until the share chain is current.
+    waiting_for_sync: bool,
 }
 
 /// A checked `SetRoot`.
@@ -169,12 +217,14 @@ where
         })?;
 
     let extranonce1 = RandomState::new().hash_one(&payout_address) as u32;
+    info!("Hub {agent} connected, paying {payout_address}");
     let mut session = HubSession {
+        agent,
         payout,
         extranonce1_hex: hex::encode(extranonce1.to_le_bytes()),
         root: None,
+        waiting_for_sync: false,
     };
-    info!("Hub {agent} connected, paying {payout_address}");
     write_frame(
         writer,
         hello.id,
@@ -200,6 +250,8 @@ where
     let mut verdicts = FuturesUnordered::new();
     let mut template_rx = ctx.template_rx.clone();
     template_rx.mark_unchanged();
+    let mut sync_check = tokio::time::interval(SYNC_CHECK_INTERVAL);
+    sync_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             frame = frames.next() => {
@@ -220,7 +272,7 @@ where
                             payees.len()
                         );
                         session.root = Some(HubRoot { snapshot_seq, signature, payees });
-                        send_work(writer, &ctx, &session, envelope.id).await?;
+                        send_work(writer, &ctx, &mut session, envelope.id).await?;
                     }
                     Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
                         let (result, verdict) = submit(&ctx, &session, job_id, extranonce2, ntime, nonce, version).await;
@@ -241,18 +293,22 @@ where
                 if changed.is_err() {
                     return Err(LinkError::Refused("the node is shutting down".into()));
                 }
-                send_work(writer, &ctx, &session, 0).await?;
+                send_work(writer, &ctx, &mut session, 0).await?;
+            }
+            _ = sync_check.tick(), if session.waiting_for_sync => {
+                send_work(writer, &ctx, &mut session, 0).await?;
             }
         }
     }
 }
 
-/// Build and send a job for the hub, if it has named a root and a template
-/// exists. A job without the hub's root is never sent.
+/// Build and send a job for the hub, if it has named a root, a template
+/// exists and the share chain is current. A job without the hub's root is
+/// never sent.
 async fn send_work<W: AsyncWrite + Unpin>(
     writer: &mut W,
     ctx: &HubIpcContext,
-    session: &HubSession,
+    session: &mut HubSession,
     id: u64,
 ) -> Result<(), LinkError> {
     let Some(HubRoot {
@@ -266,6 +322,23 @@ async fn send_work<W: AsyncWrite + Unpin>(
     let Some(prepared) = ctx.template_rx.borrow().clone() else {
         return Ok(());
     };
+    if !ctx.chain_sync.is_open() {
+        if !session.waiting_for_sync {
+            info!(
+                "Hub {}: the share chain is not current, holding work until it is",
+                session.agent
+            );
+            session.waiting_for_sync = true;
+        }
+        return Ok(());
+    }
+    if session.waiting_for_sync {
+        info!(
+            "Hub {}: the share chain is current, sending work",
+            session.agent
+        );
+        session.waiting_for_sync = false;
+    }
     // The root goes in the share header (ADR-006 4.1) and, until the hub's
     // auditor reads it there, in the coinbase scriptSig too.
     let root: [u8; 32] = signature[ROOT_TAG.len()..]
@@ -515,8 +588,14 @@ mod tests {
     }
 
     impl TestHub {
-        /// Connect to a node and say Hello.
+        /// Connect to a node whose share chain is current and say Hello.
         async fn connect() -> Self {
+            Self::connect_with(ChainSyncGate::new(true, || true)).await
+        }
+
+        /// Connect to a node whose hub link waits on `chain_sync` and say
+        /// Hello.
+        async fn connect_with(chain_sync: ChainSyncGate) -> Self {
             let mut template: BlockTemplate = serde_json::from_str(include_str!(
                 "../../../p2poolv2_tests/test_data/gbt/regtest/ckpool/one-txn/gbt.json"
             ))
@@ -556,6 +635,7 @@ mod tests {
                 emissions_tx,
                 bitcoindrpc_client: BitcoindRpcClient::new("http://127.0.0.1:1", "user", "pass")
                     .unwrap(),
+                chain_sync,
             };
             let (stream, node_end) = tokio::io::duplex(1 << 16);
             tokio::spawn(run_connection(node_end, "test hub", ctx));
@@ -680,6 +760,13 @@ mod tests {
             };
             assert!(!block);
             (share, reason)
+        }
+
+        /// True when the node sends nothing for `wait`.
+        async fn quiet_for(&mut self, wait: Duration) -> bool {
+            tokio::time::timeout(wait, read_frame(&mut self.stream))
+                .await
+                .is_err()
         }
     }
 
@@ -823,6 +910,67 @@ mod tests {
         assert!(matches!(work, Msg::Work { .. }), "{work:?}");
 
         assert_eq!(hub.result(id).await, (false, Some(NO_VERDICT.to_string())));
+    }
+
+    /// With the wait on and a stale share chain, the hub connects but gets no
+    /// work, and a submit names no job the node knows. Work follows once the
+    /// chain is current, and keeps coming if the tip then ages.
+    #[tokio::test(start_paused = true)]
+    async fn work_waits_until_the_share_chain_is_current() {
+        let current = Arc::new(AtomicBool::new(false));
+        let chain = Arc::clone(&current);
+        let mut hub = TestHub::connect_with(ChainSyncGate::new(true, move || {
+            chain.load(Ordering::SeqCst)
+        }))
+        .await;
+
+        hub.send(Msg::SetRoot {
+            snapshot_seq: 7,
+            root: "11".repeat(32),
+            payees: Vec::new(),
+        })
+        .await;
+        let quiet = hub.quiet_for(Duration::from_secs(5)).await;
+        assert!(quiet, "work on a stale chain");
+
+        let id = hub
+            .send(Msg::Submit {
+                job_id: "0000000000000001".into(),
+                extranonce2: "00".repeat(EXTRANONCE2_SIZE),
+                ntime: "00000000".into(),
+                nonce: "00000000".into(),
+                version: "00000000".into(),
+            })
+            .await;
+        assert_eq!(
+            hub.result(id).await,
+            (false, Some("job not found".to_string()))
+        );
+
+        current.store(true, Ordering::SeqCst);
+        let work = hub.recv().await.msg;
+        assert_eq!(snapshot_of(&work), 7);
+
+        current.store(false, Ordering::SeqCst);
+        let work = hub.set_root(Vec::new()).await;
+        assert_eq!(snapshot_of(&work), 7);
+    }
+
+    /// With the wait off, a SetRoot is answered with work at once, however
+    /// stale the share chain.
+    #[tokio::test]
+    async fn without_the_wait_work_goes_out_on_a_stale_chain() {
+        let mut hub = TestHub::connect_with(ChainSyncGate::new(false, || false)).await;
+        let work = hub.set_root(Vec::new()).await;
+        assert_eq!(snapshot_of(&work), 7);
+    }
+
+    /// The snapshot `work` commits.
+    fn snapshot_of(work: &Msg) -> u32 {
+        let Msg::Work { snapshot_seq, .. } = work else {
+            panic!("not Work: {work:?}");
+        };
+        *snapshot_seq
     }
 
     #[test]

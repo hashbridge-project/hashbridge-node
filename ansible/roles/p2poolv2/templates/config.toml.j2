@@ -70,4 +70,5 @@ cors_allowed = {{ p2poolv2_api_cors_allowed | lower }}
 [hub_ipc]
 listen = "{{ p2poolv2_hub_ipc_listen }}"
 token = "{{ p2poolv2_hub_ipc_token }}"
+wait_for_chain_sync = {{ p2poolv2_hub_ipc_wait_for_chain_sync | lower }}
 {% endif %}

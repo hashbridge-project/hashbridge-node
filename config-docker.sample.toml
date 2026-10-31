@@ -30,7 +30,8 @@ path = "/p2poolv2/data/store.db"
 # stratum server: hubs connect over [hub_ipc]. The section keeps its old
 # name, and the keys of the removed server (hostname, port, the
 # difficulties, max_connections, mode, solo_address, bootstrap_address,
-# wait_for_chain_sync) are ignored if a config still has them.
+# wait_for_chain_sync) are ignored if a config still has them. The wait
+# for share chain sync is now [hub_ipc] wait_for_chain_sync.
 
 # Any donation amount for developers to be sent to donation address. Default no donation.
 # donation_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
@@ -82,3 +83,8 @@ port = 46884
 # [hub_ipc]
 # listen = "tcp://127.0.0.1:7070"
 # token = "a shared secret every hub presents"
+# Send hubs no work until the share chain is current (its tip at most five
+# minutes old), so a node joining a federation does not mine on a stale tip.
+# Default true. The first node of a new federation never becomes current on
+# its own (its genesis is old): set false there.
+# wait_for_chain_sync = true

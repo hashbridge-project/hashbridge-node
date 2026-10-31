@@ -64,6 +64,8 @@ all:
               # Where hubs connect (the hub link); leave out for no hubs.
               # hub_ipc_listen: "tcp://127.0.0.1:7070"
               # hub_ipc_token: "{{ vault_hub_ipc_token }}"
+              # false on a new federation's first node only
+              # hub_ipc_wait_for_chain_sync: true
 
             # --- Testnet4 instance ---
             - instance: testnet4

@@ -74,6 +74,9 @@ p2poolv2_version_mask: "1fffffe0"
 # private network.
 p2poolv2_hub_ipc_listen: ""
 p2poolv2_hub_ipc_token: ""
+# Send hubs no work until the share chain is current. Set false on the
+# first node of a new federation, which never becomes current on its own.
+p2poolv2_hub_ipc_wait_for_chain_sync: true
 
 # --- Bitcoin RPC config ---
 # Always localhost -- never bind to 0.0.0.0

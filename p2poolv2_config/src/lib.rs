@@ -405,6 +405,18 @@ pub struct HubIpcConfig {
     pub listen: String,
     /// Shared secret every hub sends in its `Hello`.
     pub token: String,
+    /// Send hubs no work until the share chain is current (its confirmed tip
+    /// at most five minutes old), so a node joining a federation does not
+    /// hand out work on a stale tip, every share of which would be orphaned.
+    /// Hubs still connect meanwhile. The first node of a new federation has
+    /// only its old genesis and never becomes current on its own: set it
+    /// false there.
+    #[serde(default = "default_wait_for_chain_sync")]
+    pub wait_for_chain_sync: bool,
+}
+
+fn default_wait_for_chain_sync() -> bool {
+    true
 }
 
 #[allow(dead_code)]
@@ -622,6 +634,45 @@ mod tests {
         assert_eq!(config.stratum.zmqpubhashblock, "tcp://127.0.0.1:28332");
         assert_eq!(config.logging.level, "info");
         assert!(config.stratum.parse().is_ok());
+    }
+
+    /// Load `config.sample.toml` with `hub_ipc` as its `[hub_ipc]` section,
+    /// through a file under a directory named after `test`.
+    fn load_with_hub_ipc(test: &str, hub_ipc: &str) -> Config {
+        let directory =
+            std::env::temp_dir().join(format!("p2poolv2-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let mut config = std::fs::read_to_string("../config.sample.toml").unwrap();
+        config.push_str("\n[hub_ipc]\n");
+        config.push_str(hub_ipc);
+        std::fs::write(&path, config).unwrap();
+        let config = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        config.unwrap()
+    }
+
+    /// The hub link waits for share chain sync unless told not to.
+    #[test]
+    fn hub_ipc_waits_for_chain_sync_by_default() {
+        let config = load_with_hub_ipc(
+            "hub-ipc-default",
+            "listen = \"tcp://127.0.0.1:7070\"\ntoken = \"secret\"\n",
+        );
+        let hub_ipc = config.hub_ipc.unwrap();
+        assert_eq!(hub_ipc.listen, "tcp://127.0.0.1:7070");
+        assert_eq!(hub_ipc.token, "secret");
+        assert!(hub_ipc.wait_for_chain_sync);
+    }
+
+    /// A federation's first node turns the wait off.
+    #[test]
+    fn hub_ipc_wait_for_chain_sync_can_be_turned_off() {
+        let config = load_with_hub_ipc(
+            "hub-ipc-no-wait",
+            "listen = \"tcp://127.0.0.1:7070\"\ntoken = \"secret\"\nwait_for_chain_sync = false\n",
+        );
+        assert!(!config.hub_ipc.unwrap().wait_for_chain_sync);
     }
 
     /// Characterisation tests for environment-variable overrides.

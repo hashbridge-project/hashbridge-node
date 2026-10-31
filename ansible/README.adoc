@@ -135,7 +135,7 @@ These are the ports in `hosts.yml.example`. The ZMQ endpoint must match the `zmq
 
 The playbook does not manage the host firewall. When you enable an instance, open its P2P port in the firewall yourself.
 
-The node runs no stratum server: miners connect to a HashBridge hub, and the hub connects to the node over the hub link. Set `hub_ipc_listen` and `hub_ipc_token` on an instance to write its `[hub_ipc]` section, keep the listen address on localhost or a private network, and give the instance a 36-byte `pool_signature`, which a hub's jobs replace with `"HBR1" || root`.
+The node runs no stratum server: miners connect to a HashBridge hub, and the hub connects to the node over the hub link. Set `hub_ipc_listen` and `hub_ipc_token` on an instance to write its `[hub_ipc]` section, keep the listen address on localhost or a private network, and give the instance a 36-byte `pool_signature`, which a hub's jobs replace with `"HBR1" || root`. The node sends hubs no work until its share chain is current; set `hub_ipc_wait_for_chain_sync: false` on the first node of a new federation, which never becomes current on its own.
 
 == Nginx
 

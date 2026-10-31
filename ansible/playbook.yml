@@ -39,6 +39,7 @@
         p2poolv2_pool_signature: "{{ instance.pool_signature | default('') }}"
         p2poolv2_hub_ipc_listen: "{{ instance.hub_ipc_listen | default('') }}"
         p2poolv2_hub_ipc_token: "{{ instance.hub_ipc_token | default('') }}"
+        p2poolv2_hub_ipc_wait_for_chain_sync: "{{ instance.hub_ipc_wait_for_chain_sync | default(true) }}"
         p2poolv2_dial_peers: "{{ instance.dial_peers | default([]) }}"
         p2poolv2_blocked_ips: "{{ instance.blocked_ips | default([]) }}"
         p2poolv2_max_established_incoming: "{{ instance.max_established_incoming | default(100) }}"

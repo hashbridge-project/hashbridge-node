@@ -12,7 +12,10 @@
 //! The node answers with work from its mining pipeline (`stratum::work`),
 //! committing the root and the list, and checks each share the hub submits
 //! against its job. Hubs are the only miners: the node has no stratum server.
-//! A share's `SubmitResult` waits for the share chain's verdict on it.
+//! A share's `SubmitResult` waits for the share chain's verdict on it. Until
+//! the share chain is first current (`[hub_ipc] wait_for_chain_sync`), the
+//! node accepts hubs but sends them no work, so a `SetRoot` goes unanswered
+//! until then.
 //!
 //! Frames are a 4-byte big-endian length followed by a CBOR [`Envelope`].
 //! Byte strings travel as lowercase hex, and the work and submit fields use
