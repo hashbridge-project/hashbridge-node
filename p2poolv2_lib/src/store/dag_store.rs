@@ -621,13 +621,13 @@ impl Store {
         }
 
         let headers = self.get_share_headers(uncle_hashes).unwrap_or_default();
-        // Uncle info only decorates a monitoring event, so a store failure
-        // costs display detail rather than correctness -- the same trade the
+        // Uncle info only decorates the read API, so a store failure costs
+        // display detail rather than correctness -- the same trade the
         // header read above already makes. Logged so it is not silent.
         let metadata_pairs = self
             .get_block_metadata_batch(uncle_hashes)
             .unwrap_or_else(|error| {
-                warn!("Could not read uncle metadata for monitoring: {error}");
+                warn!("Could not read uncle metadata: {error}");
                 Vec::new()
             });
         let metadata_map: HashMap<BlockHash, _> = metadata_pairs

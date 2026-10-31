@@ -17,19 +17,11 @@ section, every request must include a valid `Authorization: Basic
 <base64(user:password)>` header. If no credentials are configured,
 all endpoints are accessible without authentication.
 
-The WebSocket endpoint (`/ws`) uses a query parameter for
-authentication instead of the `Authorization` header. Pass
-`?token=<base64(user:password)>` when connecting. Make sure the token
-value is URL-encoded (percent-encoded) so that characters like `+`,
-`/`, and `=` are transmitted correctly. If no credentials are
-configured on the server, the token parameter is not required.
-
 Use the `p2poolv2_cli gen-auth` command to generate a salted HMAC
 token suitable for the config file.
 
 ## Endpoints
 
-- [GET /dashboard](#get-dashboard) -- Monitoring dashboard (no auth required)
 - [GET /health](#get-health) -- Liveness check
 - [GET /metrics](#get-metrics) -- Pool metrics in Prometheus format
 - [GET /chain_info](#get-chain_info) -- Share chain state
@@ -38,17 +30,9 @@ token suitable for the config file.
 - [GET /share](#get-share) -- Look up a share by hash or height
 - [GET /share_headers](#get-share_headers) -- Raw share headers by height range
 - [GET /peers](#get-peers) -- Connected peers
-- [GET /pplns_shares](#get-pplns_shares) -- PPLNS accounting data
-- [WebSocket /ws](#websocket-ws) -- Real-time event subscriptions
 
-### GET /dashboard
-
-Serves a static monitoring dashboard page built with Pico CSS and
-Alpine.js. The page prompts for username/password and authenticates
-against the API using HTTP Basic auth. On successful login it displays
-chain state information from `/chain_info`. This route is served
-without auth middleware since the page handles authentication
-client-side.
+The HashBridge node has no dashboard, WebSocket stream or PPLNS share
+accounting: hubs mine over the hub link and run their own front end.
 
 ### GET /health
 
@@ -56,8 +40,12 @@ Returns `"OK"`. Useful for liveness checks.
 
 ### GET /metrics
 
-Returns pool metrics in Prometheus/Grafana exposition format. Includes
-the current coinbase reward distribution when a job is active.
+Returns pool metrics in Prometheus/Grafana exposition format: the node
+start time, the block effort numerator (`work_since_last_block`), the
+coinbase reward distribution of the latest job, the bitcoin network
+difficulty, the confirmed sharechain work, the bitcoin blocks the pool
+found, and P2P health. The per-worker and share-count series of the
+stratum server are gone with it.
 
 ### GET /chain_info
 
@@ -172,92 +160,6 @@ Returns the list of currently connected peers.
 
 **Response:** JSON array of objects with a `peer_id` string field.
 
-### GET /pplns_shares
-
-Returns PPLNS (Pay Per Last N Shares) accounting data with optional
-time filtering.
-
-**Query parameters:**
-
-| Parameter    | Type     | Default       | Description                                  |
-|--------------|----------|---------------|----------------------------------------------|
-| `limit`      | `number` | 100           | Max shares to return (1-1000)                |
-| `start_time` | `string` | epoch (0)     | RFC 3339 timestamp for range start           |
-| `end_time`   | `string` | current time  | RFC 3339 timestamp for range end             |
-
-### WebSocket /ws
-
-Real-time push notifications for share chain events, new shares, and
-peer connectivity changes. Clients subscribe to topics and receive
-JSON messages as events occur.
-
-**Authentication:** When auth is configured, pass credentials as a
-query parameter: `ws://host:port/ws?token=<base64(user:password)>`.
-Returns HTTP 401 if credentials are missing or invalid.
-
-**Subscription protocol:**
-
-Clients send JSON messages to subscribe or unsubscribe from topics:
-
-```json
-{"action": "subscribe", "topic": "shares"}
-{"action": "subscribe", "topic": "peers"}
-{"action": "unsubscribe", "topic": "shares"}
-```
-
-**Available topics:**
-
-| Topic    | Description                                      |
-|----------|--------------------------------------------------|
-| `shares` | New confirmed shares (includes uncle blockhashes)|
-| `peers`  | Peer connection and disconnection events         |
-
-Chain state information is available via the `/chain_info` REST
-endpoint. Clients can derive chain tip updates from share events.
-
-**Server-to-client messages:**
-
-Events are delivered as JSON with `topic` and `data` fields:
-
-```json
-{"topic": "Share", "data": {"blockhash": "00000...", "prev_blockhash": "00000...", "height": 42, "miner_bitcoin_address": "tb1q...", "timestamp": 1700000000, "bits": "1d00ffff", "uncles": [<json uncle info>]}}
-{"topic": "Peer", "data": {"peer_id": "12D3KooW...", "status": "Connected"}}
-```
-
-Note: Share events in the WebSocket stream carry uncle blockhashes
-(strings), not full uncle objects. Use previously received Uncle
-events to look up full details for each blockhash. The REST
-`/shares` and `/candidates` endpoints return full uncle objects.
-
-**Example with websocat (no auth):**
-
-```sh
-# Connect and subscribe to shares
-websocat ws://127.0.0.1:46884/ws
-> {"action": "subscribe", "topic": "shares"}
-< {"topic":"Share","data":{"blockhash":"00000...","height":42,...}}
-```
-
-**Example with websocat (with auth):**
-
-```sh
-# Encode credentials as base64
-TOKEN=$(echo -n "admin:mypassword" | base64)
-
-# Connect with token
-websocat "ws://127.0.0.1:46884/ws?token=${TOKEN}"
-> {"action": "subscribe", "topic": "peers"}
-< {"topic":"Peer","data":{"peer_id":"12D3KooW...","status":"Connected"}}
-```
-
-**Example subscribing to multiple topics:**
-
-```sh
-websocat ws://127.0.0.1:46884/ws
-> {"action": "subscribe", "topic": "shares"}
-> {"action": "subscribe", "topic": "peers"}
-```
-
 ## Error responses
 
 All endpoints return errors as JSON with an `error` field:
@@ -287,7 +189,6 @@ Available CLI commands:
 | `shares`        | `/share_headers`  | Dump share headers                              |
 | `candidates`    | `/candidates`     | List candidate shares in a height range         |
 | `share`         | `/share`          | Look up a share by hash or height               |
-| `pplns-shares`  | `/pplns_shares`   | Get PPLNS accounting shares                     |
 | `peers-info`    | `/peers`          | Show connected peers                            |
 | `gen-auth`      | (local)           | Generate API auth credentials                   |
 

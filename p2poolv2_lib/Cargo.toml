@@ -14,7 +14,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-hydrapool-pplns-accounting = []
 test-utils = ["dep:rand", "dep:tempfile", "p2poolv2_config/test-utils"]
 # No-PoW load-test simulation. Stubs out proof-of-work verification on the
 # share-validation path and disables auto block-submission so synthetic shares
@@ -44,8 +43,6 @@ zmq = { workspace = true }
 bitcoin = { workspace = true }
 base64 = { workspace = true }
 tower = { workspace = true, features = ["util", "limit"] }
-tokio-util = { workspace = true }
-tokio-stream = { workspace = true }
 tracing-appender = { workspace = true }
 bitcoindrpc = { path = "../bitcoindrpc" }
 p2poolv2_config = { path = "../p2poolv2_config" }
@@ -53,7 +50,6 @@ chrono = { workspace = true }
 dashmap = { workspace = true }
 ciborium = { workspace = true }
 uint = { workspace = true }
-rlimit = "0.11.0"
 
 [dev-dependencies]
 bitcoindrpc = { path = "../bitcoindrpc", features = ["test-utils"] }

@@ -77,8 +77,6 @@ zmq = "0.10"
 bitcoin = { version = "0.32.5", features = ["serde", "rand"] }
 base64 = "0.23.1"
 chrono = { version = "0.4", features = ["serde"] }
-tokio-util = { version = "0.7.15", features = ["codec"] }
-tokio-stream = "0.1.17"
 bitcoindrpc = { path = "bitcoindrpc" }
 p2poolv2_config = { path = "p2poolv2_config" }
 p2poolv2_api = { path = "p2poolv2_api" }

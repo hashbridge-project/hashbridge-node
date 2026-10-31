@@ -23,11 +23,9 @@ Please include, where possible:
 This policy covers the P2Poolv2 node software, including:
 
 - The P2P share chain networking and consensus logic.
-- The Stratum server handling miner submissions.
+- The hub link (`[hub_ipc]`) handling hubs' work and share submissions.
 - Share validation and the PPLNS accounting pipeline.
-- The REST API and WebSocket server, including the endpoints serving
-  the web dashboard.
-- The web dashboard and its static assets.
+- The REST API.
 - The Prometheus metrics endpoint and the data exposed through it.
 - Interactions with `bitcoind` (block templates, coinbase payouts).
 

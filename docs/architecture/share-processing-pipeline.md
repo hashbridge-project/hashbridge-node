@@ -1,6 +1,6 @@
 ---
 name: Share Processing Pipeline
-description: Documents the data flow for processing shares from stratum submission through storage and organisation
+description: Documents the data flow for processing shares from a hub's submit through storage and organisation
 ---
 
 **The architecture files are overview. The goal is make it easier
@@ -24,8 +24,8 @@ The share processing pipeline is designed to:
 
 ```
 +-------------------+          +---------------------+
-|  Stratum Server   |          |  P2P Peer Network   |
-|  (miner submit)   |          |  (share blocks)     |
+|  Hub link (IPC)   |          |  P2P Peer Network   |
+|  (hub submit)     |          |  (share blocks)     |
 +--------+----------+          +----------+----------+
          |                                |
          | Emission (mpsc)                | handle_share_block
@@ -206,7 +206,8 @@ outside the worker, by the direct `organise_header` calls described above.
 
 ### EmissionWorker (`node/emission_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
-- Receives `Emission` from stratum server via `EmissionReceiver`
+- Receives `Emission` from the hub link (`hub_ipc/server.rs`), or the sim
+  emitter, via `EmissionReceiver`
 - Calls `handle_stratum_share()` which builds the share, stores it, and
   organises its header onto the candidate chain
 - On success: sends
@@ -221,21 +222,11 @@ outside the worker, by the direct `organise_header` calls described above.
 
 ### handle_stratum_share (`shares/handle_stratum_share.rs`)
 - Async function that processes emissions. An `Emission` always carries a
-  share commitment and its coinbase proof; only P2Poolv2 mode emits.
+  share commitment and its coinbase proof.
 - Builds `ShareBlock`, persists it and organises its header onto the
   candidate chain in one atomic write via
   `ChainStoreHandle::add_share_block_and_organise_header()`, and returns the
   `ShareBlock`
-
-### PplnsShareWorker (`accounting/payout/simple_pplns/share_worker.rs`)
-- Hydrapool mode only; hydrapool shares never become an `Emission`
-- Spawned by `build_node`, independent of NodeActor
-- `handle_submit` queues a `SimplePplnsShare` only when its hash meets the
-  session difficulty it is credited at; `ignore_difficulty` does not bypass
-  this
-- Stores each share via `ChainStoreHandle::add_pplns_share()`; a failed write
-  is logged and the worker continues
-- Stops when the stratum server drops its senders on shutdown
 
 Locally-mined blocks are not validated or marked `BlockValid` here. Like peer
 blocks, they are enqueued for validation (see EmissionWorker), and the organise
@@ -304,8 +295,7 @@ so the proof of work binds the list too (see `payout-distribution.md`).
 
 | Channel | Type | Capacity | Purpose |
 |---------|------|----------|---------|
-| emissions_rx | tokio mpsc | 1000 | Stratum server -> EmissionWorker (P2Poolv2 mode) |
-| pplns_shares_rx | tokio mpsc | 1000 | Stratum server -> PplnsShareWorker (Hydrapool mode) |
+| emissions_rx | tokio mpsc | 1000 | Hub link (and sim emitter) -> EmissionWorker |
 | validation_tx/rx | tokio mpsc | 8192 | Share handlers -> ValidationWorker |
 | organise_tx/rx | tokio mpsc | 512 | ValidationWorker/EmissionWorker -> OrganiseWorker |
 | swarm_tx/rx | tokio mpsc | 100 | ValidationWorker/EmissionWorker -> NodeActor |

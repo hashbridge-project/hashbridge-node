@@ -24,24 +24,19 @@ dial_timeout_secs = 30
 
 [store]
 path = "/p2poolv2/data/store.db"
-pplns_ttl_days = 7
 
 [stratum]
-hostname = "0.0.0.0"
-port = 3333
-start_difficulty = 10000
-minimum_difficulty = 100
-solo_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
-# Pool operating mode: "p2poolv2" (share chain) or "hydrapool"
-# (standalone PPLNS, no share chain). Default p2poolv2.
-# mode = "p2poolv2"
-# The bitcoin address to use for first jobs when there are no shares
-bootstrap_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
+# The mining pipeline that builds the work hubs mine on. The node runs no
+# stratum server: hubs connect over [hub_ipc]. The section keeps its old
+# name, and the keys of the removed server (hostname, port, the
+# difficulties, max_connections, mode, solo_address, bootstrap_address,
+# wait_for_chain_sync) are ignored if a config still has them.
+
 # Any donation amount for developers to be sent to donation address. Default no donation.
 # donation_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
 # In basis points, 1% = 100 basis points. Default 0
 # donation = 0
-# Any fee amount for node/hydrapool provider to be sent to fee address. Default no fee.
+# Any fee amount for the node operator to be sent to fee address. Default no fee.
 # fee_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
 # In basis points, 1% = 100 basis points. Default 0
 # fee = 0
@@ -53,14 +48,13 @@ version_mask = "1fffffe0"
 # The PPLNS payout window is fixed for the network, not configured: each
 # coinbase pays the last 120,960 shares (about two weeks at the 10 second
 # share target), weighted by share difficulty.
-# Add a pool signature, if you want. Comment out the line if you want
-# to mine anonymous blocks. This signature is only used to show others
-# how large your pool is, if you are running private, there is no need
-# to add a pool signature. Maximum length 16 bytes.
-# It only tags the coinbases this node builds. It is not part of consensus:
-# peers read each block's signature from its own coinbase, so nodes with
-# different signatures, or none, still accept each other's shares.
-pool_signature = "P2Poolv2"
+# The pool signature in the coinbases this node builds, at most 40 bytes.
+# A hub's jobs carry "HBR1" || its ledger root in its place, which needs a
+# signature of exactly 36 bytes: with any other length the node refuses the
+# hub's work. It is not part of consensus: peers read each block's signature
+# from its own coinbase, so nodes with different signatures still accept
+# each other's shares.
+pool_signature = "HashBridge-node/36-bytes/HBR1+root.."
 
 [bitcoinrpc]
 url = "http://bitcoind:38332"
@@ -71,8 +65,6 @@ password = "p2pool"
 file = "/p2poolv2/logs/p2pool.log"
 console = true
 level = "info"
-# Pool, user and worker stats are dumped for consumption by stats tools
-stats_dir = "/p2poolv2/logs/stats"
 
 [api]
 hostname = "0.0.0.0"
@@ -83,3 +75,10 @@ port = 46884
 # auth_token = "your_secret_token"
 # auth_password is the raw password for p2poolv2_cli client auth only. Do not set on server config.
 # auth_password = "your_password"
+
+# Where HashBridge hubs connect (the only miners). Absent, no hub can connect.
+# Hub and node run side by side: never expose this beyond the host or a
+# private network.
+# [hub_ipc]
+# listen = "tcp://127.0.0.1:7070"
+# token = "a shared secret every hub presents"

@@ -55,13 +55,6 @@ services:
       bitcoind:
         condition: service_healthy
 
-  mujina_minerd:
-    extends:
-      file: docker-compose.p2poolv2.yml
-      service: mujina_minerd
-    networks:
-      - p2poolv2_network
-
 volumes:
   bitcoin_data:
   p2poolv2_data:

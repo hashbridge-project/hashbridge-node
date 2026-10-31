@@ -21,7 +21,7 @@ publish.workspace = true
 sim = ["p2poolv2_lib/sim"]
 
 [dev-dependencies]
-p2poolv2_lib = { workspace = true, features = ["test-utils", "hydrapool-pplns-accounting"] }
+p2poolv2_lib = { workspace = true, features = ["test-utils"] }
 p2poolv2_api = { workspace = true }
 mockall.workspace = true
 mockall_double.workspace = true
@@ -37,5 +37,4 @@ tracing = { workspace = true }
 libp2p = { workspace = true }
 reqwest = { workspace = true, features = ["json", "blocking"] }
 bitcoindrpc = { workspace = true, features = ["test-utils"] }
-chrono.workspace = true
 test-log = { workspace = true }

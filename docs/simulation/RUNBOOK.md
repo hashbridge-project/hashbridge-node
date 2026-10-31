@@ -504,7 +504,7 @@ curl -s :7600/chain_info | jq            # tip/candidate heights (prefer logs fo
 | `DIAL_FANOUT`                        | 3               | how many earlier peers each node dials                                                                             |
 | `PROFILE`                            | release         | `release` or `debug`                                                                                               |
 | `RUN_DIR`                            | /tmp/p2pool-sim | where configs/logs/stores go                                                                                       |
-| `BASE_P2P`/`BASE_STRATUM`/`BASE_API` | 7000/7300/7600  | first ports                                                                                                        |
+| `BASE_P2P`/`BASE_API`                | 7000/7600       | first ports                                                                                                        |
 
 ---
 

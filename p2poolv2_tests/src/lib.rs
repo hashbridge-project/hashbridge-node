@@ -13,6 +13,4 @@ mod payee_list_test;
 #[cfg(test)]
 mod pruned_serving_test;
 #[cfg(test)]
-mod stratum_server_test;
-#[cfg(test)]
 mod test_api_server_health_check;

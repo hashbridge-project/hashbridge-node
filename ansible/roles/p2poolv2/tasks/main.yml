@@ -24,16 +24,13 @@
     home: "{{ omit if ansible_facts.getent_passwd.get(p2poolv2_user) else '/var/lib/p2poolv2' }}"
     create_home: false
 
-- name: Create installation directories
+- name: Create installation directory
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: "{{ p2poolv2_bin_dir }}"
     state: directory
     owner: root
     group: root
     mode: "0755"
-  loop:
-    - "{{ p2poolv2_bin_dir }}"
-    - "{{ p2poolv2_static_dir }}"
 
 - name: Create config directory
   ansible.builtin.file:
@@ -51,15 +48,7 @@
     group: "{{ p2poolv2_group }}"
     mode: "0750"
 
-- name: Create stats directory
-  ansible.builtin.file:
-    path: "{{ p2poolv2_stats_dir }}"
-    state: directory
-    owner: "{{ p2poolv2_user }}"
-    group: "{{ p2poolv2_group }}"
-    mode: "0750"
-
-# --- Install binaries and dashboard ---
+# --- Install binaries ---
 
 - name: Install p2poolv2 from release
   ansible.builtin.include_tasks: install_release.yml

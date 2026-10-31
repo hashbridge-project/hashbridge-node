@@ -12,7 +12,6 @@ pub mod db_query;
 pub mod gen_auth;
 pub mod peers;
 pub mod peers_info;
-pub mod pplns_shares;
 pub mod share;
 pub mod shares;
 
@@ -42,18 +41,6 @@ pub struct Cli {
 pub enum Commands {
     /// List information about the chain
     Info,
-    /// Get PPLNS shares with optional filtering
-    PplnsShares {
-        /// Maximum number of shares to return
-        #[arg(short, long, default_value = "100")]
-        limit: usize,
-        /// Start time (unix timestamp in seconds) to filter shares, optional
-        #[arg(short, long)]
-        start_time: Option<u64>,
-        /// End time (unix timestamp in seconds) to filter shares, optional
-        #[arg(short, long)]
-        end_time: Option<u64>,
-    },
     /// Display confirmed share headers for a height range
     Shares {
         /// Height to get shares up to, inclusive. Default is chain tip.
@@ -194,7 +181,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         }
         Some(
             Commands::Info
-            | Commands::PplnsShares { .. }
             | Commands::Shares { .. }
             | Commands::Candidates { .. }
             | Commands::Share { .. }
@@ -207,13 +193,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 match &cli.command {
                     Some(Commands::Info) => {
                         commands::db_query::info(&store)?;
-                    }
-                    Some(Commands::PplnsShares {
-                        limit,
-                        start_time,
-                        end_time,
-                    }) => {
-                        commands::db_query::pplns_shares(&store, *limit, *start_time, *end_time)?;
                     }
                     Some(Commands::Shares { to, num, dot, .. }) => {
                         if *dot {
@@ -248,19 +227,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 match &cli.command {
                     Some(Commands::Info) => {
                         commands::chain_info::execute(&config.api).await?;
-                    }
-                    Some(Commands::PplnsShares {
-                        limit,
-                        start_time,
-                        end_time,
-                    }) => {
-                        commands::pplns_shares::execute(
-                            &config.api,
-                            *limit,
-                            *start_time,
-                            *end_time,
-                        )
-                        .await?;
                     }
                     Some(Commands::Shares {
                         to,

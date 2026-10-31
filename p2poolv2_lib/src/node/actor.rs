@@ -7,11 +7,9 @@
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 #[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::accounting::stats::metrics::MetricsHandle;
 use crate::command::Command;
 use crate::config::Config;
-use crate::monitoring_events::MonitoringEventSender;
 use crate::node::Node;
 use crate::node::SwarmSend;
 use crate::node::dns_seeds;
@@ -71,7 +69,6 @@ impl NodeHandle {
         chain_store_handle: ChainStoreHandle,
         emissions_rx: EmissionReceiver,
         metrics: MetricsHandle,
-        monitoring_event_sender: MonitoringEventSender,
         notify_tx: NotifySender,
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error + Send + Sync>> {
@@ -82,7 +79,6 @@ impl NodeHandle {
             command_rx,
             emissions_rx,
             metrics,
-            monitoring_event_sender,
             notify_tx,
             pplns_window,
         )
@@ -113,19 +109,6 @@ impl NodeHandle {
             Ok(_) => Ok(()),
             Err(e) => Err(e.into()),
         }
-    }
-
-    /// Get PPLNS shares with filtering
-    pub async fn get_pplns_shares(
-        &self,
-        query: crate::command::GetPplnsShareQuery,
-    ) -> Vec<SimplePplnsShare> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .command_tx
-            .send(Command::GetPplnsShares(query, tx))
-            .await;
-        rx.await.unwrap_or_default()
     }
 
     /// Get enriched info for all connected peers.
@@ -187,9 +170,6 @@ impl NodeHandle {
                         let _ = reply.send(());
                         return;
                     }
-                    Command::GetPplnsShares(_, reply) => {
-                        let _ = reply.send(Vec::new());
-                    }
                     Command::SendToPeer(_, _, reply) => {
                         let _ = reply.send(Ok(()));
                     }
@@ -249,9 +229,6 @@ impl NodeHandle {
                     Command::Shutdown(reply) => {
                         let _ = reply.send(());
                         return;
-                    }
-                    Command::GetPplnsShares(_, reply) => {
-                        let _ = reply.send(Vec::new());
                     }
                     Command::SendToPeer(_, _, reply) => {
                         let _ = reply.send(Ok(()));
@@ -335,7 +312,6 @@ impl NodeActor {
         command_rx: mpsc::Receiver<Command>,
         emissions_rx: EmissionReceiver,
         metrics: MetricsHandle,
-        monitoring_event_sender: MonitoringEventSender,
         notify_tx: NotifySender,
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error>> {
@@ -379,7 +355,6 @@ impl NodeActor {
             block_fetcher_tx,
             validation_tx,
             block_receiver_tx,
-            monitoring_event_sender.clone(),
             share_validator.clone(),
             response_worker_tx,
         )?;
@@ -389,7 +364,6 @@ impl NodeActor {
             organise_rx,
             validation_tx_for_organise,
             chain_store_handle.clone(),
-            monitoring_event_sender,
             notify_tx,
             metrics.clone(),
             pplns_window.clone(),
@@ -697,16 +671,6 @@ impl NodeActor {
                 self.node.shutdown().unwrap();
                 return ControlFlow::Break(StopReason::Requested(reply));
             }
-            Command::GetPplnsShares(query, tx) => {
-                debug!(
-                    "Received GetPplnsShares command with limit: {}",
-                    query.limit
-                );
-                let result = self.node.handle_get_pplns_shares(query);
-                if tx.send(result).is_err() {
-                    error!("Failed to send GetPplnsShares response - receiver dropped");
-                }
-            }
             Command::GetPeerInfos(tx) => {
                 let infos = self.node.connection_tracker.get_peer_infos();
                 if tx.send(infos).is_err() {
@@ -813,71 +777,7 @@ fn confirmed_tip_progressed(last_seen: Option<BlockHash>, current: BlockHash) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounting::payout::simple_pplns::SimplePplnsShare;
-    use crate::command::GetPplnsShareQuery;
     use std::str::FromStr;
-    use tokio::sync::mpsc;
-
-    #[tokio::test]
-    async fn test_node_handle_get_pplns_shares_sends_correct_command() {
-        let (command_tx, mut command_rx) = mpsc::channel(32);
-        let node_handle = NodeHandle { command_tx };
-
-        let query = GetPplnsShareQuery {
-            limit: 42,
-            start_time: Some(1000),
-            end_time: Some(2000),
-        };
-
-        // Spawn the get_pplns_shares call in a separate task
-        let query_clone = query.clone();
-        let handle = tokio::spawn(async move { node_handle.get_pplns_shares(query_clone).await });
-
-        // Verify the correct command was sent
-        if let Some(Command::GetPplnsShares(received_query, tx)) = command_rx.recv().await {
-            assert_eq!(received_query.limit, query.limit);
-            assert_eq!(received_query.start_time, query.start_time);
-            assert_eq!(received_query.end_time, query.end_time);
-
-            // Send back a test response
-            let test_shares = vec![SimplePplnsShare::new(
-                1,
-                100,
-                "addr1".to_string(),
-                "worker1".to_string(),
-                1500,
-                "job1".to_string(),
-                "extra1".to_string(),
-                "nonce1".to_string(),
-            )];
-            let _ = tx.send(test_shares);
-        } else {
-            panic!("Expected GetPplnsShares command");
-        }
-
-        // Verify the result is returned correctly
-        let shares = handle.await.unwrap();
-        assert_eq!(shares.len(), 1);
-        assert_eq!(shares[0].n_time, 1500);
-    }
-
-    #[tokio::test]
-    async fn test_node_handle_get_pplns_shares_channel_send_error() {
-        // Create a channel with buffer size 0 and close the receiver
-        let (command_tx, command_rx) = mpsc::channel(1);
-        drop(command_rx); // Close the receiver to cause send error
-
-        let node_handle = NodeHandle { command_tx };
-
-        let query = GetPplnsShareQuery {
-            limit: 10,
-            start_time: None,
-            end_time: None,
-        };
-
-        let result = node_handle.get_pplns_shares(query).await;
-        assert_eq!(result.len(), 0);
-    }
 
     #[test]
     fn test_confirmed_tip_progressed_when_tip_changed() {

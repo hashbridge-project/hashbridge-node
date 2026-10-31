@@ -31,26 +31,19 @@ use u256::U256;
 
 /// A trait for implementing a payout distribution.
 ///
-/// payout::simple_pplns implements this trait to provide a payout
-/// distribution based on centralised PPLNS algorithm.
-///
-/// payout::share_chain_payout implements this trait from the share
-/// chain data.
+/// payout::sharechain_pplns implements this trait from the share chain
+/// data. Tests mock it.
 #[cfg_attr(test, mockall::automock)]
 pub trait PayoutDistribution {
     /// Fill distribution according to the the Payout mechanism.  The
     /// donation and fees amount have already been filled by the trait
     /// common implementation of get_outpoint_distribution
-    #[allow(clippy::too_many_arguments)]
     fn fill_distribution_from_shares(
         &mut self,
         distribution: &mut Vec<OutputPair>,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
-        bitcoin_difficulty: u128,
-        total_amount: bitcoin::Amount,
         remaining_total_amount: Amount,
-        bootstrap_address: Address,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
 
     /// Generate output distribution based on PPLNS shares weighted by difficulty.
@@ -61,10 +54,6 @@ pub trait PayoutDistribution {
     ///   passes the same tip it commits as `prev_share_blockhash`, so the
     ///   window it pays matches the one the validator reconstructs from
     ///   that prev, closing the read-tip-vs-payout-tip race.
-    /// * `bitcoin_difficulty` - Difficulty of the bitcoin block being paid for.
-    ///   Only Hydrapool's time-window PPLNS uses it, as its window target; the
-    ///   share chain window is `PPLNS_WINDOW_SHARES` mature shares and
-    ///   ignores it.
     /// * `total_amount` - Total bitcoin amount to distribute among contributors
     ///
     /// # Returns
@@ -73,7 +62,6 @@ pub trait PayoutDistribution {
         &mut self,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
-        bitcoin_difficulty: u128,
         total_amount: bitcoin::Amount,
         config: &StratumConfig<crate::config::Parsed>,
     ) -> Result<Vec<OutputPair>, Box<dyn Error + Send + Sync>> {
@@ -96,10 +84,7 @@ pub trait PayoutDistribution {
             &mut distribution,
             chain_store_handle,
             anchor,
-            bitcoin_difficulty,
-            total_amount,
             remaining_total_amount,
-            config.bootstrap_address().clone(),
         )?;
         Ok(distribution)
     }

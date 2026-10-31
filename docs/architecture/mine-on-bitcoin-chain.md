@@ -479,9 +479,6 @@ every node rebuilds the same coinbase. It is a deliberately stale share
   bitcoin prev, since a window has only about 2,000 distinct ones, so a
   distribution is a sum over the eligible groups.
 
-Hydrapool's time-window PPLNS mode does not use this window and is not
-affected.
-
 ## What the design costs
 
 - **A validity change**, needing a coordinated upgrade (see Deployment).

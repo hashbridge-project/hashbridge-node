@@ -18,12 +18,15 @@ accumulated in the metrics actor or computed live at scrape time.
 The response is assembled from two kinds of source:
 
 1. **Accumulated state** in the `MetricsActor`
-   (`p2poolv2_lib/src/accounting/stats/metrics.rs`). Counters and gauges
-   updated as shares are submitted and blocks are found. The actor owns
-   a `PoolMetrics` struct; `PoolMetrics::get_exposition()`
-   (`accounting/stats/prom.rs`) renders it to exposition text. This
-   state is periodically persisted to `pool/pool_stats.json` under the
-   log dir (`pool_local_stats.rs`) and reloaded on restart.
+   (`p2poolv2_lib/src/accounting/stats/metrics.rs`): the node's start
+   time and the block effort accumulator, which the organise worker feeds
+   as shares are confirmed and blocks are found. The actor owns a
+   `PoolMetrics` struct; `PoolMetrics::get_exposition()`
+   (`accounting/stats/prom.rs`) renders it to exposition text. Nothing in
+   it is persisted. (The per-share, per-user and per-worker counters the
+   stratum server fed, and the stats files it saved under
+   `logging.stats_dir`, went with the server: hubs mine over the hub IPC
+   and keep their own miners' statistics.)
 
 2. **Live scrape-time reads** added in the `/metrics` handler. These
    pull from other subsystems that already hold the data, so nothing
@@ -34,8 +37,7 @@ The response is assembled from two kinds of source:
    counters are read from the node actor (`NodeHandle::get_p2p_health`).
 
 ```
-mining.submit ---> MetricsActor (accumulated counters/gauges) --.
-organise/confirm -> MetricsActor (effort accumulator) ----------|
+organise/confirm -> MetricsActor (effort accumulator) ----------.
                                                                  |
 JobTracker (latest job template) --- live read at scrape -------+--> GET /metrics
 confirmed chain work (get_total_work) --- live read at scrape --|
@@ -52,10 +54,9 @@ series count bounded:
 
 - **Never** put an unbounded, high-churn value (per-share hash, per-job
   id) in a label.
-- Address- and worker-labeled series (`user_shares_valid_total`,
-  `worker_*`, `coinbase_output`, and the planned
-  `pplns_hashrate_distribution`) are bounded by the number of pool
-  participants. Acceptable, but watch the active worker count.
+- Address-labeled series (`coinbase_output` and the planned
+  `pplns_hashrate_distribution`) are bounded by the number of payees in
+  the window. Acceptable, but watch the payee count.
 - Block hashes are exposed only through `bitcoin_block_found_time_seconds`,
   one series per bitcoin block the pool has found. Blocks are rare, so
   this stays small while letting Grafana list every block with explorer
@@ -63,20 +64,16 @@ series count bounded:
 
 ## Metric reference
 
-### Share accounting (existing)
+### Node start time
 
 | Metric | Type | Source | Notes |
 |---|---|---|---|
-| `shares_accepted_total` | counter | actor | Accepted share count |
-| `accepted_difficulty_total` | counter | actor | Sum of accepted share difficulty |
-| `shares_rejected_total` | counter | actor | Rejected share count |
-| `best_share` / `best_share_ever` | gauge | actor | Highest true difficulty (session / all-time) |
-| `pool_difficulty` | gauge | actor | Current pool difficulty |
-| `start_time_seconds` / `last_update_seconds` | gauge | actor | Unix timestamps |
-| `user_shares_valid_total{btcaddress}` | counter | actor | Per-user valid shares (scaled by 2^32) |
-| `worker_shares_valid_total{btcaddress,workername}` | counter | actor | Per-worker valid shares |
-| `worker_best_share*{btcaddress,workername}` | gauge | actor | Per-worker best difficulty |
-| `worker_last_share_at{btcaddress,workername}` | gauge | actor | Per-worker last submission timestamp |
+| `start_time_seconds` | gauge | actor | Unix timestamp of the node's start |
+
+The stratum share accounting series (`shares_accepted_total`,
+`accepted_difficulty_total`, `shares_rejected_total`, `best_share`,
+`best_share_ever`, `pool_difficulty`, `last_update_seconds`, and the
+`user_*` and `worker_*` series) are gone with the stratum server.
 
 ### Coinbase reward distribution (existing) -- pool item #3
 
@@ -122,8 +119,8 @@ blocks carried by uncles.
 - **Not limited by Prometheus retention.** Every scrape carries the full
   list, so an instant query always shows every found block.
 
-The stratum submit handler still submits the block to bitcoind on a local
-find; it records nothing.
+The hub link (`hub_ipc/server.rs`) still submits the block to bitcoind when
+a hub's share meets the bitcoin target; it records nothing.
 
 **Grafana:**
 - *Blocks found*: Stat of `bitcoin_blocks_found_total` (instant).
@@ -181,8 +178,7 @@ gaps out, which is the honest reading -- no recent work, no hashrate.
 `rate(sharechain_work_total[1h])` (hashes/s), matching the 5m/1h pair
 on the node hashrate panel.
 This measures the whole pool (every node sees the full confirmed chain),
-not just locally connected miners. Expect gaps during sync and idle
-periods.
+not just this node's hubs. Expect gaps during sync and idle periods.
 
 ### Block effort (Release 1 + 2) -- pool item #5
 
@@ -273,9 +269,8 @@ coinbase distribution.
 
 - If the value is naturally accumulated as shares/blocks are processed,
   add it to `PoolMetrics`, update it via a `MetricsMessage`, and render
-  it in `get_exposition()`. Remember to persist it in
-  `pool_local_stats.rs` (both the `FilteredPoolMetrics` serializer and
-  `PoolMetrics::load_existing`) if it must survive restarts.
+  it in `get_exposition()`. The actor persists nothing, so a value that
+  must survive restarts belongs in the store instead.
 - If the value already lives in another subsystem, read it live in the
   `/metrics` handler instead of duplicating it into the actor.
 - Keep label sets bounded. Document the new metric in this file with its

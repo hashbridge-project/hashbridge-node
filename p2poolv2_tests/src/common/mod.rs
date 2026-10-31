@@ -40,14 +40,12 @@ pub fn default_test_config() -> Config {
         },
         store: StoreConfig {
             path: "test_chain.db".to_string(),
-            pplns_ttl_days: 3,
         },
         stratum: StratumConfig::new_for_test_default(),
         logging: LoggingConfig {
             console: Some(true),
             level: "info".to_string(),
             file: Some("./p2pool.log".to_string()),
-            stats_dir: "./logs/stats".to_string(),
         },
         api: ApiConfig {
             hostname: "127.0.0.1".to_string(),

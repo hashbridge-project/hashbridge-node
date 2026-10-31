@@ -2,34 +2,28 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::api::auth::auth_middleware;
 use crate::api::endpoints;
 use crate::api::error::ApiError;
-use crate::api::{auth::auth_middleware, websocket::websocket_handler};
 use axum::{
     Extension, Json, Router,
-    extract::{FromRef, Query, Request, State},
+    extract::{FromRef, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post},
 };
-use chrono::DateTime;
-use p2poolv2_lib::monitoring_events::MonitoringEventSender;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::stratum::work::tracker::{JobTracker, parse_coinbase};
 use p2poolv2_lib::{
-    accounting::{payout::simple_pplns::SimplePplnsShare, stats::metrics::MetricsHandle},
-    config::ApiConfig,
-    shares::chain::chain_store_handle::ChainStoreHandle,
-    store::found_block::FoundBlock,
+    accounting::stats::metrics::MetricsHandle, config::ApiConfig,
+    shares::chain::chain_store_handle::ChainStoreHandle, store::found_block::FoundBlock,
 };
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::oneshot;
 use tower_http::cors::CorsLayer;
-use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, trace, warn};
 
 #[derive(Clone)]
@@ -39,7 +33,6 @@ pub(crate) struct AppState {
     pub(crate) metrics_handle: MetricsHandle,
     pub(crate) tracker_handle: Arc<JobTracker>,
     pub(crate) node_handle: NodeHandle,
-    pub(crate) monitoring_event_sender: MonitoringEventSender,
     pub(crate) auth_user: Option<String>,
     pub(crate) auth_token: Option<String>,
 }
@@ -60,15 +53,7 @@ impl FromRef<AppState> for AppConfig {
     }
 }
 
-#[derive(Deserialize)]
-pub struct PplnsQuery {
-    limit: Option<u32>,
-    start_time: Option<String>,
-    end_time: Option<String>,
-}
-
-/// Build the axum router with REST routes (protected by auth middleware)
-/// and the WebSocket route (which handles its own auth via query param).
+/// Build the axum router: REST routes, all behind the auth middleware.
 fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
     async fn log_req(req: Request, next: Next) -> Result<Response, StatusCode> {
         let method = req.method().clone();
@@ -95,7 +80,6 @@ fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
     let authenticated_routes = Router::new()
         .route("/health", get(health_check))
         .route("/metrics", get(metrics))
-        .route("/pplns_shares", get(pplns_shares))
         .route("/peers", get(peers))
         .route("/chain_info", get(endpoints::chain_info::chain_info))
         .route("/shares", get(endpoints::shares::shares))
@@ -114,24 +98,7 @@ fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
             auth_middleware,
         ));
 
-    // Routes that handle their own auth or need none.
-    // WebSocket validates credentials via query param in its handler.
-    // Dashboard and static assets are served from disk via tower-http.
-    let static_dir = std::env::var("P2POOL_STATIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"));
-
-    let unauthenticated_routes = Router::new()
-        .route("/ws", get(websocket_handler))
-        .route_service(
-            "/dashboard",
-            ServeFile::new(static_dir.join("dashboard.html")),
-        )
-        .nest_service("/static", ServeDir::new(&static_dir));
-
-    let mut router = authenticated_routes
-        .merge(unauthenticated_routes)
-        .layer(middleware::from_fn(log_req));
+    let mut router = authenticated_routes.layer(middleware::from_fn(log_req));
 
     if app_config.cors_allowed {
         router = router.layer(CorsLayer::permissive())
@@ -148,7 +115,6 @@ pub async fn start_api_server(
     metrics_handle: MetricsHandle,
     tracker_handle: Arc<JobTracker>,
     node_handle: NodeHandle,
-    monitoring_event_sender: MonitoringEventSender,
     network: bitcoin::Network,
     pool_signature: Option<String>,
 ) -> Result<(oneshot::Sender<()>, u16), std::io::Error> {
@@ -164,7 +130,6 @@ pub async fn start_api_server(
         metrics_handle,
         tracker_handle,
         node_handle,
-        monitoring_event_sender,
         auth_user: config.auth_user.clone(),
         auth_token: config.auth_token.clone(),
     });
@@ -393,64 +358,6 @@ async fn unblock_ip(
     Ok(Json(serde_json::json!({"unblocked": body.ip})))
 }
 
-/// Returns PPLNS shares with optional time filtering and limit.
-async fn pplns_shares(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<PplnsQuery>,
-) -> Result<Json<Vec<SimplePplnsShare>>, ApiError> {
-    let limit = query.limit.unwrap_or(100);
-
-    if !(1..=endpoints::MAX_NUM_SHARES_IN_RESPONSE).contains(&limit) {
-        return Err(ApiError::BadRequest(format!(
-            "limit must be between 1 and {}, got {limit}",
-            endpoints::MAX_NUM_SHARES_IN_RESPONSE
-        )));
-    }
-
-    // Convert ISO 8601 strings to Unix timestamps
-    let start_time = match query.start_time.as_ref() {
-        Some(s) => match DateTime::parse_from_rfc3339(s) {
-            Ok(dt) => dt.timestamp() as u64,
-            Err(_) => {
-                return Err(ApiError::BadRequest(
-                    "Invalid start_time format, expected RFC 3339".into(),
-                ));
-            }
-        },
-        None => 0,
-    };
-
-    let end_time = match query.end_time.as_ref() {
-        Some(s) => match DateTime::parse_from_rfc3339(s) {
-            Ok(dt) => dt.timestamp() as u64,
-            Err(_) => {
-                return Err(ApiError::BadRequest(
-                    "Invalid end_time format, expected RFC 3339".into(),
-                ));
-            }
-        },
-        None => {
-            // Default to current time
-            let now = chrono::Utc::now();
-            now.timestamp() as u64
-        }
-    };
-
-    if end_time < start_time {
-        return Err(ApiError::BadRequest(
-            "end_time must not be before start_time".into(),
-        ));
-    }
-
-    let shares = state.chain_store_handle.get_pplns_shares_filtered(
-        Some(limit as usize),
-        Some(start_time),
-        Some(end_time),
-    );
-
-    Ok(Json(shares))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,7 +382,6 @@ mod tests {
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{Amount, Network, TxOut};
     use p2poolv2_lib::accounting::stats::metrics;
-    use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
     use p2poolv2_lib::shares::share_block::ShareBlock;
     use p2poolv2_lib::stratum::work::block_template::BlockTemplate;
     use p2poolv2_lib::stratum::work::coinbase::parse_address;
@@ -488,11 +394,7 @@ mod tests {
     /// Helper to build an AppState with the given NodeHandle for endpoint tests.
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
         let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-        let metrics_temp = tempfile::tempdir().unwrap();
-        let metrics_handle =
-            metrics::start_metrics(metrics_temp.path().to_str().unwrap().to_string())
-                .await
-                .unwrap();
+        let metrics_handle = metrics::start_metrics();
         let tracker_handle = start_tracker_actor();
         let state = Arc::new(AppState {
             app_config: AppConfig {
@@ -504,7 +406,6 @@ mod tests {
             metrics_handle,
             tracker_handle,
             node_handle,
-            monitoring_event_sender: create_monitoring_event_channel().0,
             auth_user: None,
             auth_token: None,
         });
@@ -636,10 +537,7 @@ mod tests {
     async fn test_metrics_endpoint_exposes_coinbase_split() {
         let tracker_handle = start_tracker_actor();
 
-        let temp_dir = tempfile::tempdir().unwrap();
-        let metrics_handle = metrics::start_metrics(temp_dir.path().to_str().unwrap().to_string())
-            .await
-            .unwrap();
+        let metrics_handle = metrics::start_metrics();
 
         //  Use Signet Addresses
         let address = parse_address(
@@ -738,7 +636,6 @@ mod tests {
             metrics_handle,
             tracker_handle,
             node_handle,
-            monitoring_event_sender: create_monitoring_event_channel().0,
             auth_user: None,
             auth_token: None,
         });
@@ -756,74 +653,10 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_pplns_shares_rejects_limit_zero() {
-        let node_handle = NodeHandle::new_for_test();
-        let (state, _temp_dir) = build_test_state(node_handle).await;
-
-        let query = Query(PplnsQuery {
-            limit: Some(0),
-            start_time: None,
-            end_time: None,
-        });
-
-        let result = pplns_shares(State(state), query).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_pplns_shares_rejects_limit_above_max() {
-        let node_handle = NodeHandle::new_for_test();
-        let (state, _temp_dir) = build_test_state(node_handle).await;
-
-        let query = Query(PplnsQuery {
-            limit: Some(1001),
-            start_time: None,
-            end_time: None,
-        });
-
-        let result = pplns_shares(State(state), query).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_pplns_shares_rejects_end_before_start() {
-        let node_handle = NodeHandle::new_for_test();
-        let (state, _temp_dir) = build_test_state(node_handle).await;
-
-        let query = Query(PplnsQuery {
-            limit: None,
-            start_time: Some("2025-01-02T00:00:00Z".to_string()),
-            end_time: Some("2025-01-01T00:00:00Z".to_string()),
-        });
-
-        let result = pplns_shares(State(state), query).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_pplns_shares_defaults_limit() {
-        let node_handle = NodeHandle::new_for_test();
-        let (state, _temp_dir) = build_test_state(node_handle).await;
-
-        let query = Query(PplnsQuery {
-            limit: None,
-            start_time: None,
-            end_time: None,
-        });
-
-        let result = pplns_shares(State(state), query).await;
-        assert!(result.is_ok());
-    }
-
     /// Build an AppState with auth credentials configured.
     async fn build_auth_test_state() -> (Arc<AppState>, tempfile::TempDir, String) {
         let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-        let metrics_temp = tempfile::tempdir().unwrap();
-        let metrics_handle =
-            metrics::start_metrics(metrics_temp.path().to_str().unwrap().to_string())
-                .await
-                .unwrap();
+        let metrics_handle = metrics::start_metrics();
         let tracker_handle = start_tracker_actor();
         let node_handle = NodeHandle::new_for_test();
 
@@ -846,7 +679,6 @@ mod tests {
             metrics_handle,
             tracker_handle,
             node_handle,
-            monitoring_event_sender: create_monitoring_event_channel().0,
             auth_user: Some(username.to_string()),
             auth_token: Some(token),
         });
@@ -903,89 +735,6 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
     }
 
-    /// Start a real HTTP server on a random port and return (base_url, shutdown_tx).
-    ///
-    /// WebSocket upgrade tests need a real TCP connection because axum's
-    /// WebSocketUpgrade extractor rejects non-upgradeable requests with 426.
-    async fn start_test_server(state: Arc<AppState>) -> (String, oneshot::Sender<()>) {
-        let app = build_router(state.clone(), state.app_config.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-                .unwrap();
-        });
-
-        (format!("http://{addr}"), shutdown_tx)
-    }
-
-    #[tokio::test]
-    async fn test_ws_without_token_returns_401() {
-        let (state, _temp_dir, _base64_credentials) = build_auth_test_state().await;
-        let (base_url, _shutdown_tx) = start_test_server(state).await;
-
-        let response = reqwest::Client::new()
-            .get(format!("{base_url}/ws"))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 401);
-    }
-
-    #[tokio::test]
-    async fn test_ws_with_valid_token_param_upgrades() {
-        let (state, _temp_dir, base64_credentials) = build_auth_test_state().await;
-        let (base_url, _shutdown_tx) = start_test_server(state).await;
-
-        let response = reqwest::Client::new()
-            .get(format!("{base_url}/ws?token={base64_credentials}"))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .send()
-            .await
-            .unwrap();
-
-        // 101 Switching Protocols means the upgrade succeeded
-        assert_eq!(response.status(), 101);
-    }
-
-    #[tokio::test]
-    async fn test_ws_with_auth_header_only_does_not_upgrade() {
-        let (state, _temp_dir, base64_credentials) = build_auth_test_state().await;
-        let (base_url, _shutdown_tx) = start_test_server(state).await;
-
-        // Auth header alone should NOT authenticate the WebSocket route
-        let response = reqwest::Client::new()
-            .get(format!("{base_url}/ws"))
-            .header("Authorization", format!("Basic {base64_credentials}"))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .send()
-            .await
-            .unwrap();
-
-        assert_ne!(
-            response.status(),
-            101,
-            "WebSocket upgrade should not succeed with only an Authorization header"
-        );
-    }
-
     #[tokio::test]
     async fn test_cors_headers_present_when_enabled() {
         use tower::ServiceExt;
@@ -993,11 +742,7 @@ mod tests {
         let node_handle = NodeHandle::new_for_test();
         let (chain_store_handle, _temp_dir) =
             p2poolv2_lib::test_utils::setup_test_chain_store_handle(true).await;
-        let metrics_temp = tempfile::tempdir().unwrap();
-        let metrics_handle =
-            metrics::start_metrics(metrics_temp.path().to_str().unwrap().to_string())
-                .await
-                .unwrap();
+        let metrics_handle = metrics::start_metrics();
         let tracker_handle = start_tracker_actor();
 
         let state = Arc::new(AppState {
@@ -1010,7 +755,6 @@ mod tests {
             metrics_handle,
             tracker_handle,
             node_handle,
-            monitoring_event_sender: create_monitoring_event_channel().0,
             auth_user: None,
             auth_token: None,
         });

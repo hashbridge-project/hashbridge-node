@@ -2,13 +2,13 @@
 
 limit_req_zone $binary_remote_addr zone=p2poolv2_api:10m rate={{ p2poolv2_nginx_rate_limit }};
 
-# --- P2Poolv2 API and dashboard ---
+# --- P2Poolv2 API ---
 
 server {
     server_name {{ p2poolv2_domain }};
 
     location = / {
-        return 302 /dashboard;
+        return 302 /chain_info;
     }
 
     location / {
@@ -28,10 +28,6 @@ server {
 
         proxy_connect_timeout 10s;
         proxy_read_timeout 60s;
-
-        # WebSocket support
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
     }
 
     listen [::]:443 ssl ipv6only=on;

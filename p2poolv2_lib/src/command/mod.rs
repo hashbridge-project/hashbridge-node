@@ -2,24 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::node::connection_tracker::PeerInfoResponse;
 use crate::node::messages::Message;
 use crate::node::p2p_health::P2pHealth;
 use std::error::Error;
 use std::net::IpAddr;
 use tokio::sync::oneshot;
-
-/// Struct for queruying the PPLNS shares from the node
-#[derive(Debug, Clone)]
-pub struct GetPplnsShareQuery {
-    /// Maximum number of shares to return
-    pub limit: usize,
-    /// Optional start time (unix timestamp in seconds) to filter shares
-    pub start_time: Option<u64>,
-    /// Optional end time (unix timestamp in seconds) to filter shares
-    pub end_time: Option<u64>,
-}
 
 /// Commands for communication between node handle and actor
 /// We allow large enum variants because we want to avoid heap allocations for these frequently used messages
@@ -38,8 +26,6 @@ pub enum Command {
     GetPeers(oneshot::Sender<Vec<libp2p::PeerId>>),
     /// Command to shutdown node
     Shutdown(oneshot::Sender<()>),
-    /// Get PPLNS shares from the node with optional filtering
-    GetPplnsShares(GetPplnsShareQuery, oneshot::Sender<Vec<SimplePplnsShare>>),
     /// Get enriched info for all connected peers
     GetPeerInfos(oneshot::Sender<Vec<PeerInfoResponse>>),
     /// Add an IP to the runtime blocklist

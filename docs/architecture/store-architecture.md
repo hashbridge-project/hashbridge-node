@@ -53,7 +53,6 @@ impl StoreWriter {
 pub enum WriteCommand {
     AddShare { share, height, chain_work, confirm_txs, reply },
     SetupGenesis { genesis, reply },
-    AddPplnsShare { pplns_share, reply },
     SetChainTip { hash },  // Fire-and-forget
     // ... more commands
 }

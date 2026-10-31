@@ -18,12 +18,8 @@ pub mod column_families;
 pub mod dag_store;
 pub mod found_block;
 pub mod organise;
-mod pplns_shares;
 pub mod prune_blocks;
-mod prune_shares;
 pub mod share_store;
-pub mod stored_user;
-pub mod user;
 pub mod writer;
 
 /// A store for share blocks.
@@ -179,14 +175,6 @@ impl Store {
         uncles_opts.set_merge_operator_associative("blockhash_list_merge", blockhash_list_merge);
         let uncles_cf = ColumnFamilyDescriptor::new(ColumnFamily::Uncles, uncles_opts);
 
-        let share_cf = ColumnFamilyDescriptor::new(ColumnFamily::Share, RocksDbOptions::default());
-        let user_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::User, Self::cf_options_with_bloom());
-        let user_index_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::UserIndex, RocksDbOptions::default());
-        let metadata_cf =
-            ColumnFamilyDescriptor::new(ColumnFamily::Metadata, RocksDbOptions::default());
-
         let header_cf =
             ColumnFamilyDescriptor::new(ColumnFamily::Header, Self::cf_options_with_bloom());
 
@@ -209,10 +197,6 @@ impl Store {
             uncles_cf,
             block_index_cf,
             block_height_cf,
-            share_cf,
-            user_cf,
-            user_index_cf,
-            metadata_cf,
             header_cf,
             template_merkle_branches_cf,
             bitcoin_coinbase_cf,
@@ -843,6 +827,54 @@ mod tests {
             "names: {names:?}"
         );
         assert!(names.contains(&String::from(ColumnFamily::Header)));
+    }
+
+    /// A store a node wrote while it ran a stratum server holds the Hydrapool
+    /// accounting column families and the unused `metadata` one. It opens,
+    /// keeps its share chain and loses them.
+    #[test]
+    fn test_store_with_hydrapool_column_families_opens_and_drops_them() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().to_str().unwrap().to_string();
+        let blockhash = BlockHash::from_byte_array([0x5c; 32]);
+        {
+            let store = Store::new(path.clone(), false).unwrap();
+            let mut batch = Store::get_write_batch();
+            store
+                .set_height_to_blockhash(&blockhash, 5, &mut batch)
+                .unwrap();
+            store.commit_batch(batch).unwrap();
+        }
+        {
+            let mut options = RocksDbOptions::default();
+            options.create_missing_column_families(true);
+            let mut names = DB::list_cf(&options, &path).unwrap();
+            names.push("share".to_string());
+            names.push("user".to_string());
+            names.push("user_index".to_string());
+            names.push("metadata".to_string());
+            let descriptors: Vec<ColumnFamilyDescriptor> = names
+                .iter()
+                .map(|name| ColumnFamilyDescriptor::new(name, Store::obsolete_cf_options()))
+                .collect();
+            let db = DB::open_cf_descriptors(&options, &path, descriptors).unwrap();
+            let share_cf = db.cf_handle("share").unwrap();
+            db.put_cf(&share_cf, b"share key", b"pplns share").unwrap();
+            let user_cf = db.cf_handle("user").unwrap();
+            db.put_cf(&user_cf, b"user id", b"btcaddress").unwrap();
+        }
+
+        let store = Store::new(path.clone(), false).unwrap();
+
+        assert_eq!(store.get_blockhashes_for_height(5), vec![blockhash]);
+        let names = DB::list_cf(&RocksDbOptions::default(), &path).unwrap();
+        assert!(!names.contains(&"share".to_string()), "names: {names:?}");
+        assert!(!names.contains(&"user".to_string()), "names: {names:?}");
+        assert!(
+            !names.contains(&"user_index".to_string()),
+            "names: {names:?}"
+        );
+        assert!(!names.contains(&"metadata".to_string()), "names: {names:?}");
     }
 
     /// A store written before payee lists has no `payee_lists` column family.

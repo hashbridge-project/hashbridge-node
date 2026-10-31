@@ -1107,8 +1107,8 @@ mod tests {
     use crate::shares::witness_commitment::WitnessCommitment;
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership};
     use crate::store::writer::StoreError;
-    use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
     use crate::stratum::work::block_template::BlockTemplate;
+    use crate::stratum::work::coinbase::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
     use crate::stratum::work::gbt::build_merkle_branches_for_template;
     use crate::test_utils::{
         TEST_COINBASE_NSECS, TestShareBlockBuilder, build_block_from_work_components,

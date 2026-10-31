@@ -43,7 +43,7 @@ pub struct SimEmitter {
     /// RPC client used to submit a real regtest block on a statistical block-find.
     bitcoindrpc: BitcoindRpcClient,
     /// Private job tracker: the emitter inserts a job and immediately reads it
-    /// back, so it does not share the stratum server's tracker.
+    /// back, so it does not share the hub link's tracker.
     tracker: Arc<JobTracker>,
 }
 

@@ -29,11 +29,6 @@
       vars:
         p2poolv2_instance: "{{ instance.instance }}"
         p2poolv2_p2p_listen_address: "{{ instance.p2p_listen_address }}"
-        p2poolv2_stratum_port: "{{ instance.stratum_port }}"
-        p2poolv2_start_difficulty: "{{ instance.start_difficulty }}"
-        p2poolv2_minimum_difficulty: "{{ instance.minimum_difficulty }}"
-        p2poolv2_solo_address: "{{ instance.solo_address }}"
-        p2poolv2_bootstrap_address: "{{ instance.bootstrap_address }}"
         p2poolv2_bitcoin_network: "{{ instance.bitcoin_network }}"
         p2poolv2_bitcoin_rpc_url: "{{ instance.bitcoin_rpc_url }}"
         p2poolv2_bitcoin_rpc_user: "{{ instance.bitcoin_rpc_user }}"
@@ -42,7 +37,8 @@
         p2poolv2_api_hostname: "{{ instance.api_hostname | default('127.0.0.1') }}"
         p2poolv2_api_port: "{{ instance.api_port }}"
         p2poolv2_pool_signature: "{{ instance.pool_signature | default('') }}"
-        p2poolv2_pool_mode: "{{ instance.pool_mode | default('p2poolv2') }}"
+        p2poolv2_hub_ipc_listen: "{{ instance.hub_ipc_listen | default('') }}"
+        p2poolv2_hub_ipc_token: "{{ instance.hub_ipc_token | default('') }}"
         p2poolv2_dial_peers: "{{ instance.dial_peers | default([]) }}"
         p2poolv2_blocked_ips: "{{ instance.blocked_ips | default([]) }}"
         p2poolv2_max_established_incoming: "{{ instance.max_established_incoming | default(100) }}"
@@ -51,8 +47,6 @@
         p2poolv2_api_auth_user: "{{ instance.api_auth_user | default('') }}"
         p2poolv2_api_auth_token: "{{ instance.api_auth_token | default('') }}"
         p2poolv2_external_address: "{{ instance.external_address | default('') }}"
-        p2poolv2_wait_for_chain_sync: "{{ instance.wait_for_chain_sync | default(true) }}"
-        p2poolv2_stats_dir: "{{ instance.stats_dir | default('/var/lib/p2poolv2/' ~ instance.instance ~ '/stats') }}"
       loop: "{{ p2poolv2_instances }}"
       loop_control:
         loop_var: instance

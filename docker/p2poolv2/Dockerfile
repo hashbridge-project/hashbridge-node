@@ -68,9 +68,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /p2poolv2
 VOLUME /p2poolv2
 
-# stratum, api, p2p
-EXPOSE 3333 \
-    46884 \
+# api, p2p. The hub link ([hub_ipc] listen) is left unexposed on purpose:
+# hubs reach it on the host or a private network only.
+EXPOSE 46884 \
     6884
 
 # Set sane container defaults
@@ -82,10 +82,6 @@ ENV RUST_BACKTRACE=full \
 COPY --from=builder /usr/local/cargo/bin/p2poolv2 /usr/local/bin/p2poolv2
 COPY --from=builder /usr/local/cargo/bin/p2poolv2_cli /usr/local/bin/p2poolv2_cli
 COPY config-docker.sample.toml /etc/p2poolv2/config.toml
-
-# Set up dashboard
-COPY p2poolv2_api/static /var/www/dashboard
-ENV P2POOL_STATIC_DIR=/var/www/dashboard
 
 LABEL org.opencontainers.image.source=https://github.com/p2poolv2/p2poolv2
 LABEL org.opencontainers.image.description="P2Poolv2 is a peer-to-peer Bitcoin mining pool where miners coordinate directly and verify their rewards without centralized operators."

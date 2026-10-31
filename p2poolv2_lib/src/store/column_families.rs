@@ -9,10 +9,6 @@ pub enum ColumnFamily {
     Uncles,
     BlockIndex,
     BlockHeight,
-    Share,
-    User,
-    UserIndex,
-    Metadata,
     Header,
     TemplateMerkleBranches,
     BitcoinCoinbase,
@@ -27,10 +23,6 @@ impl ColumnFamily {
             ColumnFamily::Uncles => "uncles",
             ColumnFamily::BlockIndex => "block_index",
             ColumnFamily::BlockHeight => "block_height",
-            ColumnFamily::Share => "share",
-            ColumnFamily::User => "user",
-            ColumnFamily::UserIndex => "user_index",
-            ColumnFamily::Metadata => "metadata",
             ColumnFamily::Header => "header",
             ColumnFamily::TemplateMerkleBranches => "template_merkle_branches",
             ColumnFamily::BitcoinCoinbase => "bitcoin_coinbase",
@@ -40,11 +32,13 @@ impl ColumnFamily {
     }
 }
 
-/// Column families of the sharechain transaction layer, which shares no
-/// longer carry. `Store::new` drops them from a store an earlier version
-/// wrote, since RocksDB refuses to open a store without naming every column
-/// family it holds.
-pub(crate) const OBSOLETE_COLUMN_FAMILIES: [&str; 7] = [
+/// Column families this version no longer uses. `Store::new` drops them from
+/// a store an earlier version wrote, since RocksDB refuses to open a store
+/// without naming every column family it holds:
+/// - the sharechain transaction layer, which shares no longer carry;
+/// - Hydrapool accounting (PPLNS shares and stratum users), gone with the
+///   stratum server, and `metadata`, which nothing ever wrote.
+pub(crate) const OBSOLETE_COLUMN_FAMILIES: [&str; 11] = [
     "block_txids",
     "txids_blocks",
     "bitcoin_txids",
@@ -52,6 +46,10 @@ pub(crate) const OBSOLETE_COLUMN_FAMILIES: [&str; 7] = [
     "outputs",
     "tx",
     "spends_index",
+    "share",
+    "user",
+    "user_index",
+    "metadata",
 ];
 
 impl std::ops::Deref for ColumnFamily {

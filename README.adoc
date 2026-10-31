@@ -14,14 +14,20 @@ Apache-2.0, and its authors' copyright. Changes made here carry
 
 Differences from upstream so far:
 
-* `mining.set_pool_signature`, a per-session coinbase signature for hubs.
+* Hubs are the only miners. The node runs no stratum server: a hub connects
+  over the hub link (below) and its miners connect to the hub. Hydrapool
+  accounting (`mode = "hydrapool"`, `/pplns_shares`, `p2poolv2_cli
+  pplns-shares`), the dashboard and the `/ws` WebSocket API are gone too,
+  with the config keys only they read; a config that still sets them loads,
+  and they are ignored.
 * A new genesis key on every network, and the `/hashbridge/` protocol prefix.
 * `network.node_key_file`: a peer ID that survives restarts.
 * DNS names in `dial_peers` (`/dns4/host/tcp/6884`).
 * The hub link (`[hub_ipc]`, HashBridge ADR-006), version 3: a hub takes work
   and submits shares over an authenticated CBOR connection. Its `SetRoot`
-  names the ledger root and payee list every job commits, and a
-  `SubmitResult` waits for the share chain's verdict on the share.
+  names the ledger root and payee list every job commits, in place of the
+  coinbase's 36-byte pool signature, and a `SubmitResult` waits for the share
+  chain's verdict on the share.
 * No sharechain transactions: a share block carries its header, bitcoin
   coinbase and merkle branch only, and `bitcoinconsensus` is gone.
 * No share chain address: a share header names only its bitcoin payout
@@ -123,33 +129,13 @@ p2poolv2_cli --help
 
 . Edit the `config.toml` as required.
 .. At the very least you need to provide the bitcoind rpc details under the `[bitcoinrpc]` section.
+.. Set `[hub_ipc]` `listen` and `token` so a HashBridge hub can connect,
+   keeping the listen address on the host or a private network, and give
+   `[stratum] pool_signature` exactly 36 bytes: a hub's jobs carry
+   `"HBR1" || root` in its place.
 . Run P2Poolv2 `p2poolv2 config.toml`
-. Point your miners to `<yourhost>:<your stratum port in config.toml>`
-
-=== Enable Dashboard
-
-P2Poolv2 includes a web dashboard for monitoring your node. The static
-assets are distributed as a separate `dashboard.tar.gz` archive.
-
-. Download and extract the dashboard assets:
-+
-[,shell]
-----
-curl --proto '=https' --tlsv1.2 -LsSf -o dashboard.tar.gz https://github.com/p2poolv2/p2poolv2/releases/latest/download/dashboard.tar.gz
-tar xzf dashboard.tar.gz
-----
-
-. Set the `P2POOL_STATIC_DIR` environment variable to point to the extracted directory:
-+
-[,shell]
-----
-export P2POOL_STATIC_DIR=/path/to/static
-----
-
-. Access the dashboard at `http://<your api hostname>:<your api port>/dashboard`
-
-If `P2POOL_STATIC_DIR` is not set, the dashboard is not available when
-running from a release binary.
+. Point your hub at the `[hub_ipc]` address with the same token. Miners
+  connect to the hub, not to the node: the node runs no stratum server.
 
 === Grafana dashboards
 

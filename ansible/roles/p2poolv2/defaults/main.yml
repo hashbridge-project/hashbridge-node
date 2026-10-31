@@ -27,7 +27,6 @@ p2poolv2_source_stamp: "{{ p2poolv2_bin_dir }}/.source-commit"
 
 # Installation paths
 p2poolv2_bin_dir: "/opt/p2poolv2/bin"
-p2poolv2_static_dir: "/opt/p2poolv2/share/static"
 p2poolv2_config_dir: "/etc/p2poolv2"
 
 # System user
@@ -55,16 +54,8 @@ p2poolv2_dial_timeout_secs: 30
 
 # --- Store config ---
 p2poolv2_store_path: "/var/lib/p2poolv2/{{ p2poolv2_instance }}/store.db"
-p2poolv2_pplns_ttl_days: 7
 
-# --- Stratum config ---
-p2poolv2_stratum_hostname: "0.0.0.0"
-p2poolv2_stratum_port: 3333
-p2poolv2_start_difficulty: 10000
-p2poolv2_minimum_difficulty: 100
-# p2poolv2_maximum_difficulty:
-p2poolv2_solo_address: ""
-p2poolv2_bootstrap_address: ""
+# --- Mining pipeline config ([stratum]; the node runs no stratum server) ---
 # p2poolv2_donation_address: ""
 # p2poolv2_donation: 0
 # p2poolv2_fee_address: ""
@@ -73,10 +64,16 @@ p2poolv2_bootstrap_address: ""
 p2poolv2_zmq_endpoint: "tcp://127.0.0.1:28332"
 p2poolv2_bitcoin_network: "main"
 p2poolv2_version_mask: "1fffffe0"
-# p2poolv2_pool_signature: "P2Poolv2"
-# p2poolv2_max_connections: 1000
-p2poolv2_pool_mode: "p2poolv2"
-p2poolv2_wait_for_chain_sync: true
+# A hub's jobs carry "HBR1" || its ledger root in place of the pool
+# signature, so a node serving hubs needs a signature of exactly 36 bytes.
+# p2poolv2_pool_signature: "HashBridge-node/36-bytes/HBR1+root.."
+
+# --- Hub link config ([hub_ipc]) ---
+# Where HashBridge hubs connect, and the token they present. Empty listen
+# leaves the section out, so no hub can connect. Keep it on localhost or a
+# private network.
+p2poolv2_hub_ipc_listen: ""
+p2poolv2_hub_ipc_token: ""
 
 # --- Bitcoin RPC config ---
 # Always localhost -- never bind to 0.0.0.0
@@ -90,7 +87,6 @@ p2poolv2_bitcoin_rpc_pass: ""
 p2poolv2_log_file: ""
 p2poolv2_log_level: "info"
 p2poolv2_log_console: true
-p2poolv2_stats_dir: "/var/lib/p2poolv2/{{ p2poolv2_instance }}/stats"
 
 # --- API config ---
 # Bind to localhost only -- nginx proxies public access

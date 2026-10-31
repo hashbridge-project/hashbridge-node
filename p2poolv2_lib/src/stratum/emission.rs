@@ -11,10 +11,7 @@ use bitcoin::block::Header;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-/// A share emitted by stratum for the share chain.
-///
-/// Only P2Poolv2 mode emits. Hydrapool PPLNS shares go to the PPLNS share
-/// worker instead (`accounting::payout::simple_pplns::share_worker`).
+/// A share a hub mined (or the sim built) for the share chain.
 pub struct Emission {
     pub header: Header,
     pub blocktemplate: Arc<BlockTemplate>,

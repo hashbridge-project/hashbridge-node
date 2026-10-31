@@ -29,8 +29,7 @@ and a store written before it holds another chain: start from a new one.
   fallbacks they came through. The window's cache keeps one copy of each
   distinct list, so its memory grows with the lists in the window, about
   4 KiB per 256-payee list, rather than with the shares that carry them.
-  Stratum miners' shares carry an empty list; a hub names its own over the
-  hub IPC.
+  A hub names its list over the hub IPC; sim shares carry an empty one.
   `/share` and `/shares` report each share's `payee_root` and `payees`, and
   the CLI `share` its `payee_root` (and `payees` with `--full`). The genesis
   share commits the empty list, so every genesis hash changes again.
@@ -78,6 +77,30 @@ and a store written before it holds another chain: start from a new one.
   option, the CLI `address` command, the share chain address in the API, CLI,
   WebSocket and dashboard output, and the `p2poolv2_wallet` crate. A node no
   longer needs a share chain address to accept hubs.
+- Everything but the hub link that mined on the node (HashBridge ADR-006
+  step 6): only hubs mine, over the hub IPC. Gone are the stratum server
+  (sessions, vardiff, the message handlers, username and password parsing),
+  Hydrapool accounting (the `hydrapool` pool mode, its time-window PPLNS
+  payout, the PPLNS share and stratum user stores, the `/pplns_shares`
+  endpoint and the CLI `pplns-shares` command, the
+  `hydrapool-pplns-accounting` feature), the dashboard (`/dashboard`,
+  `/static`), the `/ws` WebSocket API and the share and peer events only it
+  read. The mining pipeline (templates, coinbase, jobs, block submission)
+  stays behind the hub link. `/metrics` loses the series the stratum server
+  fed: `shares_accepted_total`, `accepted_difficulty_total`,
+  `shares_rejected_total`, `best_share`, `best_share_ever`,
+  `pool_difficulty`, `last_update_seconds` and the `user_*` and `worker_*`
+  series; the stats files under `logging.stats_dir` are no longer written.
+  The config keys `[stratum] hostname`, `port`, `start_difficulty`,
+  `minimum_difficulty`, `maximum_difficulty`, `solo_address`,
+  `bootstrap_address`, `ignore_difficulty`, `max_connections`,
+  `wait_for_chain_sync` and `mode`, `[store] pplns_ttl_days` and
+  `[logging] stats_dir` go too; a config that still sets them loads, and
+  they are ignored, but a node that ran in `hydrapool` mode now runs the
+  share chain. The `[stratum]` section keeps its name for the keys that
+  remain. Opening a store drops the `share`, `user`, `user_index` and
+  never-written `metadata` column families, so an existing store keeps
+  working. The node no longer exposes port 3333.
 
 ## [v0.16.2] - 2026-10-21
 

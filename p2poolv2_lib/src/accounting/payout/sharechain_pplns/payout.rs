@@ -20,7 +20,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::payee::PayeeLimits;
-use bitcoin::{Address, Amount, BlockHash};
+use bitcoin::{Amount, BlockHash};
 use std::error::Error;
 use std::sync::{Arc, RwLock};
 
@@ -73,17 +73,13 @@ impl PayoutDistribution for Payout {
     /// Fill payout distribution from the incrementally maintained PPLNS window.
     ///
     /// The window is `PPLNS_WINDOW_SHARES` shares below the ones not yet
-    /// mature for the paying share, so the bitcoin difficulty plays no part.
-    /// An empty window is an error.
+    /// mature for the paying share. An empty window is an error.
     fn fill_distribution_from_shares(
         &mut self,
         distribution: &mut Vec<OutputPair>,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
-        _bitcoin_difficulty: u128,
-        _total_amount: bitcoin::Amount,
         remaining_total_amount: Amount,
-        _bootstrap_address: Address,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if remaining_total_amount == Amount::ZERO {
             return Ok(());
@@ -162,7 +158,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let error = payout
-            .get_output_distribution(&mock, genesis_hash, 1000, total_amount, &config)
+            .get_output_distribution(&mock, genesis_hash, total_amount, &config)
             .unwrap_err();
 
         assert!(
@@ -205,7 +201,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let result = payout
-            .get_output_distribution(&mock, tip_hash, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         assert_eq!(result.len(), 1);
@@ -257,7 +253,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let result = payout
-            .get_output_distribution(&mock, tip_hash, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         assert_eq!(result.len(), 2);
@@ -330,7 +326,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let result = payout
-            .get_output_distribution(&mock, anchor, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, anchor, total_amount, &config)
             .unwrap();
 
         // Only header1's miner is paid; header2 (the newer tip) is excluded.
@@ -388,7 +384,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let result = payout
-            .get_output_distribution(&mock, tip_hash, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         // Uncle gets 9/10 of its difficulty, nephew gets base * 10 + 1/10 of uncle's difficulty.
@@ -472,7 +468,7 @@ mod tests {
         let config = make_test_config();
         let total_amount = Amount::from_sat(100_000_000);
         let result = payout
-            .get_output_distribution(&mock, tip_hash, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         // Nephew gets base * 10 + 1/10 of each uncle's difficulty
@@ -495,8 +491,7 @@ mod tests {
     }
 
     /// The window is the last `max_window_shares` shares: with a one-share
-    /// window only the newest share is paid. The bitcoin difficulty passed in
-    /// is far below the chain's work and plays no part.
+    /// window only the newest share is paid.
     #[test]
     fn test_window_of_one_share_pays_only_the_newest() {
         let genesis_hash = BlockHash::all_zeros();
@@ -507,9 +502,6 @@ mod tests {
         let header3 = build_test_header(&header2.block_hash().to_string(), PUBKEY_3G, 2);
         let miner3 = header3.miner_bitcoin_address.to_string();
         let tip_hash = header3.block_hash();
-
-        // Difficulty per share (from bits)
-        let single_share_difficulty = header1.get_difficulty(bitcoin::Network::Signet);
 
         // Newest-to-oldest order
         let confirmed_headers = vec![
@@ -552,13 +544,7 @@ mod tests {
         let total_amount = Amount::from_sat(100_000_000);
 
         let result = payout
-            .get_output_distribution(
-                &mock,
-                tip_hash,
-                single_share_difficulty,
-                total_amount,
-                &config,
-            )
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         // Only the newest share (header3) should be included
@@ -567,8 +553,7 @@ mod tests {
         assert_eq!(result[0].amount, total_amount);
     }
 
-    /// With a two-share window, the two newest of three shares are paid,
-    /// however small the bitcoin difficulty.
+    /// With a two-share window, the two newest of three shares are paid.
     #[test]
     fn test_window_of_two_shares_pays_the_two_newest() {
         let genesis_hash = BlockHash::all_zeros();
@@ -580,8 +565,6 @@ mod tests {
         let miner2 = header2.miner_bitcoin_address.to_string();
         let miner3 = header3.miner_bitcoin_address.to_string();
         let tip_hash = header3.block_hash();
-
-        let single_share_difficulty = header1.get_difficulty(bitcoin::Network::Signet);
 
         // Newest-to-oldest order
         let confirmed_headers = vec![
@@ -624,13 +607,7 @@ mod tests {
         let total_amount = Amount::from_sat(100_000_000);
 
         let result = payout
-            .get_output_distribution(
-                &mock,
-                tip_hash,
-                single_share_difficulty,
-                total_amount,
-                &config,
-            )
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         assert_eq!(result.len(), 2);
@@ -703,7 +680,7 @@ mod tests {
         let total_amount = Amount::from_sat(100_000_000);
 
         let result = payout
-            .get_output_distribution(&mock, tip_hash, u128::MAX, total_amount, &config)
+            .get_output_distribution(&mock, tip_hash, total_amount, &config)
             .unwrap();
 
         // Should have 3 addresses: miner A, miner B (uncle), miner C (nephew)

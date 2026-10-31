@@ -16,7 +16,7 @@ publish.workspace = true
 [dependencies]
 p2poolv2_lib = { workspace = true }
 bitcoin = { workspace = true }
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -26,9 +26,8 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 subtle = "2"
-tower-http = { version = "0.7", features = ["fs", "cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 
 [dev-dependencies]
 p2poolv2_lib = { workspace = true, features = ["test-utils"] }
@@ -39,7 +38,6 @@ tower = { workspace = true }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
-reqwest = { workspace = true, features = ["json"] }
 
 [lib]
 name = "p2poolv2_api"

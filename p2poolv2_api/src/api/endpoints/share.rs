@@ -275,7 +275,6 @@ mod tests {
     use crate::api::server::{AppConfig, AppState};
     use axum::extract::{Query, State};
     use p2poolv2_lib::accounting::stats::metrics;
-    use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
     use p2poolv2_lib::node::actor::NodeHandle;
     use p2poolv2_lib::shares::payee::payee_root;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
@@ -286,11 +285,7 @@ mod tests {
 
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
         let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-        let metrics_temp = tempfile::tempdir().unwrap();
-        let metrics_handle =
-            metrics::start_metrics(metrics_temp.path().to_str().unwrap().to_string())
-                .await
-                .unwrap();
+        let metrics_handle = metrics::start_metrics();
         let tracker_handle = start_tracker_actor();
         let state = Arc::new(AppState {
             app_config: AppConfig {
@@ -302,7 +297,6 @@ mod tests {
             metrics_handle,
             tracker_handle,
             node_handle,
-            monitoring_event_sender: create_monitoring_event_channel().0,
             auth_user: None,
             auth_token: None,
         });

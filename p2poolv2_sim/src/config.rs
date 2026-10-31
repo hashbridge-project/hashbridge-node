@@ -24,8 +24,8 @@ impl SimNodeConfig {
         config::Config::builder()
             .add_source(config::File::with_name(path))
             // Nesting uses `__` so that a single `_` stays part of a field name.
-            // With a single-underscore separator, P2POOL_STORE_PPLNS_TTL_DAYS
-            // addresses store.pplns.ttl.days, which does not exist, and the
+            // With a single-underscore separator, P2POOL_NETWORK_DIAL_TIMEOUT_SECS
+            // addresses network.dial.timeout.secs, which does not exist, and the
             // override is silently discarded. See the env_override tests.
             .add_source(
                 config::Environment::with_prefix("P2POOL")

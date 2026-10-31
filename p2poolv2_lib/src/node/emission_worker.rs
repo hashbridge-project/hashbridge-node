@@ -18,7 +18,7 @@ use crate::shares::handle_stratum_share::handle_stratum_share;
 use crate::stratum::emission::{EmissionReceiver, report_outcome};
 use tracing::{debug, error, info};
 
-/// Worker that processes emissions from the stratum server.
+/// Worker that processes emissions: the shares hubs submit over the hub link.
 ///
 /// Runs in a separate tokio task to avoid blocking the main swarm event loop
 /// during CPU-intensive share processing operations. After storing, blocks are

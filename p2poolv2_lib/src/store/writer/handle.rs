@@ -9,12 +9,10 @@
 //! while ensuring all writes are processed sequentially.
 
 use super::{StoreError, WriteCommand, WriteSender};
-use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::Store;
 use crate::store::found_block::FoundBlock;
 use crate::store::prune_blocks::PruneStats;
-use crate::store::stored_user::StoredUser;
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -144,43 +142,6 @@ impl StoreHandle {
         self.store.get_confirmed_at_height(height)
     }
 
-    /// Get all PPLNS shares.
-    pub fn get_pplns_shares(&self) -> Vec<SimplePplnsShare> {
-        self.store.get_pplns_shares()
-    }
-
-    /// Get PPLNS shares with filtering.
-    pub fn get_pplns_shares_filtered(
-        &self,
-        limit: Option<usize>,
-        start_time: Option<u64>,
-        end_time: Option<u64>,
-    ) -> Vec<SimplePplnsShare> {
-        self.store
-            .get_pplns_shares_filtered(limit, start_time, end_time)
-    }
-
-    /// Get user by user ID.
-    pub fn get_user_by_id(&self, user_id: u64) -> Result<Option<StoredUser>, StoreError> {
-        self.store.get_user_by_id(user_id)
-    }
-
-    /// Get user by btcaddress.
-    pub fn get_user_by_btcaddress(
-        &self,
-        btcaddress: &str,
-    ) -> Result<Option<StoredUser>, StoreError> {
-        self.store.get_user_by_btcaddress(btcaddress)
-    }
-
-    /// Get bitcoin addresses for multiple user IDs.
-    pub fn get_btcaddresses_for_user_ids(
-        &self,
-        user_ids: &[u64],
-    ) -> Result<Vec<(u64, String)>, StoreError> {
-        self.store.get_btcaddresses_for_user_ids(user_ids)
-    }
-
     /// Get children blockhashes for a given blockhash.
     pub fn get_children_blockhashes(
         &self,
@@ -247,18 +208,6 @@ impl StoreHandle {
         self.write_tx
             .send(WriteCommand::InitChainStateFromStore {
                 genesis_hash,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::ChannelClosed)?;
-        reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
-    }
-
-    /// Add a user to the store. Returns the user ID.
-    pub async fn add_user(&self, btcaddress: String) -> Result<u64, StoreError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteCommand::AddUser {
-                btcaddress,
                 reply: reply_tx,
             })
             .map_err(|_| StoreError::ChannelClosed)?;
@@ -347,18 +296,6 @@ impl StoreHandle {
         reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
     }
 
-    /// Add a PPLNS share for accounting.
-    pub async fn add_pplns_share(&self, pplns_share: SimplePplnsShare) -> Result<(), StoreError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteCommand::AddPplnsShare {
-                pplns_share,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::ChannelClosed)?;
-        reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
-    }
-
     // ========================================================================
     // SYNC CHAIN STATE UPDATES - Direct in-memory operations (no serialization needed)
     // ========================================================================
@@ -392,11 +329,6 @@ mockall::mock! {
         pub fn get_total_work(&self) -> Result<Work, StoreError>;
         pub fn get_found_blocks(&self) -> Result<Vec<FoundBlock>, StoreError>;
         pub fn get_confirmed_at_height(&self, height: u32) -> Result<BlockHash, StoreError>;
-        pub fn get_pplns_shares(&self) -> Vec<SimplePplnsShare>;
-        pub fn get_pplns_shares_filtered(&self, limit: Option<usize>, start_time: Option<u64>, end_time: Option<u64>) -> Vec<SimplePplnsShare>;
-        pub fn get_user_by_id(&self, user_id: u64) -> Result<Option<StoredUser>, StoreError>;
-        pub fn get_user_by_btcaddress(&self, btcaddress: &str) -> Result<Option<StoredUser>, StoreError>;
-        pub fn get_btcaddresses_for_user_ids(&self, user_ids: &[u64]) -> Result<Vec<(u64, String)>, StoreError>;
         pub fn get_children_blockhashes(&self, blockhash: &BlockHash) -> Result<Option<Vec<BlockHash>>, StoreError>;
 
         // Serialized writes (async)
@@ -409,8 +341,6 @@ mockall::mock! {
         pub async fn add_share_block_and_organise_header(&self, share: ShareBlock) -> Result<Option<u32>, StoreError>;
         pub async fn setup_genesis(&self, genesis: ShareBlock) -> Result<(), StoreError>;
         pub async fn init_chain_state_from_store(&self, genesis_hash: BlockHash) -> Result<(), StoreError>;
-        pub async fn add_user(&self, btcaddress: String) -> Result<u64, StoreError>;
-        pub async fn add_pplns_share(&self, pplns_share: SimplePplnsShare) -> Result<(), StoreError>;
         pub async fn prune_block_bodies_chunk(&self, from: u32, to: u32) -> Result<PruneStats, StoreError>;
 
         // Sync chain state updates
@@ -452,7 +382,6 @@ mod tests {
 
         // Test various read methods
         assert!(handle.get_genesis_blockhash().is_none());
-        assert!(handle.get_pplns_shares().is_empty());
     }
 
     #[tokio::test]

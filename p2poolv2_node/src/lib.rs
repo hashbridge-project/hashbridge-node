@@ -5,9 +5,9 @@
 //! P2Poolv2 node library.
 //!
 //! Provides [`build_node`] which constructs the full node pipeline (store,
-//! stratum, P2P, API) and returns [`NodeHandles`] for injecting extra
-//! producers (e.g. a sim emitter) plus a [`NodeRunner`] that drives the
-//! event loop.
+//! mining pipeline, hub link, P2P, API) and returns [`NodeHandles`] for
+//! injecting extra producers (e.g. a sim emitter) plus a [`NodeRunner`] that
+//! drives the event loop.
 
 pub mod background_tasks;
 pub mod preflight;
@@ -15,8 +15,7 @@ pub mod signal;
 
 use bitcoindrpc::BitcoindRpcClient;
 use p2poolv2_api::start_api_server;
-use p2poolv2_lib::accounting::payout::build_payout_for_mode;
-use p2poolv2_lib::accounting::payout::simple_pplns::share_worker::PplnsShareWorker;
+use p2poolv2_lib::accounting::payout::sharechain_pplns;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
 use p2poolv2_lib::hub_ipc;
@@ -27,9 +26,7 @@ use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
 use p2poolv2_lib::shares::share_block::ShareBlock;
 use p2poolv2_lib::store::Store;
 use p2poolv2_lib::store::writer::{StoreHandle, StoreWriter, write_channel};
-use p2poolv2_lib::stratum::client_connections::start_connections_handler;
 use p2poolv2_lib::stratum::emission::Emission;
-use p2poolv2_lib::stratum::server::StratumServerBuilder;
 use p2poolv2_lib::stratum::work::gbt::start_gbt;
 use p2poolv2_lib::stratum::work::notify::start_notify;
 use p2poolv2_lib::stratum::work::prepared_notify::PreparedNotifyParams;
@@ -46,16 +43,10 @@ use tracing::{error, info, trace};
 /// Interval in seconds to poll for new block templates since the last zmq event signal
 const GBT_POLL_INTERVAL: u64 = 10;
 
-/// Maximum number of pending shares from all clients connected to stratum server
-const STRATUM_SHARES_BUFFER_SIZE: usize = 1000;
+/// Maximum number of pending shares from all hubs, waiting for the share chain
+const EMISSIONS_BUFFER_SIZE: usize = 1000;
 
-/// Maximum number of pending hydrapool PPLNS shares waiting to be stored
-const PPLNS_SHARES_BUFFER_SIZE: usize = 1000;
-
-/// 100% donation in bips, skip address validation
-const FULL_DONATION_BIPS: u16 = 10_000;
-
-/// Notify channel capacity for pending notifications from new clients.
+/// Notify channel capacity for pending template and tip notifications.
 const NOTIFY_CHANNEL_CAPACITY: usize = 1000;
 
 /// Handles exposed by [`build_node`] for wiring external producers (e.g. sim emitter).
@@ -75,10 +66,7 @@ pub struct NodeRunner {
     sig_handle: JoinHandle<()>,
     stopping_rx: tokio::sync::oneshot::Receiver<()>,
     node_handle: NodeHandle,
-    stratum_shutdown_tx: tokio::sync::oneshot::Sender<()>,
     api_shutdown_tx: tokio::sync::oneshot::Sender<()>,
-    metrics_handle: metrics::MetricsHandle,
-    stats_dir: String,
 }
 
 impl NodeRunner {
@@ -88,28 +76,15 @@ impl NodeRunner {
 
         let exit_sender = self.exit_sender;
         let node_handle = self.node_handle;
-        let stratum_shutdown_tx = self.stratum_shutdown_tx;
         let api_shutdown_tx = self.api_shutdown_tx;
-        let metrics_handle = self.metrics_handle;
-        let stats_dir = self.stats_dir;
 
         let stop_all = async move |reason: ShutdownReason| -> ShutdownReason {
             info!("Node shutting down...");
-
-            let metrics = metrics_handle.get_metrics().await;
-            if let Err(e) = p2poolv2_lib::accounting::stats::pool_local_stats::save_pool_local_stats(
-                &metrics, &stats_dir,
-            ) {
-                error!("Failed to save metrics on shutdown: {e}");
-            } else {
-                info!("Metrics saved on shutdown");
-            }
 
             if let Err(e) = node_handle.shutdown().await {
                 error!("Failed to shutdown node: {e}");
             }
 
-            let _ = stratum_shutdown_tx.send(());
             let _ = api_shutdown_tx.send(());
             let _ = exit_sender.send(reason);
             reason
@@ -213,11 +188,8 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     }
 
-    background_tasks::start_background_tasks(
-        config.stratum.mode,
-        store.clone(),
+    background_tasks::start_block_body_pruning(
         chain_store_handle.clone(),
-        Duration::from_secs(config.store.pplns_ttl_days * background_tasks::SECONDS_PER_DAY),
         exit_sender.clone(),
         exit_sender.subscribe(),
     );
@@ -225,12 +197,10 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let stratum_config = config.stratum.clone().parse().unwrap();
     let bitcoinrpc_config = config.bitcoinrpc.clone();
 
-    let (stratum_shutdown_tx, stratum_shutdown_rx) = tokio::sync::oneshot::channel();
     let (notify_tx, notify_rx) = mpsc::channel(NOTIFY_CHANNEL_CAPACITY);
     let tracker_handle = start_tracker_actor();
 
     let notify_tx_for_gbt = notify_tx.clone();
-    let bitcoinrpc_config_cloned = bitcoinrpc_config.clone();
     let zmq_trigger_rx = match ZmqListener.start(&stratum_config.zmqpubhashblock) {
         Ok(rx) => rx,
         Err(e) => {
@@ -243,7 +213,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let exit_receiver_gbt = exit_sender.subscribe();
     tokio::spawn(async move {
         if let Err(e) = start_gbt(
-            bitcoinrpc_config_cloned,
+            bitcoinrpc_config,
             notify_tx_for_gbt,
             GBT_POLL_INTERVAL,
             stratum_config.network,
@@ -257,8 +227,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     });
 
-    let connections_handle = start_connections_handler().await;
-
     let (template_tx, template_rx) = watch::channel(None);
 
     let chain_store_handle_for_notify = chain_store_handle.clone();
@@ -266,18 +234,18 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         PoolDifficulty::build(&chain_store_handle).expect("Failed to build pool difficulty");
 
     let cloned_stratum_config = stratum_config.clone();
-    let (payout, shared_pplns_window) =
-        build_payout_for_mode(stratum_config.mode, cloned_stratum_config.network);
+    let payout = sharechain_pplns::Payout::new(stratum_config.network);
+    let shared_pplns_window = payout.shared_pplns_window();
     let exit_sender_notify = exit_sender.clone();
     let exit_receiver_notify = exit_sender.subscribe();
     tokio::spawn(async move {
-        info!("Starting Stratum notifier...");
+        info!("Starting the work notifier...");
         start_notify(
             notify_rx,
             template_tx,
             chain_store_handle_for_notify,
             &cloned_stratum_config,
-            payout,
+            Box::new(payout),
             pool_difficulty_for_notify,
         )
         .await;
@@ -287,93 +255,15 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     });
 
-    let (emissions_tx, emissions_rx) = mpsc::channel::<Emission>(STRATUM_SHARES_BUFFER_SIZE);
-
-    // Hydrapool PPLNS shares are stored by their own worker, so a stratum
-    // connection only enqueues a share and returns to the miner. The worker
-    // stops once the stratum server drops its senders on shutdown.
-    let (pplns_shares_tx, pplns_shares_rx) = mpsc::channel(PPLNS_SHARES_BUFFER_SIZE);
-    let pplns_share_worker = PplnsShareWorker::new(pplns_shares_rx, chain_store_handle.clone());
-    let exit_sender_pplns = exit_sender.clone();
-    let exit_receiver_pplns = exit_sender.subscribe();
-    tokio::spawn(async move {
-        pplns_share_worker.run().await;
-        if *exit_receiver_pplns.borrow() == ShutdownReason::None {
-            error!("PPLNS share worker stopped unexpectedly");
-            let _ = exit_sender_pplns.send(ShutdownReason::Error);
-        }
-    });
-    let emissions_tx_for_handles = emissions_tx.clone();
-    let template_rx_for_handles = template_rx.clone();
-
-    let metrics_handle = match metrics::start_metrics(config.logging.stats_dir.clone()).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            error!("Failed to start metrics: {e}");
-            return Err(ExitCode::FAILURE);
-        }
-    };
-    let metrics_cloned = metrics_handle.clone();
-    let chain_store_handle_for_stratum = chain_store_handle.clone();
-    let tracker_handle_cloned = tracker_handle.clone();
-    let notify_tx_for_node = notify_tx.clone();
-    let exit_sender_stratum = exit_sender.clone();
-    let exit_receiver_stratum = exit_sender.subscribe();
-    let hub_ipc_version_mask = stratum_config.version_mask;
-
-    tokio::spawn(async move {
-        let mut stratum_server = StratumServerBuilder::default()
-            .shutdown_rx(stratum_shutdown_rx)
-            .connections_handle(connections_handle.clone())
-            .emissions_tx(emissions_tx)
-            .pplns_shares_tx(pplns_shares_tx)
-            .hostname(stratum_config.hostname)
-            .port(stratum_config.port)
-            .start_difficulty(stratum_config.start_difficulty)
-            .minimum_difficulty(stratum_config.minimum_difficulty)
-            .maximum_difficulty(stratum_config.maximum_difficulty)
-            .ignore_difficulty(stratum_config.ignore_difficulty)
-            .validate_addresses(Some(
-                stratum_config.donation.unwrap_or_default() != FULL_DONATION_BIPS,
-            ))
-            .network(stratum_config.network)
-            .version_mask(stratum_config.version_mask)
-            .max_connections(stratum_config.max_connections)
-            .wait_for_chain_sync(stratum_config.wait_for_chain_sync)
-            .chain_store_handle(chain_store_handle_for_stratum)
-            .mode(stratum_config.mode)
-            .build()
-            .await
-            .unwrap();
-        info!("Starting Stratum server...");
-        let result = stratum_server
-            .start(
-                None,
-                tracker_handle_cloned,
-                bitcoinrpc_config,
-                metrics_cloned,
-                template_rx.clone(),
-            )
-            .await;
-        if let Err(error) = result
-            && *exit_receiver_stratum.borrow() == ShutdownReason::None
-        {
-            error!("Failed to start Stratum server: {}", error);
-            let _ = exit_sender_stratum.send(ShutdownReason::Error);
-        }
-        info!("Stratum server stopped");
-    });
-
-    let (monitoring_event_sender, _monitoring_event_receiver) =
-        p2poolv2_lib::monitoring_events::create_monitoring_event_channel();
+    let (emissions_tx, emissions_rx) = mpsc::channel::<Emission>(EMISSIONS_BUFFER_SIZE);
+    let metrics_handle = metrics::start_metrics();
 
     let (node_handle, stopping_rx) = match NodeHandle::new(
         config.clone(),
         chain_store_handle.clone(),
         emissions_rx,
         metrics_handle.clone(),
-        monitoring_event_sender.clone(),
-        notify_tx_for_node,
+        notify_tx,
         shared_pplns_window,
     )
     .await
@@ -407,10 +297,10 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             token: hub_ipc.token,
             network: stratum_config.network,
             genesis,
-            version_mask: hub_ipc_version_mask,
+            version_mask: stratum_config.version_mask,
             tracker: tracker_handle.clone(),
-            template_rx: template_rx_for_handles.clone(),
-            emissions_tx: emissions_tx_for_handles.clone(),
+            template_rx: template_rx.clone(),
+            emissions_tx: emissions_tx.clone(),
             bitcoindrpc_client,
         };
         let exit_sender_hub_ipc = exit_sender.clone();
@@ -428,7 +318,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         metrics_handle.clone(),
         tracker_handle,
         node_handle.clone(),
-        monitoring_event_sender,
         stratum_config.network,
         stratum_config.pool_signature,
     )
@@ -446,8 +335,8 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     );
 
     let handles = NodeHandles {
-        emissions_tx: emissions_tx_for_handles,
-        template_rx: template_rx_for_handles,
+        emissions_tx,
+        template_rx,
         shutdown_tx: exit_sender.clone(),
     };
 
@@ -456,10 +345,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         sig_handle,
         stopping_rx,
         node_handle,
-        stratum_shutdown_tx,
         api_shutdown_tx,
-        metrics_handle,
-        stats_dir: config.logging.stats_dir.clone(),
     };
 
     Ok((handles, runner))

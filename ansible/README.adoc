@@ -41,9 +41,9 @@ The playbook deploys one or more P2Poolv2 instances to a host. Each instance get
 
 Three roles:
 
-*p2poolv2*:: Installs the p2poolv2 binary and CLI, deploys the dashboard static files, templates the TOML config, and manages the systemd service. Before (re)starting a node it checks that the instance's bitcoind RPC port and ZMQ endpoint are reachable, and stops the run if not. bitcoind itself is not managed.
+*p2poolv2*:: Installs the p2poolv2 binary and CLI, templates the TOML config, and manages the systemd service. Before (re)starting a node it checks that the instance's bitcoind RPC port and ZMQ endpoint are reachable, and stops the run if not. bitcoind itself is not managed.
 
-*nginx_p2poolv2*:: Installs nginx as a reverse proxy in front of the API with rate limiting, WebSocket support, and TLS from certificates you obtain on the host. Optionally proxies Grafana.
+*nginx_p2poolv2*:: Installs nginx as a reverse proxy in front of the API with rate limiting and TLS from certificates you obtain on the host. Optionally proxies Grafana.
 
 *grafana_p2poolv2*:: Installs Prometheus and Grafana and provisions the P2Poolv2 datasource and dashboards. See <<Grafana>>.
 
@@ -107,9 +107,8 @@ The roles deploy to the following paths on the target host:
 | Path | Purpose
 
 | `/opt/p2poolv2/bin/` | p2poolv2 and p2poolv2_cli binaries
-| `/opt/p2poolv2/share/static/` | Dashboard static files
 | `/etc/p2poolv2/config-<instance>.toml` | Instance config (mode 0640)
-| `/var/lib/p2poolv2/<instance>/` | RocksDB store and stats
+| `/var/lib/p2poolv2/<instance>/` | RocksDB store
 | `/etc/systemd/system/p2poolv2@.service` | Systemd template unit
 | `/etc/nginx/sites-available/p2poolv2.conf` | Nginx reverse proxy config
 | `/etc/prometheus/prometheus.yml` | Prometheus scrape config (mode 0640, holds API credentials)
@@ -127,7 +126,6 @@ Define multiple entries in `p2poolv2_instances` in your inventory to run mainnet
 |===
 | Port | Mainnet | Testnet4
 
-| Stratum | 3334 | 3333
 | P2P | 6884 | 46884
 | API | 46886 | 46885
 | ZMQ | 28332 | 28333
@@ -135,13 +133,15 @@ Define multiple entries in `p2poolv2_instances` in your inventory to run mainnet
 
 These are the ports in `hosts.yml.example`. The ZMQ endpoint must match the `zmqpubhashblock` setting of that network's bitcoind.
 
-The playbook does not manage the host firewall. When you enable an instance, open its stratum and P2P ports in the firewall yourself.
+The playbook does not manage the host firewall. When you enable an instance, open its P2P port in the firewall yourself.
+
+The node runs no stratum server: miners connect to a HashBridge hub, and the hub connects to the node over the hub link. Set `hub_ipc_listen` and `hub_ipc_token` on an instance to write its `[hub_ipc]` section, keep the listen address on localhost or a private network, and give the instance a 36-byte `pool_signature`, which a hub's jobs replace with `"HBR1" || root`.
 
 == Nginx
 
 Nginx is configured once per host (not per instance), Debian/Ubuntu only. The config includes:
 
-- Reverse proxy to the P2Poolv2 API with rate limiting and WebSocket support
+- Reverse proxy to the P2Poolv2 API with rate limiting
 - HTTP to HTTPS redirect
 - Optional redirect domains (e.g. p2poolv2.org -> testnet4.p2poolv2.org)
 - Optional Grafana reverse proxy (set `p2poolv2_grafana_domain`). Set `p2poolv2_grafana_public_dashboard_path` (e.g. `/public-dashboards/<access token>`) to send visitors without a Grafana session to a public dashboard instead of the login page.

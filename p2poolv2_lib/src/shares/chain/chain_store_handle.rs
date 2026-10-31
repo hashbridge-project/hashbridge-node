@@ -9,11 +9,10 @@
 //! are synchronous and direct, while writes are serialized through the store writer.
 
 use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_INTERVAL;
-use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::shares::payee::Payee;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
-use crate::store::dag_store::{BlockValidSearch, ShareDag, UncleInfo};
+use crate::store::dag_store::{BlockValidSearch, ShareDag};
 use crate::store::found_block::FoundBlock;
 use crate::store::prune_blocks::{PruneStats, get_range_to_prune};
 use crate::store::writer::{StoreError, StoreHandle};
@@ -659,11 +658,6 @@ impl ChainStoreHandle {
             .get_block_metadata_batch(blockhashes)
     }
 
-    /// Look up full uncle details for a list of uncle blockhashes.
-    pub fn get_uncle_infos(&self, uncle_hashes: &[BlockHash]) -> Vec<UncleInfo> {
-        self.store_handle.store().get_uncle_infos(uncle_hashes)
-    }
-
     /// Check whether a block's metadata status matches the given status.
     /// Returns false if the block has no metadata in the store.
     pub fn has_status(&self, hash: &BlockHash, status: Status) -> bool {
@@ -700,17 +694,6 @@ impl ChainStoreHandle {
         } else {
             None
         }
-    }
-
-    /// Get PPLNS shares with filtering.
-    pub fn get_pplns_shares_filtered(
-        &self,
-        limit: Option<usize>,
-        start_time: Option<u64>,
-        end_time: Option<u64>,
-    ) -> Vec<SimplePplnsShare> {
-        self.store_handle
-            .get_pplns_shares_filtered(limit, start_time, end_time)
     }
 
     /// Get the current target from the tip share block.
@@ -909,16 +892,6 @@ impl ChainStoreHandle {
         Ok(height)
     }
 
-    /// Add a PPLNS share for accounting.
-    pub async fn add_pplns_share(&self, pplns_share: SimplePplnsShare) -> Result<(), StoreError> {
-        self.store_handle.add_pplns_share(pplns_share).await
-    }
-
-    /// Add a user.
-    pub async fn add_user(&self, btcaddress: String) -> Result<u64, StoreError> {
-        self.store_handle.add_user(btcaddress).await
-    }
-
     /// Check if a block is on the confirmed chain or is an uncle of a confirmed block.
     ///
     /// Returns true when the block's metadata status is Confirmed, or when
@@ -934,14 +907,6 @@ impl ChainStoreHandle {
         }
         false
     }
-
-    /// Get bitcoin addresses for user IDs
-    pub fn get_btcaddresses_for_user_ids(
-        &self,
-        user_ids: &[u64],
-    ) -> Result<Vec<(u64, String)>, StoreError> {
-        self.store_handle.get_btcaddresses_for_user_ids(user_ids)
-    }
 }
 
 // Mock for ChainStoreHandle using mockall
@@ -953,7 +918,6 @@ mockall::mock! {
         pub fn is_candidate(&self, blockhash: &BlockHash) -> bool;
         pub fn get_block_metadata(&self, hash: &BlockHash) -> Result<BlockMetadata, StoreError>;
         pub fn get_block_metadata_batch(&self, blockhashes: &[BlockHash]) -> Result<Vec<(BlockHash, BlockMetadata)>, StoreError>;
-        pub fn get_uncle_infos(&self, uncle_hashes: &[BlockHash]) -> Vec<UncleInfo>;
         pub fn has_status(&self, hash: &BlockHash, status: Status) -> bool;
         pub fn is_block_confirmed(&self, hash: &BlockHash) -> bool;
         pub fn get_blockhashes_for_height(&self, height: u32) -> Vec<BlockHash>;
@@ -991,12 +955,10 @@ mockall::mock! {
         pub fn get_candidate_at_height(&self, height: u32) -> Result<BlockHash, StoreError>;
         pub fn find_fork_point_height(&self, blockhash: &BlockHash) -> Result<Option<u32>, StoreError>;
         pub fn get_depth(&self, blockhash: &BlockHash) -> Option<usize>;
-        pub fn get_pplns_shares_filtered(&self, limit: Option<usize>, start_time: Option<u64>, end_time: Option<u64>) -> Vec<SimplePplnsShare>;
         pub fn get_confirmed_at_height(&self, height: u32) -> Result<BlockHash, StoreError>;
         pub fn get_current_target(&self) -> Result<u32, StoreError>;
         pub fn is_confirmed(&self, share: &ShareBlock) -> bool;
         pub fn is_confirmed_or_confirmed_uncle(&self, blockhash: &BlockHash) -> bool;
-        pub fn get_btcaddresses_for_user_ids(&self, user_ids: &[u64]) -> Result<Vec<(u64, String)>, StoreError>;
         pub async fn init_or_setup_genesis(&self, genesis_block: ShareBlock) -> Result<(), StoreError>;
         pub async fn organise_header(&self, header: ShareHeader) -> Result<Option<u32>, StoreError>;
         pub async fn organise_block(&self) -> Result<Option<u32>, StoreError>;
@@ -1010,8 +972,6 @@ mockall::mock! {
         pub async fn promote_block(&self, header: ShareHeader) -> Result<Option<u32>, StoreError>;
         pub async fn add_share_block(&self, share: ShareBlock) -> Result<(), StoreError>;
         pub async fn add_share_block_and_organise_header(&self, share: ShareBlock) -> Result<Option<u32>, StoreError>;
-        pub async fn add_pplns_share(&self, pplns_share: SimplePplnsShare) -> Result<(), StoreError>;
-        pub async fn add_user(&self, btcaddress: String) -> Result<u64, StoreError>;
     }
 
     impl Clone for ChainStoreHandle {

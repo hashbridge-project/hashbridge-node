@@ -4,9 +4,9 @@ the design and remain consistent with the design choices.**
 
 # Payout Distribution
 
-How a share that finds a bitcoin block splits the reward, in share chain
-(P2Poolv2) mode. Hydrapool (`accounting/payout/simple_pplns/`) is out of
-scope.
+How a share that finds a bitcoin block splits the reward. The share chain
+PPLNS window is the node's only payout; Hydrapool's time-window PPLNS is
+gone.
 
 ## Rules
 
@@ -56,8 +56,8 @@ scope.
   have more than `max_outputs` outputs when the window has that many
   fallbacks.
 - **No fallback payee.** An empty window, zero total weight, an unresolved
-  anchor or a store error is an `Err`. Never pay `bootstrap_address`: it
-  is node-local.
+  anchor or a store error is an `Err`. There is no node-local fallback
+  address to pay instead (the old `bootstrap_address` key is gone).
 - **Candidate shares count like confirmed shares** towards both the skip
   and the window.
 - **Immature shares are a prefix of the walk.** Heights fall by one per

@@ -3,14 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use base64::Engine;
-use chrono::{TimeZone, Utc};
 use p2poolv2_api::api::error::ApiError;
 use p2poolv2_api::start_api_server;
-use p2poolv2_lib::accounting::{
-    payout::simple_pplns::SimplePplnsShare, stats::metrics::start_metrics,
-};
+use p2poolv2_lib::accounting::stats::metrics::start_metrics;
 use p2poolv2_lib::config::ApiConfig;
-use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
 use p2poolv2_lib::test_utils::setup_test_chain_store_handle;
@@ -19,13 +15,11 @@ use tokio::time::{Duration, sleep};
 
 #[tokio::test]
 async fn test_api_server_without_authentication() -> Result<(), ApiError> {
-    let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
+    let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
 
     let tracker_handle = start_tracker_actor();
     // Start metrics actor
-    let metrics_handle = start_metrics(temp_dir.path().to_str().unwrap().to_string())
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
+    let metrics_handle = start_metrics();
 
     let api_config = ApiConfig {
         hostname: "127.0.0.1".into(),
@@ -44,7 +38,6 @@ async fn test_api_server_without_authentication() -> Result<(), ApiError> {
         metrics_handle,
         tracker_handle,
         node_handle,
-        create_monitoring_event_channel().0,
         bitcoin::Network::Signet,
         Some("p2poolv2".to_string()),
     )
@@ -94,12 +87,10 @@ async fn test_api_server_without_authentication() -> Result<(), ApiError> {
 
 #[tokio::test]
 async fn test_api_server_with_authentication() -> Result<(), ApiError> {
-    let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
+    let (chain_store_handle, _temp_dir) = setup_test_chain_store_handle(true).await;
     let tracker_handle = start_tracker_actor();
     // Start metrics actor
-    let metrics_handle = start_metrics(temp_dir.path().to_str().unwrap().to_string())
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
+    let metrics_handle = start_metrics();
 
     // Known test credentials from gen_auth with fixed salt
     // Generated with: gen_auth testuser testpassword
@@ -128,7 +119,6 @@ async fn test_api_server_with_authentication() -> Result<(), ApiError> {
         metrics_handle,
         tracker_handle,
         node_handle,
-        create_monitoring_event_channel().0,
         bitcoin::Network::Signet,
         Some("p2poolv2".to_string()),
     )
@@ -210,343 +200,6 @@ async fn test_api_server_with_authentication() -> Result<(), ApiError> {
     let _ = shutdown_tx.send(());
 
     // Give server a moment to shut down
-    sleep(Duration::from_millis(200)).await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_pplns_shares_endpoint_get_all() -> Result<(), ApiError> {
-    let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-
-    // Start tracker actor
-    let tracker_handle = start_tracker_actor();
-    // Start metrics actor
-    let metrics_handle = p2poolv2_lib::accounting::stats::metrics::start_metrics(
-        temp_dir.path().to_str().unwrap().to_string(),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    // API config without auth - port 0 lets OS assign a free port
-    let api_config = p2poolv2_lib::config::ApiConfig {
-        hostname: "127.0.0.1".into(),
-        port: 0,
-        auth_user: None,
-        auth_token: None,
-        auth_password: None,
-        cors_allowed: false,
-    };
-
-    // Start API server
-    let node_handle = NodeHandle::new_for_test();
-    let (shutdown_tx, actual_port) = p2poolv2_api::start_api_server(
-        api_config.clone(),
-        chain_store_handle.clone(),
-        metrics_handle,
-        tracker_handle,
-        node_handle,
-        create_monitoring_event_channel().0,
-        bitcoin::Network::Signet,
-        Some("p2poolv2".to_string()),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Insert test shares
-    let user_id = chain_store_handle
-        .add_user("tb1qtestaddress".to_string())
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    let share1_timestamp = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 40, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-    let share2_timestamp = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 50, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-
-    let shares = vec![
-        SimplePplnsShare::new(
-            user_id,
-            100,
-            "tb1qtestaddress".to_string(),
-            "worker1".to_string(),
-            share1_timestamp,
-            "job1".to_string(),
-            "extra".to_string(),
-            "nonce1".to_string(),
-        ),
-        SimplePplnsShare::new(
-            user_id,
-            101,
-            "tb1qtestaddress".to_string(),
-            "worker2".to_string(),
-            share2_timestamp,
-            "job2".to_string(),
-            "extra".to_string(),
-            "nonce2".to_string(),
-        ),
-    ];
-
-    for share in &shares {
-        chain_store_handle
-            .add_pplns_share(share.clone())
-            .await
-            .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    }
-
-    let client = Client::new();
-
-    let start_iso = "2025-10-17T19:39:59Z";
-    let end_iso = "2025-10-17T19:55:00Z";
-
-    // Test: Get all shares
-    let response = client
-        .get(format!(
-            "http://127.0.0.1:{actual_port}/pplns_shares?start_time={start_iso}&end_time={end_iso}&limit=10",
-        ))
-        .send()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    assert!(response.status().is_success(), "Expected 200 OK");
-    let body: Vec<SimplePplnsShare> = response
-        .json()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    assert_eq!(body.len(), 2, "Should return 2 shares");
-
-    // Shutdown server
-    let _ = shutdown_tx.send(());
-    sleep(Duration::from_millis(200)).await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_pplns_shares_endpoint_limit() -> Result<(), ApiError> {
-    let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-
-    // Start tracker actor
-    let tracker_handle = start_tracker_actor();
-    // Start metrics actor
-    let metrics_handle = p2poolv2_lib::accounting::stats::metrics::start_metrics(
-        temp_dir.path().to_str().unwrap().to_string(),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    // API config without auth - port 0 lets OS assign a free port
-    let api_config = p2poolv2_lib::config::ApiConfig {
-        hostname: "127.0.0.1".into(),
-        port: 0,
-        auth_user: None,
-        auth_token: None,
-        auth_password: None,
-        cors_allowed: false,
-    };
-
-    // Start API server
-    let node_handle = NodeHandle::new_for_test();
-    let (shutdown_tx, actual_port) = p2poolv2_api::start_api_server(
-        api_config.clone(),
-        chain_store_handle.clone(),
-        metrics_handle,
-        tracker_handle,
-        node_handle,
-        create_monitoring_event_channel().0,
-        bitcoin::Network::Signet,
-        Some("p2poolv2".to_string()),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Insert test shares
-    let user_id = chain_store_handle
-        .add_user("tb1qtestaddress".to_string())
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    let t1 = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 40, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-    let t2 = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 50, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-
-    let shares = vec![
-        SimplePplnsShare::new(
-            user_id,
-            100,
-            "tb1qtestaddress".to_string(),
-            "worker1".to_string(),
-            t1,
-            "job1".to_string(),
-            "extra".to_string(),
-            "nonce1".to_string(),
-        ),
-        SimplePplnsShare::new(
-            user_id,
-            101,
-            "tb1qtestaddress".to_string(),
-            "worker2".to_string(),
-            t2,
-            "job2".to_string(),
-            "extra".to_string(),
-            "nonce2".to_string(),
-        ),
-    ];
-
-    for share in &shares {
-        chain_store_handle
-            .add_pplns_share(share.clone())
-            .await
-            .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    }
-
-    let client = Client::new();
-
-    // Test: Limit filtering
-    let response = client
-        .get(format!(
-            "http://127.0.0.1:{actual_port}/pplns_shares?limit=1",
-        ))
-        .send()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    let limited: Vec<SimplePplnsShare> = response
-        .json()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    assert_eq!(limited.len(), 1, "Limit=1 should return 1 share");
-
-    // Shutdown server
-    let _ = shutdown_tx.send(());
-    sleep(Duration::from_millis(200)).await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_pplns_shares_endpoint_time_filter() -> Result<(), ApiError> {
-    let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
-
-    let tracker_handle = start_tracker_actor();
-    // Start metrics actor
-    let metrics_handle = p2poolv2_lib::accounting::stats::metrics::start_metrics(
-        temp_dir.path().to_str().unwrap().to_string(),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    // API config without auth - port 0 lets OS assign a free port
-    let api_config = p2poolv2_lib::config::ApiConfig {
-        hostname: "127.0.0.1".into(),
-        port: 0,
-        auth_user: None,
-        auth_token: None,
-        auth_password: None,
-        cors_allowed: false,
-    };
-
-    // Start API server
-    let node_handle = NodeHandle::new_for_test();
-    let (shutdown_tx, actual_port) = p2poolv2_api::start_api_server(
-        api_config.clone(),
-        chain_store_handle.clone(),
-        metrics_handle,
-        tracker_handle,
-        node_handle,
-        create_monitoring_event_channel().0,
-        bitcoin::Network::Signet,
-        Some("p2poolv2".to_string()),
-    )
-    .await
-    .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Insert test shares
-    let user_id = chain_store_handle
-        .add_user("tb1qtestaddress".to_string())
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-
-    let share1_timestamp = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 40, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-    let share2_timestamp = Utc
-        .with_ymd_and_hms(2025, 10, 17, 19, 50, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-
-    let shares = vec![
-        SimplePplnsShare::new(
-            user_id,
-            100,
-            "tb1qtestaddress".to_string(),
-            "worker1".to_string(),
-            share1_timestamp,
-            "job1".to_string(),
-            "extra".to_string(),
-            "nonce1".to_string(),
-        ),
-        SimplePplnsShare::new(
-            user_id,
-            101,
-            "tb1qtestaddress".to_string(),
-            "worker2".to_string(),
-            share2_timestamp,
-            "job2".to_string(),
-            "extra".to_string(),
-            "nonce2".to_string(),
-        ),
-    ];
-
-    for share in &shares {
-        chain_store_handle
-            .add_pplns_share(share.clone())
-            .await
-            .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    }
-
-    let client = Client::new();
-
-    // Test: Time filtering
-    let response = client
-        .get(format!(
-            "http://127.0.0.1:{actual_port}/pplns_shares?start_time=2025-10-17T19:40:01Z&end_time=2025-10-17T19:50:00Z",
-        ))
-        .send()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    let filtered: Vec<SimplePplnsShare> = response
-        .json()
-        .await
-        .map_err(|e| ApiError::ServerError(e.to_string()))?;
-    assert_eq!(filtered.len(), 1, "Time filter should return 1 share");
-    assert_eq!(
-        filtered[0].n_time, share2_timestamp,
-        "Returned share should have correct timestamp"
-    );
-
-    // Shutdown server
-    let _ = shutdown_tx.send(());
     sleep(Duration::from_millis(200)).await;
 
     Ok(())

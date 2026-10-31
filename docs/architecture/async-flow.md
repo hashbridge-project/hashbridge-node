@@ -39,9 +39,9 @@ completes.
 
 **What may still run inline.** Driver-owned state (`connection_tracker`,
 `peer_reconnector`, peer block knowledge) is updated in place; it has a single
-owner and needs no lock. Three low-frequency handlers read the store on the
-loop: the handshake on connection, the sync-retry locator, and
-`Command::GetPplnsShares`. They are infrequent, so the read is accepted; if
+owner and needs no lock. Two low-frequency handlers read the store on the
+loop: the handshake on connection and the sync-retry locator. They are
+infrequent, so the read is accepted; if
 profiling ever shows loop stalls, move them to `spawn_blocking` or a worker.
 
 **Shutdown.** Every exit breaks the loop with a `StopReason` and runs one
@@ -69,10 +69,8 @@ except the per-peer services and the StoreWriter thread:
 - **ValidationWorker** -- context-free validation, one spawned task per block,
   concurrency capped by a semaphore sized to the CPU count.
 - **OrganiseWorker** -- serial candidate-to-confirmed promotion.
-- **EmissionWorker** -- turns stratum shares into share blocks (P2Poolv2
-  mode).
-- **PplnsShareWorker** -- stores hydrapool PPLNS shares that met their session
-  difficulty; spawned by `build_node`, outside the actor.
+- **EmissionWorker** -- turns the shares hubs submit over the hub IPC (and
+  sim shares) into share blocks.
 - **StoreWriter** -- serializes all RocksDB writes on a `spawn_blocking` thread.
 
 Every channel is bounded, and every edge has an explicit policy:
@@ -87,7 +85,6 @@ Every channel is bounded, and every edge has an explicit policy:
 | BlockReceiver -> ValidationWorker | 8192 | awaited send |
 | BlockReceiver -> BlockFetcher | 8192 | awaited send |
 | EmissionWorker -> ValidationWorker | 8192 | awaited send |
-| Stratum connection -> PplnsShareWorker | 1000 | awaited send (enqueue only) |
 | ValidationWorker -> OrganiseWorker | 512 | awaited send, holding the validation permit |
 | OrganiseWorker -> ValidationWorker (stranded re-drive, startup seed) | 8192 | `try_send`; skip (next arrival re-drives) |
 

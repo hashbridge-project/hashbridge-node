@@ -32,9 +32,6 @@ pub(crate) struct NotifyContext {
 /// Build the output distribution for the coinbase transaction using
 /// payout accounting in NotifyContext.
 ///
-/// The template's bitcoin difficulty is passed to the payout, where only
-/// Hydrapool uses it; the share chain window is `PPLNS_WINDOW_SHARES` deep.
-///
 /// Returns `Err` if the payout distribution cannot be resolved.
 fn build_output_distribution(
     template: &BlockTemplate,
@@ -43,16 +40,11 @@ fn build_output_distribution(
 ) -> Result<Vec<OutputPair>, WorkError> {
     let total_amount = bitcoin::Amount::from_sat(template.coinbasevalue);
 
-    let compact_target = bitcoin::pow::CompactTarget::from_unprefixed_hex(&template.bits).unwrap();
-    let bitcoin_difficulty =
-        bitcoin::Target::from_compact(compact_target).difficulty(context.config.network);
-
     context
         .payout
         .get_output_distribution(
             &context.chain_store_handle,
             anchor,
-            bitcoin_difficulty,
             total_amount,
             &context.config,
         )
@@ -109,17 +101,17 @@ fn build_prepared_notify(
 
 /// NotifyCmd is used to send a new block template to the notifier.
 pub enum NotifyCmd {
-    /// Send a new block template to all connected miners.
+    /// Send a new block template to all connected hubs.
     SendToAll {
-        /// The block template to notify clients about.
+        /// The block template to notify hubs about.
         template: Arc<BlockTemplate>,
     },
     /// Rebuild and resend work using the latest template.
     ///
     /// Sent by the organise worker when the confirmed chain catches
     /// up to the candidate tip, meaning the payout distribution has
-    /// changed and miners need updated work, and also we avoid uncles
-    /// while miners build on previous blockhash
+    /// changed and hubs need updated work, and also we avoid uncles
+    /// while hubs build on previous blockhash
     NewNotify,
 }
 
@@ -148,12 +140,12 @@ fn publish_prepared_notify(
 ///
 /// Listens for new block templates on notifier_rx, builds a
 /// PreparedNotifyParams once per template, and publishes it via the
-/// watch channel. Each connection handler receives the prepared
-/// template and builds per-miner notifies independently.
+/// watch channel. Each hub link receives the prepared template and
+/// builds its own jobs from it.
 ///
 /// Returns as soon as a template cannot be prepared, which the node turns into
 /// `ShutdownReason::Error`. Continuing is not an option: the watch channel
-/// keeps handing every connected and newly connecting miner the last template
+/// keeps handing every connected and newly connecting hub the last template
 /// that did build, so the pool would go on hashing a previousblockhash bitcoin
 /// has moved past, with nothing to age the job out and only a repeated error
 /// log to show for it. The block template fetcher shuts the node down on the
@@ -220,7 +212,6 @@ pub async fn start_notify(
 mod tests {
     use super::*;
     use crate::accounting::payout::payout_distribution::MockPayoutDistribution;
-    use crate::stratum::messages::Notify;
     use crate::stratum::work::block_template::{BlockTemplate, TemplateTransaction};
     use crate::stratum::work::coinbase::extract_outputs_from_coinbase2;
     use crate::stratum::work::prepared_notify::{
@@ -239,7 +230,7 @@ mod tests {
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
             .expect_get_output_distribution()
-            .return_once(move |_, _, _, _, _| Ok(distribution));
+            .return_once(move |_, _, _, _| Ok(distribution));
         mock_payout
     }
 
@@ -273,29 +264,30 @@ mod tests {
         let notify_json = build_notify_from_prepared(&prepared, Some(&address), &tracker_handle)
             .expect("Failed to build notify");
 
-        let notify: Notify = serde_json::from_str(&notify_json).expect("Invalid notify JSON");
+        let notify: serde_json::Value =
+            serde_json::from_str(&notify_json).expect("Invalid notify JSON");
 
         // Compare all fields except job_id (random) and coinbase which has current time component
-        assert_eq!(notify.params.version, "20000000");
-        assert_eq!(notify.params.nbits, "207fffff");
-        assert_eq!(notify.params.ntime, "68300262"); // we use curtime from gbt
-        assert!(!notify.params.clean_jobs);
+        assert_eq!(notify["params"][5], "20000000");
+        assert_eq!(notify["params"][6], "207fffff");
+        assert_eq!(notify["params"][7], "68300262"); // we use curtime from gbt
+        assert_eq!(notify["params"][8], false);
         assert_eq!(
-            notify.params.prevhash,
+            notify["params"][1],
             "aadbdeb0c770ef1cc9115a42aa0a34e91732c422c0cd7ddbe71b3d9145f85fa6"
         );
 
         assert_eq!(
-            notify.params.merkle_branches,
-            vec!["fecdf8cf1147587b0b3a262b16a955849053c6dfe0239718559f6a3d3ed20523".to_string()]
+            notify["params"][4],
+            serde_json::json!(["fecdf8cf1147587b0b3a262b16a955849053c6dfe0239718559f6a3d3ed20523"])
         );
     }
 
     /// A template that cannot be prepared ends the notifier rather than leaving
     /// the previous one in the watch channel.
     ///
-    /// The watch channel hands its last value to every connected miner and to
-    /// every miner that connects afterwards, so keeping a job whose
+    /// The watch channel hands its last value to every connected hub and to
+    /// every hub that connects afterwards, so keeping a job whose
     /// previousblockhash bitcoin has moved past would silently put the whole
     /// pool on dead work. Returning here is what the node turns into a
     /// shutdown.
@@ -325,7 +317,7 @@ mod tests {
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
             .expect_get_output_distribution()
-            .returning(|_, _, _, _, _| Err("no payout distribution for anchor".into()));
+            .returning(|_, _, _, _| Err("no payout distribution for anchor".into()));
 
         let task_handle = tokio::spawn(async move {
             start_notify(
@@ -400,7 +392,7 @@ mod tests {
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
             .expect_get_output_distribution()
-            .returning(move |_, _, _, _, _| Ok(test_distribution.clone()));
+            .returning(move |_, _, _, _| Ok(test_distribution.clone()));
 
         let task_handle = tokio::spawn(async move {
             start_notify(
@@ -518,13 +510,14 @@ mod tests {
             .expect("build_notify_from_prepared should succeed");
 
         // Verify notify string is valid JSON
-        let notify: Notify = serde_json::from_str(&notify_str).expect("Invalid notify JSON");
-        assert_eq!(notify.params.version, "20000000");
-        assert_eq!(notify.params.nbits, "207fffff");
-        assert!(!notify.params.clean_jobs);
+        let notify: serde_json::Value =
+            serde_json::from_str(&notify_str).expect("Invalid notify JSON");
+        assert_eq!(notify["params"][5], "20000000");
+        assert_eq!(notify["params"][6], "207fffff");
+        assert_eq!(notify["params"][8], false);
 
         // Verify the job was inserted in the tracker
-        let job_id = JobId(u64::from_str_radix(&notify.params.job_id, 16).unwrap());
+        let job_id = JobId(u64::from_str_radix(notify["params"][0].as_str().unwrap(), 16).unwrap());
         let job_details = tracker_handle.get_job(job_id);
         assert!(job_details.is_some());
         let details = job_details.unwrap();
@@ -608,8 +601,9 @@ mod tests {
         let notify_json = build_notify_from_prepared(&prepared, Some(&address), &tracker_handle)
             .expect("Failed to build notify");
 
-        let notify: Notify = serde_json::from_str(&notify_json).expect("Invalid notify JSON");
-        let coinbase2_hex = &notify.params.coinbase2;
+        let notify: serde_json::Value =
+            serde_json::from_str(&notify_json).expect("Invalid notify JSON");
+        let coinbase2_hex = notify["params"][3].as_str().unwrap();
 
         // Extract outputs from coinbase2 and verify they match the original
         let extracted_txouts =

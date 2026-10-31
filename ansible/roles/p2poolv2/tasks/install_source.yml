@@ -113,16 +113,6 @@
   when: p2poolv2_source_needed | bool and not ansible_check_mode
   register: p2poolv2_source_install
 
-- name: Install dashboard from checkout
-  ansible.builtin.copy:
-    src: "{{ p2poolv2_build_home }}/src/p2poolv2_api/static/"
-    dest: "{{ p2poolv2_static_dir }}/"
-    remote_src: true
-    owner: root
-    group: "{{ p2poolv2_group }}"
-    mode: "0644"
-  when: p2poolv2_source_needed | bool and not ansible_check_mode
-
 - name: Record installed source commit
   ansible.builtin.copy:
     content: "{{ p2poolv2_source_checkout.after }}\n"

@@ -9,10 +9,10 @@
 //! the shares that meet the share chain target. Over one authenticated
 //! connection the hub names its payout address and, before each job refresh,
 //! the snapshot root of its ledger with the snapshot's payee list (TDR 05).
-//! The node answers with work built by the same pipeline its stratum server
-//! uses, committing the root and the list, and takes the hub's shares through
-//! the same checks as a stratum submit. A share's `SubmitResult` waits for the
-//! share chain's verdict on it.
+//! The node answers with work from its mining pipeline (`stratum::work`),
+//! committing the root and the list, and checks each share the hub submits
+//! against its job. Hubs are the only miners: the node has no stratum server.
+//! A share's `SubmitResult` waits for the share chain's verdict on it.
 //!
 //! Frames are a 4-byte big-endian length followed by a CBOR [`Envelope`].
 //! Byte strings travel as lowercase hex, and the work and submit fields use

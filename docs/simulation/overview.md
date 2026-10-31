@@ -145,7 +145,7 @@ load-tests/sim/stop-swarm.sh       # stop all (incl. orphans matching this RUN_D
 ```
 
 Configs/stores/logs land in `RUN_DIR` (default `/tmp/p2pool-sim`). Tunables via
-env: `RUN_DIR`, `BASE_P2P`/`BASE_STRATUM`/`BASE_API`, `RPC_*`, `ZMQ`,
+env: `RUN_DIR`, `BASE_P2P`/`BASE_API`, `RPC_*`, `ZMQ`,
 `MINER_ADDRESS`, `HASHRATE` + `HASHRATE_DIST`(equal|zipf) + `ZIPF_ALPHA`,
 `SHARES_PER_BLOCK`, `LATENCY_MS` + `LATENCY_DIST`(equal|spread),
 `ASERT_ANCHOR` (shared anchor, default launch time), `NETWORK_HASHRATE` (shared,

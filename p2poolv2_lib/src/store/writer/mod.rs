@@ -15,7 +15,6 @@ mod handle;
 
 pub use handle::StoreHandle;
 
-use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::Store;
 use crate::store::prune_blocks::PruneStats;
@@ -118,18 +117,6 @@ pub enum WriteCommand {
     /// Initialise chain state from store
     InitChainStateFromStore {
         genesis_hash: BlockHash,
-        reply: oneshot::Sender<Result<(), StoreError>>,
-    },
-
-    /// Add a user
-    AddUser {
-        btcaddress: String,
-        reply: oneshot::Sender<Result<u64, StoreError>>,
-    },
-
-    /// Add a PPLNS share
-    AddPplnsShare {
-        pplns_share: SimplePplnsShare,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
 
@@ -268,18 +255,6 @@ impl StoreWriter {
             } => {
                 debug!("Initializing chain state from store");
                 let result = self.store.init_chain_state_from_store(genesis_hash);
-                let _ = reply.send(result);
-            }
-
-            WriteCommand::AddUser { btcaddress, reply } => {
-                debug!("Adding user: {}", btcaddress);
-                let result = self.store.add_user(btcaddress);
-                let _ = reply.send(result);
-            }
-
-            WriteCommand::AddPplnsShare { pplns_share, reply } => {
-                debug!("Adding PPLNS share for user: {}", pplns_share.user_id);
-                let result = self.store.add_pplns_share(pplns_share);
                 let _ = reply.send(result);
             }
 

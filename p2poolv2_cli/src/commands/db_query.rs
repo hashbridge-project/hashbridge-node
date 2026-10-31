@@ -213,19 +213,6 @@ pub fn export_shares(store: &Store, from: u32, count: u32) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Query PPLNS shares directly from the store.
-pub fn pplns_shares(
-    store: &Store,
-    limit: usize,
-    start_time: Option<u64>,
-    end_time: Option<u64>,
-) -> Result<(), Box<dyn Error>> {
-    let shares = store.get_pplns_shares_filtered(Some(limit), start_time, end_time);
-    let response = serde_json::to_string_pretty(&shares)?;
-    println!("{response}");
-    Ok(())
-}
-
 /// Query all share headers at each height in the height index.
 pub fn dag(store: &Store, to: Option<u32>, num: u32, dot: bool) -> Result<(), Box<dyn Error>> {
     let confirmed_height = store.get_top_confirmed_height().ok();
@@ -748,23 +735,6 @@ mod tests {
         let (store, _temp_dir) = setup_store_with_genesis().await;
         let result = share_lookup(&store, None, None, false);
         assert!(result.is_err());
-    }
-
-    // --- pplns_shares tests ---
-
-    #[tokio::test]
-    async fn test_pplns_shares_calls_store() {
-        let (store, _temp_dir) = setup_store_with_genesis().await;
-        // Should succeed (returns empty list on store with no pplns data)
-        let result = pplns_shares(&store, 100, None, None);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_pplns_shares_with_time_filter() {
-        let (store, _temp_dir) = setup_store_with_genesis().await;
-        let result = pplns_shares(&store, 10, Some(1_700_000_000), Some(1_700_100_000));
-        assert!(result.is_ok());
     }
 
     // --- dot output tests ---

@@ -43,39 +43,21 @@ use crate::shares::witness_commitment::WitnessCommitment;
 #[cfg(test)]
 use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
 #[cfg(test)]
-use crate::stratum;
-#[cfg(test)]
-use crate::stratum::messages::Notify;
-#[cfg(test)]
-use crate::stratum::messages::Response;
-#[cfg(test)]
-use crate::stratum::messages::SimpleRequest;
-#[cfg(test)]
-use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
-#[cfg(test)]
 use crate::stratum::work::block_template::BlockTemplate;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::stratum::work::coinbase::build_bitcoin_coinbase_transaction;
 #[cfg(test)]
-use crate::stratum::work::difficulty::validate::validate_bitcoin_difficulty;
+use crate::stratum::work::coinbase::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
+#[cfg(test)]
+use crate::stratum::work::difficulty::validate::Submission;
 #[cfg(test)]
 use crate::stratum::work::gbt::build_merkle_branches_for_template;
 #[cfg(test)]
-use crate::stratum::work::prepared_notify::{
-    PreparedNotifyParamsBuilder, build_notify_from_prepared,
-};
-#[cfg(test)]
-use crate::stratum::work::tracker::JobTracker;
+use crate::stratum::work::tracker::JobDetails;
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::TxMerkleNode;
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::script::PushBytesBuf;
-#[cfg(test)]
-use bitcoin::{Amount, Target};
-#[cfg(test)]
-use p2poolv2_config::DEFAULT_VERSION_MASK;
-#[cfg(test)]
-use rand::{RngExt, rng};
 
 /// Well-known secp256k1 compressed public keys (multiples of the generator G).
 /// Use these when constructing test share blocks that need distinct, valid miner keys.
@@ -383,128 +365,81 @@ pub fn create_test_commitment() -> ShareCommitment {
     }
 }
 
+/// A share a miner submitted to a stratum pool, captured with its job: the
+/// fixtures under `p2poolv2_tests/test_data/validation/stratum/`.
 #[cfg(test)]
-/// Generate a random hex string of specified length (defaults to 64 characters)
-pub fn random_hex_string(length: usize, leading_zeroes: usize) -> String {
-    let mut rng = rng();
-    let mut bytes = [0u8; 32];
-    rng.fill(&mut bytes[..length / 2]);
-    // Set the specified number of leading bytes to zero
-    bytes.iter_mut().take(leading_zeroes).for_each(|b| *b = 0);
-    bytes[..length / 2]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// Pool target of the job inserted by `build_pool_job_submit`: the regtest
-/// maximum, so a share meets it within a few nonces.
-#[cfg(test)]
-pub const EASY_POOL_BITS: u32 = 0x207fffff;
-
-/// Insert a job built by the pool's own notify path into `tracker` and return
-/// a submit message for it whose share hash meets the job's pool target.
-///
-/// Captured stratum fixtures cannot produce a `CoinbaseProof`, because only a
-/// coinbase built by this pool ends with a block-aligned commitment tail, so
-/// tests of the share chain emission path use this instead. The job is built
-/// from the regtest one-txn GBT fixture, pays `create_test_commitment`'s miner
-/// bitcoin address, and has pool target `EASY_POOL_BITS`. Extranonce2 and
-/// ntime are fixed; the nonce is ground until the share meets the pool target.
-/// `enonce1_hex` must be the submitting session's extranonce1.
-#[cfg(test)]
-pub fn build_pool_job_submit(tracker: &JobTracker, enonce1_hex: &str) -> SimpleRequest<'static> {
-    let template: BlockTemplate = serde_json::from_str(include_str!(
-        "../../p2poolv2_tests/test_data/gbt/regtest/ckpool/one-txn/gbt.json"
-    ))
-    .unwrap();
-    let template = Arc::new(template);
-    let miner_bitcoin_address = create_test_commitment().miner_bitcoin_address;
-    let output_distribution = vec![OutputPair {
-        address: miner_bitcoin_address.clone(),
-        amount: Amount::from_sat(template.coinbasevalue),
-    }];
-    let pool_bits = CompactTarget::from_consensus(EASY_POOL_BITS);
-    let ntime_hex = format!("{:08x}", template.curtime);
-    let prepared =
-        PreparedNotifyParamsBuilder::new(template, output_distribution, b"test_pool", false)
-            .bits(pool_bits)
-            .build()
-            .unwrap();
-    build_notify_from_prepared(&prepared, Some(&miner_bitcoin_address), tracker).unwrap();
-
-    let job_id = tracker.get_latest_job_id();
-    let job = tracker.get_job(job_id).unwrap();
-    let job_id_hex = format!("{:016x}", job_id.0);
-    let pool_target = Target::from_compact(pool_bits);
-
-    (0u32..)
-        .map(|nonce| {
-            SimpleRequest::new_submit(
-                4,
-                "worker".to_string(),
-                job_id_hex.clone(),
-                "0000000000000001".to_string(),
-                ntime_hex.clone(),
-                format!("{nonce:08x}"),
-            )
-        })
-        .find(|submit| {
-            validate_bitcoin_difficulty(&job, submit, enonce1_hex, DEFAULT_VERSION_MASK)
-                .is_ok_and(|result| pool_target.is_met_by(result.header.block_hash()))
-        })
-        .unwrap()
+pub struct CapturedShare {
+    pub template: BlockTemplate,
+    pub coinbase1: String,
+    pub coinbase2: String,
+    /// The extranonce1 the pool gave the miner's session.
+    pub extranonce1: String,
+    pub extranonce2: String,
+    pub ntime: String,
+    pub nonce: String,
+    pub version_bits: Option<String>,
 }
 
 #[cfg(test)]
-pub fn load_valid_stratum_work_components(
-    path: &str,
-) -> (
-    BlockTemplate,
-    Notify,
-    SimpleRequest<'static>,
-    Response<'static>,
-) {
-    let notify_file = std::fs::File::open(format!("{path}/notify.json")).unwrap();
-    let notify: Notify = serde_json::from_reader(notify_file).unwrap();
+impl CapturedShare {
+    /// The job the share was mined on, with the template's merkle branches.
+    pub fn job(&self) -> JobDetails {
+        JobDetails {
+            blocktemplate: Arc::new(self.template.clone()),
+            coinbase1: self.coinbase1.clone(),
+            coinbase2: self.coinbase2.clone(),
+            generation_timestamp: 0,
+            share_commitment: None,
+            payees: Vec::new(),
+            coinbase_nsecs: 0,
+            template_merkle_branches: build_merkle_branches_for_template(&self.template)
+                .into_iter()
+                .map(TxMerkleNode::from_raw_hash)
+                .collect(),
+        }
+    }
 
+    pub fn submission(&self) -> Submission<'_> {
+        Submission {
+            extranonce2: &self.extranonce2,
+            ntime: &self.ntime,
+            nonce: &self.nonce,
+            version_bits: self.version_bits.as_deref(),
+        }
+    }
+}
+
+/// Load a captured share from its directory: `template.json`, the job's
+/// `notify.json`, the miner's `submit.json` and the `authorize_response.json`
+/// that gave the session its extranonce1.
+#[cfg(test)]
+pub fn load_captured_share(path: &str) -> CapturedShare {
+    let read_json = |name: &str| -> serde_json::Value {
+        let file = std::fs::File::open(format!("{path}/{name}")).unwrap();
+        serde_json::from_reader(file).unwrap()
+    };
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
     let template_file = std::fs::File::open(format!("{path}/template.json")).unwrap();
     let template: BlockTemplate = serde_json::from_reader(template_file).unwrap();
-
-    let submit_file = std::fs::File::open(format!("{path}/submit.json")).unwrap();
-    let submit_json: serde_json::Value = serde_json::from_reader(submit_file).unwrap();
-
-    let submit = SimpleRequest {
-        method: "mining.submit".to_string().into(),
-        params: std::borrow::Cow::Owned(
-            submit_json["params"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| Some(v.as_str().unwrap().to_string()))
-                .collect(),
-        ),
-        id: Some(stratum::messages::Id::Number(
-            submit_json["id"].as_u64().unwrap(),
-        )),
-    };
-
-    let authorize_file = std::fs::File::open(format!("{path}/authorize_response.json")).unwrap();
-    let authorize_json: serde_json::Value = serde_json::from_reader(authorize_file).unwrap();
-    let authorize_response = Response {
-        id: Some(stratum::messages::Id::Number(
-            authorize_json["id"].as_u64().unwrap(),
-        )),
-        result: authorize_json.get("result").cloned(),
-        error: None,
-    };
-
-    (template, notify, submit, authorize_response)
+    let notify = read_json("notify.json");
+    let submit = read_json("submit.json");
+    let authorize_response = read_json("authorize_response.json");
+    CapturedShare {
+        template,
+        coinbase1: text(&notify["params"][2]),
+        coinbase2: text(&notify["params"][3]),
+        extranonce1: text(&authorize_response["result"][1]),
+        extranonce2: text(&submit["params"][2]),
+        ntime: text(&submit["params"][3]),
+        nonce: text(&submit["params"][4]),
+        version_bits: submit["params"].get(5).map(text),
+    }
 }
 
 #[cfg(test)]
 pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
-    let (template, _notify, submit, _authorize) = load_valid_stratum_work_components(path);
+    let captured = load_captured_share(path);
+    let template = captured.template;
 
     let miner_bitcoin_address = make_test_address(1);
 
@@ -568,9 +503,9 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         version: bitcoin::block::Version::from_consensus(template.version),
         prev_blockhash: BlockHash::from_str(&template.previousblockhash).unwrap(),
         merkle_root,
-        time: u32::from_str_radix(submit.params[3].as_ref().unwrap(), 16).unwrap(),
+        time: u32::from_str_radix(&captured.ntime, 16).unwrap(),
         bits: CompactTarget::from_unprefixed_hex(&template.bits).unwrap(),
-        nonce: u32::from_str_radix(submit.params[4].as_ref().unwrap(), 16).unwrap(),
+        nonce: u32::from_str_radix(&captured.nonce, 16).unwrap(),
     };
 
     let share_header = ShareHeader {

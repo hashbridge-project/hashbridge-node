@@ -84,15 +84,6 @@ p2poolv2_cli share --height 42
 p2poolv2_cli share --height 42 --full   # include the bitcoin coinbase txid and payee list
 ```
 
-### pplns-shares
-
-Query PPLNS shares with optional time filtering.
-
-```sh
-p2poolv2_cli pplns-shares --limit 50
-p2poolv2_cli pplns-shares --limit 100 --start-time 1700000000 --end-time 1700100000
-```
-
 ### peers
 
 Peer management commands. Requires a running node (`--config`).

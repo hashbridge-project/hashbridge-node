@@ -51,7 +51,7 @@ debug-tools = []
 sim = ["p2poolv2_lib/sim"]
 
 [dev-dependencies]
-p2poolv2_lib = { workspace = true, features = ["test-utils", "hydrapool-pplns-accounting"] }
+p2poolv2_lib = { workspace = true, features = ["test-utils"] }
 mockall.workspace = true
 mockall_double.workspace = true
 tempfile.workspace = true

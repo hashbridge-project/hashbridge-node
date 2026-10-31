@@ -1,5 +1,5 @@
 ---
-# Install p2poolv2 binaries and dashboard from a GitHub release.
+# Install p2poolv2 binaries from a GitHub release.
 # The installer auto-detects architecture and verifies checksums.
 # P2POOLV2_NODE_UNMANAGED_INSTALL sets the install dir and skips PATH modification.
 
@@ -39,23 +39,6 @@
     path: "{{ p2poolv2_source_stamp }}"
     state: absent
   when: p2poolv2_release_install is changed
-
-- name: Download dashboard archive
-  ansible.builtin.get_url:
-    url: "{{ p2poolv2_release_url }}/dashboard.tar.gz"
-    dest: "/tmp/p2poolv2-dashboard-{{ p2poolv2_version }}.tar.gz"
-    mode: "0644"
-  register: dashboard_download
-
-# The archive holds a top-level static/ directory
-- name: Extract dashboard to static directory
-  ansible.builtin.unarchive:
-    src: "/tmp/p2poolv2-dashboard-{{ p2poolv2_version }}.tar.gz"
-    dest: "{{ p2poolv2_static_dir | dirname }}"
-    remote_src: true
-    owner: root
-    group: "{{ p2poolv2_group }}"
-  when: dashboard_download.changed and not ansible_check_mode
 
 - name: Record binary update for every instance on this host
   ansible.builtin.set_fact:

@@ -17,19 +17,17 @@ use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 #[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 use crate::accounting::stats::metrics::MetricsHandle;
-use crate::monitoring_events::{MonitoringEvent, MonitoringEventSender};
 use crate::node::validation_worker::{ValidationEvent, ValidationSender};
 #[cfg(test)]
 #[mockall_double::double]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
-use crate::shares::share_block::{ShareBlock, ShareHeader};
+use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::FailureKind;
 use crate::shares::validation::ShareValidator;
 use crate::shares::validation::check_pplns_zone;
 use crate::store::block_tx_metadata::{ChainMembership, Status};
-use crate::store::dag_store::ShareInfo;
 use crate::store::writer::StoreError;
 use crate::stratum::emission::{ShareOutcome, ShareOutcomeSender, report_outcome};
 use crate::stratum::work::notify::{NotifyCmd, NotifySender};
@@ -151,7 +149,6 @@ pub struct OrganiseWorker {
     /// next arrival rather than blocking the worker.
     validation_tx: ValidationSender,
     chain_store_handle: ChainStoreHandle,
-    monitoring_event_sender: MonitoringEventSender,
     notify_tx: NotifySender,
     pplns_window: Arc<RwLock<PplnsWindow>>,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
@@ -217,7 +214,6 @@ impl OrganiseWorker {
         organise_rx: OrganiseReceiver,
         validation_tx: ValidationSender,
         chain_store_handle: ChainStoreHandle,
-        monitoring_event_sender: MonitoringEventSender,
         notify_tx: NotifySender,
         metrics: MetricsHandle,
         pplns_window: Arc<RwLock<PplnsWindow>>,
@@ -227,7 +223,6 @@ impl OrganiseWorker {
             organise_rx,
             validation_tx,
             chain_store_handle,
-            monitoring_event_sender,
             notify_tx,
             pplns_window,
             share_validator,
@@ -771,8 +766,8 @@ impl OrganiseWorker {
         }
     }
 
-    /// Record one newly confirmed block: its work for the effort metric, a
-    /// bitcoin block find if it is one, and a Share event for subscribers.
+    /// Record one newly confirmed block: its work for the effort metric, and
+    /// a bitcoin block find if it is one.
     ///
     /// Reads are current: the writer commits the confirmation batch before
     /// replying to `organise_block`, and the organise worker is the only thing
@@ -780,7 +775,7 @@ impl OrganiseWorker {
     ///
     /// A height inside a range just confirmed must resolve. If it does not,
     /// that is a store inconsistency rather than a fact about the chain, and a
-    /// monitoring follow-up must not stop confirmation, so it is logged and
+    /// metrics follow-up must not stop confirmation, so it is logged and
     /// skipped.
     async fn record_confirmed_block(&self, height: u32) {
         let header = match self
@@ -814,8 +809,6 @@ impl OrganiseWorker {
                 let _ = self.metrics.reset_block_effort().await;
             }
         }
-
-        self.emit_share_monitoring_event(&header, height);
     }
 
     /// Insert a block into the pending buffer, keyed by its parent height.
@@ -928,35 +921,12 @@ impl OrganiseWorker {
             error!("Notify channel closed. Cannot send new work to miners.");
         }
     }
-
-    /// Emits a Share monitoring event for a confirmed share.
-    ///
-    /// Looks up uncle details from the store so that subscribers receive
-    /// full uncle information in a single event.
-    fn emit_share_monitoring_event(&self, header: &ShareHeader, height: u32) {
-        let uncle_infos = self.chain_store_handle.get_uncle_infos(&header.uncles);
-
-        let share_info = ShareInfo {
-            blockhash: header.block_hash(),
-            prev_blockhash: header.prev_share_blockhash,
-            height,
-            miner_bitcoin_address: header.miner_bitcoin_address.to_string(),
-            timestamp: header.time,
-            bits: header.bits,
-            uncles: uncle_infos,
-        };
-        let event = MonitoringEvent::Share(share_info);
-        if self.monitoring_event_sender.send(event).is_err() {
-            debug!("No monitoring subscribers for Share event");
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::accounting::payout::sharechain_pplns::pplns_window::PAYOUT_DEPTH;
-    use crate::monitoring_events::create_monitoring_event_channel;
     use crate::node::validation_worker::create_validation_channel;
     use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
     use crate::shares::validation::MockDefaultShareValidator;
@@ -982,7 +952,7 @@ mod tests {
 
     /// Spawn a throwaway metrics actor and return its handle for tests.
     fn create_test_metrics_handle() -> MetricsHandle {
-        crate::accounting::stats::metrics::spawn_test_metrics_handle()
+        crate::accounting::stats::metrics::start_metrics()
     }
 
     /// Build a stub share validator that approves every chain-context check.
@@ -1022,13 +992,11 @@ mod tests {
             .returning(move |_| body_exists);
 
         let (_organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1139,13 +1107,11 @@ mod tests {
         mock_chain_handle
             .expect_mark_block_valid()
             .returning(|_| Ok(()));
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1202,13 +1168,11 @@ mod tests {
             .expect_promote_block()
             .returning(|_| Ok(None));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1285,13 +1249,11 @@ mod tests {
         mock_validator.expect_validate_with_chain_context().never();
         let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1360,13 +1322,11 @@ mod tests {
             .expect_organise_block()
             .returning(|| Ok(None));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1447,13 +1407,11 @@ mod tests {
             .returning(|_, _, _| Err(ValidationError::consensus("rejected for test")));
         let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1516,13 +1474,11 @@ mod tests {
             .expect_validate_with_chain_context()
             .returning(move |_, _, _| verdict.take().expect("validated more than once"));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1604,13 +1560,11 @@ mod tests {
         mock_validator.expect_validate_with_chain_context().never();
         let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1666,13 +1620,11 @@ mod tests {
             .expect_promote_block()
             .returning(|_| Err(StoreError::ChannelClosed));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1732,13 +1684,11 @@ mod tests {
             .expect_promote_block()
             .returning(|_| Err(StoreError::Database("test error".to_string())));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1798,17 +1748,12 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(5)));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, mut notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1874,17 +1819,12 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(5)));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, mut notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -1948,13 +1888,11 @@ mod tests {
             .expect_organise_block()
             .returning(|| Ok(None));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2013,17 +1951,12 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(6)));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2044,18 +1977,17 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// A promotion that confirms several blocks at once reports every one of
-    /// them, each at its own height.
+    /// A promotion that confirms several blocks at once records every one of
+    /// them, each read at its own height.
     ///
     /// `promote_block` returns the new confirmed *tip*, not the height of the
-    /// block that triggered it. Reporting once, for the triggering share, at
-    /// that tip height published the wrong height for it and left the rest of
-    /// the confirmed prefix out of the share feed and the effort numerator
-    /// entirely. A prefix confirms at once whenever confirmation was stalled --
-    /// blocks validated while a lower one still lacked its body -- and then
-    /// catches up.
+    /// block that triggered it. Recording once, for the triggering share, at
+    /// that tip height left the rest of the confirmed prefix out of the effort
+    /// numerator entirely. A prefix confirms at once whenever confirmation was
+    /// stalled -- blocks validated while a lower one still lacked its body --
+    /// and then catches up.
     #[tokio::test]
-    async fn test_confirming_a_prefix_reports_every_block_at_its_own_height() {
+    async fn test_confirming_a_prefix_records_every_block_at_its_own_height() {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
@@ -2100,26 +2032,37 @@ mod tests {
         mock_chain_handle
             .expect_promote_block()
             .returning(|_| Ok(Some(7)));
+        let hash_at_5 = by_height[&5].block_hash();
+        let hash_at_6 = by_height[&6].block_hash();
+        let hash_at_7 = by_height[&7].block_hash();
         mock_chain_handle
             .expect_get_confirmed_at_height()
-            .returning(move |height| Ok(by_height[&height].block_hash()));
+            .with(mockall::predicate::eq(5))
+            .times(1)
+            .returning(move |_| Ok(hash_at_5));
+        mock_chain_handle
+            .expect_get_confirmed_at_height()
+            .with(mockall::predicate::eq(6))
+            .times(1)
+            .returning(move |_| Ok(hash_at_6));
+        mock_chain_handle
+            .expect_get_confirmed_at_height()
+            .with(mockall::predicate::eq(7))
+            .times(1)
+            .returning(move |_| Ok(hash_at_7));
         mock_chain_handle
             .expect_get_share_header()
             .returning(move |hash| Ok(by_hash[hash].header.clone()));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, mut monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
+        let metrics = create_test_metrics_handle();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
-            create_test_metrics_handle(),
+            metrics.clone(),
             create_test_pplns_window(),
             stub_share_validator_with_success(),
         );
@@ -2129,23 +2072,18 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reported = Vec::new();
-        while let Ok(MonitoringEvent::Share(share_info)) = monitoring_rx.try_recv() {
-            reported.push((share_info.blockhash, share_info.height));
-        }
-
-        let expected: Vec<(BlockHash, u32)> = (5..=7u32)
-            .map(|height| (by_height_hash(&confirmed, height), height))
-            .collect();
+        assert!(!confirmed[0].header.meets_bitcoin_difficulty());
+        assert!(!confirmed[1].header.meets_bitcoin_difficulty());
+        assert!(!confirmed[2].header.meets_bitcoin_difficulty());
+        let expected_work: f64 = confirmed
+            .iter()
+            .map(|share| bitcoin::Target::from_compact(share.header.bits).difficulty_float())
+            .sum();
         assert_eq!(
-            reported, expected,
-            "every block the promotion confirmed must be reported at its own height"
+            metrics.get_metrics().await.work_since_last_block,
+            expected_work,
+            "every block the promotion confirmed must be recorded"
         );
-    }
-
-    /// The block confirmed at `height` in the fixture above.
-    fn by_height_hash(confirmed: &[ShareBlock], height: u32) -> BlockHash {
-        confirmed[(height - 5) as usize].block_hash()
     }
 
     #[tokio::test]
@@ -2194,11 +2132,7 @@ mod tests {
             .returning(|| Ok(Some(6)));
         // Not current: the node is still syncing, so effort must not be recorded.
         mock_chain_handle.expect_is_current().returning(|| false);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         // Hold a metrics handle so we can inspect it after the worker runs.
         let metrics = create_test_metrics_handle();
@@ -2206,7 +2140,6 @@ mod tests {
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             metrics.clone(),
             create_test_pplns_window(),
@@ -2278,18 +2211,13 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(6)));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let metrics = create_test_metrics_handle();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             metrics.clone(),
             create_test_pplns_window(),
@@ -2377,17 +2305,12 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(100)));
         mock_chain_handle.expect_is_current().returning(|| true);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2471,9 +2394,6 @@ mod tests {
             .expect_organise_block()
             .returning(|| Ok(None));
         mock_chain_handle.expect_is_current().returning(|| false);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
         // Promotion fails once, then succeeds -- a transient store failure.
         let promote_attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2488,13 +2408,11 @@ mod tests {
                 }
             });
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2564,13 +2482,11 @@ mod tests {
                 })
             });
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2638,13 +2554,11 @@ mod tests {
             .expect_promote_block()
             .returning(|_| Err(StoreError::Database("transient".to_string())));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2703,13 +2617,11 @@ mod tests {
             .returning(|_| Ok(None));
 
         let (_organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2811,13 +2723,11 @@ mod tests {
             .expect_validate_with_chain_context()
             .returning(|_, _, _| Err(ValidationError::consensus("rejected for test")));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2864,13 +2774,11 @@ mod tests {
             .returning(|_| Err(StoreError::Database("transient".to_string())));
         mock_chain_handle.expect_organise_block().never();
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2906,13 +2814,11 @@ mod tests {
             .returning(|_| Err(StoreError::ChannelClosed));
         mock_chain_handle.expect_organise_block().never();
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -2979,13 +2885,11 @@ mod tests {
                 ))
             });
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3042,13 +2946,11 @@ mod tests {
         });
         mock_chain_handle.expect_promote_block().never();
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3113,17 +3015,12 @@ mod tests {
                 Ok(Some(6))
             });
         mock_chain_handle.expect_is_current().returning(|| false);
-        mock_chain_handle
-            .expect_get_uncle_infos()
-            .returning(|_| Vec::new());
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3252,13 +3149,11 @@ mod tests {
             .expect_get_tip_height()
             .returning(|| Ok(Some(2)));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3375,13 +3270,11 @@ mod tests {
             .expect_promote_block()
             .returning(|_| Ok(None));
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3450,13 +3343,11 @@ mod tests {
             .returning(|_, _, _| Err(ValidationError::store_access("store read failed")));
         let share_validator: Arc<dyn ShareValidator + Send + Sync> = Arc::new(mock_validator);
 
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3513,14 +3404,12 @@ mod tests {
         mock_chain_handle.expect_is_current().returning(|| false);
 
         let (_organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let (validation_tx, mut validation_rx) = create_validation_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             validation_tx,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3577,14 +3466,12 @@ mod tests {
             .returning(|_| false);
 
         let (_organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let (validation_tx, mut validation_rx) = create_validation_channel();
         let mut worker = OrganiseWorker::new(
             organise_rx,
             validation_tx,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3636,14 +3523,12 @@ mod tests {
             });
 
         let (organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let (validation_tx, mut validation_rx) = create_validation_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             validation_tx,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),
@@ -3680,13 +3565,11 @@ mod tests {
             .returning(|| Err(StoreError::Database("simulated read failure".to_string())));
 
         let (_organise_tx, organise_rx) = create_organise_channel();
-        let (monitoring_tx, _monitoring_rx) = create_monitoring_event_channel();
         let (notify_tx, _notify_rx) = create_test_notify_channel();
         let worker = OrganiseWorker::new(
             organise_rx,
             create_validation_channel().0,
             mock_chain_handle,
-            monitoring_tx,
             notify_tx,
             create_test_metrics_handle(),
             create_test_pplns_window(),

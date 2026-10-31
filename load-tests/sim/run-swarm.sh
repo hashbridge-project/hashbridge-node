@@ -11,7 +11,6 @@
 # Env overrides (defaults match config-dev.toml / the regtest stack):
 #   RUN_DIR        work dir for configs/stores/logs   (default /tmp/p2pool-sim)
 #   BASE_P2P       first libp2p port                  (default 7000)
-#   BASE_STRATUM   first stratum port                 (default 7300)
 #   BASE_API       first API port                     (default 7600)
 #   RPC_URL        bitcoind rpc url                    (default http://127.0.0.1:19443)
 #   RPC_USER       bitcoind rpc user                  (default p2pool)
@@ -53,7 +52,6 @@ set -euo pipefail
 N="${1:-20}"
 RUN_DIR="${RUN_DIR:-/tmp/p2pool-sim}"
 BASE_P2P="${BASE_P2P:-7000}"
-BASE_STRATUM="${BASE_STRATUM:-7300}"
 BASE_API="${BASE_API:-7600}"
 RPC_URL="${RPC_URL:-http://127.0.0.1:19443}"
 RPC_USER="${RPC_USER:-p2pool}"
@@ -176,7 +174,6 @@ echo "Launching $N sim nodes into $RUN_DIR ..."
 
 for i in $(seq 0 $((N - 1))); do
   p2p_port=$((BASE_P2P + i))
-  stratum_port=$((BASE_STRATUM + i))
   api_port=$((BASE_API + i))
   seed=$((i + 1))
   node_hashrate="${HR_ARR[i]}"
@@ -186,7 +183,6 @@ for i in $(seq 0 $((N - 1))); do
   cfg="$RUN_DIR/node-$i.toml"
   log="$RUN_DIR/node-$i.log"
   store="$RUN_DIR/store-$i.db"
-  mkdir -p "$RUN_DIR/stats-$i"
 
   # Per-node payout identity. Distinct addresses make the PPLNS coinbase a real
   # multi-way split; fall back to the shared MINER_ADDRESS if no wallet.
@@ -236,16 +232,8 @@ dial_timeout_secs = 30
 
 [store]
 path = "$store"
-pplns_ttl_days = 7
 
 [stratum]
-wait_for_chain_sync = false
-hostname = "127.0.0.1"
-port = $stratum_port
-start_difficulty = 1
-minimum_difficulty = 1
-solo_address = "$MINER_ADDRESS"
-bootstrap_address = "$MINER_ADDRESS"
 zmqpubhashblock = "$ZMQ"
 network = "regtest"
 version_mask = "1fffffe0"
@@ -259,7 +247,6 @@ password = "$RPC_PASS"
 [logging]
 console = true
 level = "debug"
-stats_dir = "$RUN_DIR/stats-$i"
 
 [api]
 hostname = "127.0.0.1"

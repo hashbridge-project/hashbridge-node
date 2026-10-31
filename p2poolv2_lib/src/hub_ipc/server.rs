@@ -9,10 +9,9 @@ use crate::shares::coinbase_proof::CoinbaseProof;
 use crate::shares::payee::{Payee, PayeeLimits, check_payees};
 use crate::stratum::emission::{Emission, EmissionSender, ShareOutcome};
 #[cfg(not(feature = "sim"))]
-use crate::stratum::message_handlers::submit::{build_full_block, submit_block};
-use crate::stratum::messages::SimpleRequest;
-use crate::stratum::session::EXTRANONCE2_SIZE;
-use crate::stratum::work::difficulty::validate::validate_bitcoin_difficulty;
+use crate::stratum::work::block_submit::{build_full_block, submit_block};
+use crate::stratum::work::coinbase::EXTRANONCE2_SIZE;
+use crate::stratum::work::difficulty::validate::{Submission, validate_bitcoin_difficulty};
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_with_signature};
 use crate::stratum::work::tracker::{JobId, JobTracker};
 use bitcoin::address::NetworkUnchecked;
@@ -20,7 +19,6 @@ use bitcoin::{Address, BlockHash, ScriptBuf};
 use bitcoindrpc::BitcoindRpcClient;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use std::borrow::Cow;
 use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::sync::Arc;
@@ -324,7 +322,7 @@ fn payees_from_ipc(payees: &[IpcPayee], limits: PayeeLimits) -> Result<Vec<Payee
     Ok(payees)
 }
 
-/// Turn a `mining.notify` the stratum pipeline built into `Work`.
+/// Turn a `mining.notify` the mining pipeline built into `Work`.
 fn work_from_notify(notify: &str, share_bits: u32, snapshot_seq: u32) -> Result<Msg, LinkError> {
     let bad = || LinkError::Refused(format!("unexpected notify from the pipeline: {notify}"));
     let value: serde_json::Value = serde_json::from_str(notify).map_err(|_| bad())?;
@@ -361,8 +359,8 @@ fn work_from_notify(notify: &str, share_bits: u32, snapshot_seq: u32) -> Result<
     })
 }
 
-/// Check a hub's share and, as a stratum submit would, send a found block to
-/// bitcoind and a share meeting the pool target to the share chain.
+/// Check a hub's share, send a found block to bitcoind and a share meeting the
+/// pool target to the share chain.
 ///
 /// Returns the `SubmitResult` and, for a share sent to the share chain, the
 /// receiver of the chain's verdict on it, which settles `share` and `reason`.
@@ -392,21 +390,15 @@ async fn submit(
     let Some(job) = ctx.tracker.get_job(JobId(id)) else {
         return refuse("job not found");
     };
-    let request = SimpleRequest {
-        id: None,
-        method: Cow::Borrowed("mining.submit"),
-        params: Cow::Owned(vec![
-            Some(session.payout.to_string()),
-            Some(job_id.clone()),
-            Some(extranonce2),
-            Some(ntime),
-            Some(nonce),
-            Some(version),
-        ]),
+    let submission = Submission {
+        extranonce2: &extranonce2,
+        ntime: &ntime,
+        nonce: &nonce,
+        version_bits: Some(version.as_str()),
     };
     let validation = match validate_bitcoin_difficulty(
         &job,
-        &request,
+        &submission,
         &session.extranonce1_hex,
         ctx.version_mask,
     ) {
@@ -640,21 +632,15 @@ mod tests {
             let nonce = (0u32..)
                 .map(|nonce| format!("{nonce:08x}"))
                 .find(|nonce| {
-                    let request = SimpleRequest {
-                        id: None,
-                        method: Cow::Borrowed("mining.submit"),
-                        params: Cow::Owned(vec![
-                            Some(PAYOUT_ADDRESS.into()),
-                            Some(job_id.clone()),
-                            Some(extranonce2.clone()),
-                            Some(ntime.clone()),
-                            Some(nonce.clone()),
-                            Some(version.clone()),
-                        ]),
+                    let submission = Submission {
+                        extranonce2: &extranonce2,
+                        ntime,
+                        nonce,
+                        version_bits: Some(version.as_str()),
                     };
                     let validation = validate_bitcoin_difficulty(
                         &job,
-                        &request,
+                        &submission,
                         &self.extranonce1,
                         VERSION_MASK,
                     )

@@ -111,7 +111,6 @@ mod tests {
             console,
             file: file.map(String::from),
             level: "info".to_string(),
-            stats_dir: "./logs/stats".to_string(),
         }
     }
 

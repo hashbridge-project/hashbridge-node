@@ -6,7 +6,6 @@ use crate::accounting::OutputPair;
 use crate::shares::witness_commitment::{
     BIP141_COMMITMENT_HEADER, WITNESS_COMMITMENT_LENGTH, WitnessCommitment,
 };
-use crate::stratum::session::{EXTRANONCE1_SIZE, EXTRANONCE2_SIZE};
 use crate::stratum::work::error::WorkError;
 use crate::utils::time_provider::TimeProvider;
 use bitcoin::absolute::LockTime;
@@ -20,6 +19,11 @@ use bitcoin::transaction::{Sequence, Transaction, TxIn, TxOut, Version};
 use bitcoin::{Address, Amount};
 use hashes::sha256;
 use hex::FromHex;
+
+/// Size of extranonce1, the part of the extranonce the node assigns a hub.
+pub const EXTRANONCE1_SIZE: usize = 4;
+/// Size of extranonce2, the part a hub fills in for its miners.
+pub const EXTRANONCE2_SIZE: usize = 8;
 
 pub(crate) const EXTRANONCE_SEPARATOR: [u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE] =
     [1u8; EXTRANONCE1_SIZE + EXTRANONCE2_SIZE];
@@ -184,7 +188,7 @@ fn append_commitment_outputs(coinbase: &mut Transaction, commitment_hash: &sha25
 ///
 /// When `extranonce` is provided, it replaces the placeholder separator
 /// in the scriptSig. When `None`, the separator placeholder is left in
-/// place (used by the stratum server before split_coinbase).
+/// place (used to build a job before split_coinbase).
 ///
 /// When `commitment_hash` is provided, the coinbase ends with a padding output
 /// and the commitment output (`commitment_output`), padded so the bytes before

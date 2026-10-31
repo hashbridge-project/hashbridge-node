@@ -9,7 +9,6 @@ pub use p2poolv2_config as config;
 pub mod hub_ipc;
 pub mod logging;
 pub mod middleware;
-pub mod monitoring_events;
 pub mod node;
 pub mod pool_difficulty;
 pub mod service;

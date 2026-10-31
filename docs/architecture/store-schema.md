@@ -142,10 +142,13 @@ for it and only the `h:` keys use it.
 
 Shares no longer carry transactions of their own, so the sharechain
 transaction layer's column families are gone: `block_txids`, `bitcoin_txids`,
-`tx`, `inputs`, `outputs`, `txids_blocks` and `spends_index`. A writable
-`Store::new` drops them from a store an earlier version wrote
+`tx`, `inputs`, `outputs`, `txids_blocks` and `spends_index`. With the stratum
+server went Hydrapool accounting's `share` (PPLNS shares), `user` and
+`user_index` (stratum users), and `metadata`, which nothing ever wrote. A
+writable `Store::new` drops them from a store an earlier version wrote
 (`OBSOLETE_COLUMN_FAMILIES`), since RocksDB only opens a store when every
-column family it holds is named.
+column family it holds is named. A read-only open names a subset and leaves
+them.
 
 ---
 
@@ -168,70 +171,7 @@ forever. See `pruning.md`.
 
 ---
 
-### 10. `Share` - PPLNS Shares
-
-Stores local miner PPLNS shares for reward tracking.
-
-| Key (24 bytes)                                                      | Value                           |
-|---------------------------------------------------------------------|---------------------------------|
-| `n_time` (8 bytes BE) + `user_id` (8 bytes BE) + `seq` (8 bytes BE) | `SimplePplnsShare` (serialized) |
-
-**SimplePplnsShare Structure:**
-```rust
-pub struct SimplePplnsShare {
-    pub user_id: u64,           // Internal user ID
-    pub difficulty: u64,        // Share difficulty
-    pub btcaddress: Option<String>,  // Skipped in serialization
-    pub workername: Option<String>,  // Skipped in serialization
-    pub n_time: u64,            // Mining timestamp
-    pub job_id: String,         // Job ID
-    pub extranonce2: String,    // Extranonce2 from submit
-    pub nonce: String,          // Nonce from submit
-}
-```
-
----
-
-### 11. `User` - User Registry
-
-Stores user data indexed by internal ID.
-
-| Key                    | Value                     |
-|------------------------|---------------------------|
-| `user_id` (8 bytes BE) | `StoredUser` (serialized) |
-
-**StoredUser Structure:**
-```rust
-pub struct StoredUser {
-    pub user_id: u64,           // Internal unique ID
-    pub btcaddress: String,     // Bitcoin address
-    pub created_at: u64,        // Timestamp (seconds since epoch)
-}
-```
-
----
-
-### 12. `UserIndex` - BTC Address→User ID
-
-Secondary index for looking up users by Bitcoin address.
-
-| Key                   | Value                  |
-|-----------------------|------------------------|
-| `btcaddress` (string) | `user_id` (8 bytes BE) |
-
----
-
-### 13. `Metadata` - General Metadata
-
-Reserved for general metadata storage.
-
-| Key | Value |
-|-----|-------|
-| TBD | TBD   |
-
----
-
-### 14. `FoundBlocks` - Bitcoin Blocks Found by the Pool
+### 10. `FoundBlocks` - Bitcoin Blocks Found by the Pool
 
 One entry per bitcoin block carried by a confirmed share or by an uncle
 of a confirmed share (a share header whose bitcoin header meets the
@@ -293,10 +233,6 @@ see `pruning.md`.
 | Block Metadata     | `p2poolv2_lib/src/store/block_tx_metadata.rs`     | BlockMetadata, Status, ChainMembership   |
 | DAG Store          | `p2poolv2_lib/src/store/dag_store.rs`             | DAG traversal, common ancestor, locators |
 | Share Store        | `p2poolv2_lib/src/store/share_store.rs`           | Share block storage and retrieval        |
-| User Store         | `p2poolv2_lib/src/store/user.rs`                  | User CRUD operations                     |
-| StoredUser         | `p2poolv2_lib/src/store/stored_user.rs`           | StoredUser struct definition             |
-| PPLNS Shares       | `p2poolv2_lib/src/store/pplns_shares.rs`          | PPLNS share storage and filtering        |
 | Block Pruning      | `p2poolv2_lib/src/store/prune_blocks.rs`          | Prune boundaries and body deletion       |
-| Background Tasks   | `p2poolv2_node/src/background_tasks.rs`           | Periodic pruning, per pool mode          |
+| Background Tasks   | `p2poolv2_node/src/background_tasks.rs`           | Periodic block body pruning              |
 | ChainStoreHandle   | `p2poolv2_lib/src/shares/chain/chain_store_handle.rs` | High-level chain operations          |
-| SimplePplnsShare   | `p2poolv2_lib/src/accounting/payout/simple_pplns/mod.rs` | PPLNS share struct definition            |

@@ -40,27 +40,9 @@ pub fn parse_address(address: &str, network: Network) -> Result<Address, ConfigE
 }
 
 /// Max length for pool signature P2Poolv2 + 8 more bytes for users to add
-/// Room for a 4-byte tag and a 32-byte commitment, which a stratum client may
-/// set per session with `mining.set_pool_signature`.
+/// Room for a 4-byte tag and a 32-byte commitment: the hub link puts
+/// `"HBR1" || root` in its place.
 const MAX_POOL_SIGNATURE_LENGTH: usize = 40;
-
-/// Pool operating mode.
-///
-/// P2Poolv2 mode runs the full share chain with ASERT difficulty and
-/// P2P networking.  Hydrapool mode runs a standalone PPLNS pool where
-/// the share chain ASERT difficulty is not enforced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum PoolMode {
-    /// Full P2Poolv2 share chain mode (default)
-    #[serde(alias = "P2Poolv2", alias = "p2poolv2")]
-    #[default]
-    P2poolv2,
-    /// Standalone PPLNS pool mode
-    #[serde(alias = "Hydrapool", alias = "hydrapool")]
-    Hydrapool,
-}
 
 /// Marker type for raw (unparsed) StratumConfig state
 #[derive(Debug, Clone, Default)]
@@ -70,25 +52,15 @@ pub struct Raw;
 #[derive(Debug, Clone)]
 pub struct Parsed;
 
+/// The `[stratum]` section: the mining pipeline that builds the work hubs
+/// mine on. The node no longer runs a stratum server; the section keeps its
+/// name so existing configs load. Keys of the removed server (`hostname`,
+/// `port`, the difficulties, `max_connections`, `mode`, ...) are ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(bound(deserialize = "State: Default"))]
 pub struct StratumConfig<State = Raw> {
-    /// The hostname for the Stratum server
-    pub hostname: String,
-    /// The port for the Stratum server
-    pub port: u16,
-    /// The start difficulty for all miners that connect to the server
-    pub start_difficulty: u64,
-    /// The minimum difficulty for the pool
-    pub minimum_difficulty: u64,
-    /// The maximum difficulty for the pool, if set to None, it is not enforced
-    pub maximum_difficulty: Option<u64>,
-    /// The address for solo mining payouts
-    pub solo_address: Option<String>,
     /// The ZMQ publisher address for block hashes
     pub zmqpubhashblock: String,
-    /// The bitcoin address to use for first jobs when there are no shares (string in Raw state)
-    pub bootstrap_address: String,
     /// The donation address for developers (string in Raw state)
     pub donation_address: Option<String>,
     /// The donation basis points
@@ -103,23 +75,11 @@ pub struct StratumConfig<State = Raw> {
     /// The version mask to use for version-rolling
     #[serde(deserialize_with = "deserialize_version_mask")]
     pub version_mask: i32,
-    /// Test config to ignore difficulty
-    pub ignore_difficulty: Option<bool>,
-    /// Optional pool signature to include in coinbase
+    /// Optional pool signature to include in coinbase. A hub link needs it to
+    /// be 36 bytes, the length of the `"HBR1" || root` it commits instead.
     pub pool_signature: Option<String>,
-    /// Maximum concurrent stratum connections. Default: 90% of OS fd limit.
-    pub max_connections: Option<u32>,
-    /// Wait for the share chain to be current before accepting stratum
-    /// connections. Set to false when bootstrapping a new network.
-    #[serde(default = "default_wait_for_chain_sync")]
-    pub wait_for_chain_sync: bool,
-    /// Pool operating mode. Defaults to P2Poolv2 when not specified.
-    #[serde(default)]
-    pub mode: PoolMode,
 
     // Parsed addresses - only available when State = Parsed
-    #[serde(skip)]
-    pub bootstrap_address_parsed: Option<Address<NetworkChecked>>,
     #[serde(skip)]
     pub donation_address_parsed: Option<Address<NetworkChecked>>,
     #[serde(skip)]
@@ -152,8 +112,6 @@ impl StratumConfig<Raw> {
             });
         }
 
-        let bootstrap_address_parsed = parse_address(&self.bootstrap_address, self.network)?;
-
         let donation_address_parsed = self
             .donation_address
             .as_ref()
@@ -167,26 +125,14 @@ impl StratumConfig<Raw> {
             .transpose()?;
 
         Ok(StratumConfig {
-            hostname: self.hostname,
-            port: self.port,
-            start_difficulty: self.start_difficulty,
-            minimum_difficulty: self.minimum_difficulty,
-            maximum_difficulty: self.maximum_difficulty,
-            solo_address: self.solo_address,
             zmqpubhashblock: self.zmqpubhashblock,
-            bootstrap_address: self.bootstrap_address,
             donation_address: self.donation_address,
             donation: self.donation,
             fee_address: self.fee_address,
             fee: self.fee,
             network: self.network,
             version_mask: self.version_mask,
-            ignore_difficulty: self.ignore_difficulty,
             pool_signature: self.pool_signature,
-            max_connections: self.max_connections,
-            wait_for_chain_sync: self.wait_for_chain_sync,
-            mode: self.mode,
-            bootstrap_address_parsed: Some(bootstrap_address_parsed),
             donation_address_parsed,
             fee_address_parsed,
             _state: PhantomData,
@@ -195,13 +141,6 @@ impl StratumConfig<Raw> {
 }
 
 impl StratumConfig<Parsed> {
-    /// Get the parsed and validated bootstrap address
-    pub fn bootstrap_address(&self) -> &Address<NetworkChecked> {
-        self.bootstrap_address_parsed
-            .as_ref()
-            .expect("bootstrap_address_parsed should always be Some in Parsed state")
-    }
-
     /// Get the parsed and validated donation address, if any
     pub fn donation_address(&self) -> Option<&Address<NetworkChecked>> {
         self.donation_address_parsed.as_ref()
@@ -219,26 +158,14 @@ impl StratumConfig<Raw> {
     /// Uses regtest network by default with a valid regtest address
     pub fn new_for_test_default() -> Self {
         StratumConfig {
-            hostname: "127.0.0.1".to_string(),
-            port: 3333,
-            start_difficulty: 1,
-            minimum_difficulty: 1,
-            maximum_difficulty: Some(1000),
-            solo_address: None,
             zmqpubhashblock: "tcp://127.0.0.1:28332".to_string(),
-            bootstrap_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             donation_address: None,
             donation: None,
             fee_address: None,
             fee: None,
             network: bitcoin::Network::Signet,
             version_mask: DEFAULT_VERSION_MASK,
-            ignore_difficulty: None,
             pool_signature: None,
-            max_connections: None,
-            wait_for_chain_sync: true,
-            mode: PoolMode::default(),
-            bootstrap_address_parsed: None,
             donation_address_parsed: None,
             fee_address_parsed: None,
             _state: PhantomData,
@@ -342,17 +269,6 @@ impl Default for NetworkConfig {
 #[derive(Debug, Deserialize, Clone)]
 pub struct StoreConfig {
     pub path: String,
-    /// Time-to-live for PPLNS shares (in days)
-    #[serde(default = "default_pplns_ttl_days")]
-    pub pplns_ttl_days: u64,
-}
-
-fn default_wait_for_chain_sync() -> bool {
-    true
-}
-
-fn default_pplns_ttl_days() -> u64 {
-    7
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -362,9 +278,6 @@ pub struct LoggingConfig {
     /// Log level (defaults to "info")
     #[serde(default = "default_log_level")]
     pub level: String,
-    /// Directory for stats
-    #[serde(default = "default_stats_dir")]
-    pub stats_dir: String,
     /// Log to stdout if `true`
     #[serde(default = "default_log_console")]
     pub console: Option<bool>,
@@ -376,10 +289,6 @@ fn default_log_console() -> Option<bool> {
 
 fn default_log_level() -> String {
     "info".to_string()
-}
-
-fn default_stats_dir() -> String {
-    "./logs/stats".to_string()
 }
 
 #[derive(Deserialize, Clone)]
@@ -468,8 +377,10 @@ pub struct SimConfig {
 
 /// Config for p2poolv2 nodes
 ///
-/// The network config switches to defaults if not provided. This is
-/// the case for standalone PPLNS pools like Hydrapool.
+/// The network config switches to defaults if not provided. Keys this
+/// version does not know are ignored, so a config written for an earlier
+/// version, with the keys of the removed stratum server, Hydrapool accounting
+/// and dashboard, still loads.
 #[derive(Debug, Deserialize, Clone)]
 #[allow(dead_code)]
 pub struct Config {
@@ -502,8 +413,8 @@ impl Config {
         config::Config::builder()
             .add_source(config::File::with_name(path))
             // Nesting uses `__` so that a single `_` stays part of a field name.
-            // With a single-underscore separator, P2POOL_STORE_PPLNS_TTL_DAYS
-            // addresses store.pplns.ttl.days, which does not exist, and the
+            // With a single-underscore separator, P2POOL_NETWORK_DIAL_TIMEOUT_SECS
+            // addresses network.dial.timeout.secs, which does not exist, and the
             // override is silently discarded. See the env_override tests.
             .add_source(
                 config::Environment::with_prefix("P2POOL")
@@ -554,53 +465,8 @@ impl Config {
         self
     }
 
-    pub fn with_pplns_ttl_days(mut self, days: u64) -> Self {
-        self.store.pplns_ttl_days = days;
-        self
-    }
-
-    pub fn with_stratum_hostname(mut self, stratum_hostname: String) -> Self {
-        self.stratum.hostname = stratum_hostname;
-        self
-    }
-
-    pub fn with_stratum_port(mut self, stratum_port: u16) -> Self {
-        self.stratum.port = stratum_port;
-        self
-    }
-
-    pub fn with_stratum_solo_address(mut self, solo_address: String) -> Self {
-        self.stratum.solo_address = Some(solo_address);
-        self
-    }
-
     pub fn with_stratum_zmqpubhashblock(mut self, zmqpubhashblock: String) -> Self {
         self.stratum.zmqpubhashblock = zmqpubhashblock;
-        self
-    }
-
-    pub fn with_stratum_bootstrap_address(mut self, bootstrap_address: String) -> Self {
-        self.stratum.bootstrap_address = bootstrap_address;
-        self
-    }
-
-    pub fn with_start_difficulty(mut self, start_difficulty: u64) -> Self {
-        self.stratum.start_difficulty = start_difficulty;
-        self
-    }
-
-    pub fn with_minimum_difficulty(mut self, minimum_difficulty: u64) -> Self {
-        self.stratum.minimum_difficulty = minimum_difficulty;
-        self
-    }
-
-    pub fn with_maximum_difficulty(mut self, maximum_difficulty: Option<u64>) -> Self {
-        self.stratum.maximum_difficulty = maximum_difficulty;
-        self
-    }
-
-    pub fn with_ignore_difficulty(mut self, ignore_difficulty: Option<bool>) -> Self {
-        self.stratum.ignore_difficulty = ignore_difficulty;
         self
     }
 
@@ -626,11 +492,6 @@ impl Config {
 
     pub fn with_bitcoin_network(mut self, network: bitcoin::Network) -> Self {
         self.stratum.network = network;
-        self
-    }
-
-    pub fn with_stats_dir(mut self, stats_dir: String) -> Self {
-        self.logging.stats_dir = stats_dir;
         self
     }
 
@@ -681,20 +542,11 @@ mod tests {
             .with_max_established_outgoing(50)
             .with_max_established_per_peer(1)
             .with_store_path("/tmp/store".to_string())
-            .with_stratum_hostname("stratum.example.com".to_string())
-            .with_stratum_port(3333)
-            .with_stratum_solo_address("bcrt1qe2qaq0e8qlp425pxytrakala7725dynwhknufr".to_string())
             .with_stratum_zmqpubhashblock("tcp://127.0.0.1:28332".to_string())
-            .with_stratum_bootstrap_address("bcrt1qxyz123example456bitcoin789address".to_string())
-            .with_start_difficulty(1)
-            .with_minimum_difficulty(1)
-            .with_maximum_difficulty(Some(100))
-            .with_ignore_difficulty(Some(true))
             .with_bitcoinrpc_url("http://localhost:8332".to_string())
             .with_bitcoinrpc_username("testuser".to_string())
             .with_bitcoinrpc_password("testpass".to_string())
             .with_bitcoin_network(bitcoin::Network::Signet)
-            .with_stats_dir("./logs/stats".to_string())
             .with_api_hostname("127.0.0.1".to_string())
             .with_api_port(3000)
             .with_api_auth_user(Some("admin".to_string()))
@@ -707,23 +559,9 @@ mod tests {
         );
         assert_eq!(config.store.path, "/tmp/store");
 
-        assert_eq!(config.stratum.hostname, "stratum.example.com");
-        assert_eq!(config.stratum.port, 3333);
-        assert_eq!(config.stratum.start_difficulty, 1);
-        assert_eq!(config.stratum.minimum_difficulty, 1);
-        assert_eq!(config.stratum.maximum_difficulty, Some(100));
-        assert!(config.stratum.ignore_difficulty.unwrap());
-        assert_eq!(
-            config.stratum.solo_address,
-            Some("bcrt1qe2qaq0e8qlp425pxytrakala7725dynwhknufr".to_string())
-        );
         assert_eq!(
             config.stratum.zmqpubhashblock,
             "tcp://127.0.0.1:28332".to_string()
-        );
-        assert_eq!(
-            config.stratum.bootstrap_address.to_string(),
-            "bcrt1qxyz123example456bitcoin789address".to_string()
         );
 
         assert_eq!(config.bitcoinrpc.url, "http://localhost:8332");
@@ -735,25 +573,55 @@ mod tests {
         assert_eq!(config.network.max_established_incoming, 50);
         assert_eq!(config.network.max_established_outgoing, 50);
         assert_eq!(config.network.max_established_per_peer, 1);
-        assert_eq!(config.logging.stats_dir, "./logs/stats");
 
         // Test API config
         assert_eq!(config.api.hostname, "127.0.0.1");
         assert_eq!(config.api.port, 3000);
         assert_eq!(config.api.auth_user, Some("admin".to_string()));
         assert_eq!(config.api.auth_token, Some("secret_token".to_string()));
-
-        // Test values from config.sample.toml
-        assert_eq!(config.store.pplns_ttl_days, 7);
     }
 
+    /// A config written for a node that ran the stratum server, Hydrapool
+    /// accounting and the dashboard still loads: their keys are ignored, and
+    /// the keys the node still reads keep their values.
     #[test]
-    fn test_config_store_background_settings() {
-        let config = Config::load("../config.sample.toml")
+    fn a_config_with_the_removed_keys_still_loads() {
+        let directory =
+            std::env::temp_dir().join(format!("p2poolv2-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("old-config.toml");
+        let old_config = std::fs::read_to_string("../config.sample.toml")
             .unwrap()
-            .with_pplns_ttl_days(9);
+            .replace("[store]\n", "[store]\npplns_ttl_days = 7\n")
+            .replace(
+                "[stratum]\n",
+                concat!(
+                    "[stratum]\n",
+                    "hostname = \"0.0.0.0\"\n",
+                    "port = 3333\n",
+                    "start_difficulty = 10000\n",
+                    "minimum_difficulty = 100\n",
+                    "maximum_difficulty = 1000000\n",
+                    "solo_address = \"tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk\"\n",
+                    "bootstrap_address = \"tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk\"\n",
+                    "ignore_difficulty = false\n",
+                    "max_connections = 1000\n",
+                    "wait_for_chain_sync = false\n",
+                    "mode = \"hydrapool\"\n",
+                ),
+            )
+            .replace("[logging]\n", "[logging]\nstats_dir = \"./logs/stats\"\n");
+        assert!(old_config.contains("mode = \"hydrapool\""));
+        std::fs::write(&path, old_config).unwrap();
 
-        assert_eq!(config.store.pplns_ttl_days, 9);
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(config.store.path, "./store.db");
+        assert_eq!(config.stratum.network, bitcoin::Network::Signet);
+        assert_eq!(config.stratum.zmqpubhashblock, "tcp://127.0.0.1:28332");
+        assert_eq!(config.logging.level, "info");
+        assert!(config.stratum.parse().is_ok());
     }
 
     /// Characterisation tests for environment-variable overrides.
@@ -802,13 +670,13 @@ mod tests {
     /// nesting separator is `__` and single underscores stay part of the key.
     ///
     /// With a single-underscore separator this override was silently discarded:
-    /// `P2POOL_STORE_PPLNS_TTL_DAYS` addressed `store.pplns.ttl.days`, which
-    /// does not exist, so the file value survived and nothing reported it.
+    /// `P2POOL_NETWORK_DIAL_TIMEOUT_SECS` addressed `network.dial.timeout.secs`,
+    /// which does not exist, so the file value survived and nothing reported it.
     #[test]
     fn env_override_reaches_a_field_whose_name_contains_an_underscore() {
-        with_var("P2POOL_STORE__PPLNS_TTL_DAYS", Some("99"), || {
+        with_var("P2POOL_NETWORK__DIAL_TIMEOUT_SECS", Some("99"), || {
             let config = Config::load("../config.sample.toml").unwrap();
-            assert_eq!(config.store.pplns_ttl_days, 99);
+            assert_eq!(config.network.dial_timeout_secs, 99);
         });
     }
 
@@ -874,7 +742,6 @@ mod tests {
         temp_env::with_vars(
             [
                 ("P2POOL_STORE__PATH", Some("/p2poolv2/data/signet")),
-                ("P2POOL_STRATUM__PORT", Some("3333")),
                 ("P2POOL_API__PORT", Some("46884")),
                 (
                     "P2POOL_NETWORK__LISTEN_ADDRESS",
@@ -884,7 +751,6 @@ mod tests {
             || {
                 let config = Config::load("../config.sample.toml").unwrap();
                 assert_eq!(config.store.path, "/p2poolv2/data/signet");
-                assert_eq!(config.stratum.port, 3333);
                 assert_eq!(config.api.port, 46884);
                 assert_eq!(config.network.listen_address, "/ip4/0.0.0.0/tcp/6884");
             },
@@ -1074,25 +940,5 @@ mod tests {
         let parsed = config.parse().unwrap();
         assert!(parsed.donation_address_parsed.is_none());
         assert!(parsed.fee_address_parsed.is_none());
-    }
-
-    #[test]
-    fn test_pool_mode_defaults_to_p2poolv2_when_absent() {
-        let config = Config::load("../config.sample.toml").unwrap();
-        assert_eq!(config.stratum.mode, PoolMode::P2poolv2);
-    }
-
-    #[test]
-    fn test_pool_mode_defaults_to_p2poolv2_in_test_helper() {
-        let config = StratumConfig::<Raw>::new_for_test_default();
-        assert_eq!(config.mode, PoolMode::P2poolv2);
-    }
-
-    #[test]
-    fn test_pool_mode_survives_parse() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.mode = PoolMode::Hydrapool;
-        let parsed = config.parse().unwrap();
-        assert_eq!(parsed.mode, PoolMode::Hydrapool);
     }
 }

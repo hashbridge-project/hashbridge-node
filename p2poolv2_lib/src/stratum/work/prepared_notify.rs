@@ -222,9 +222,9 @@ fn build_json_template(
 /// Builder for constructing PreparedNotifyParams with pre-computed shared fields.
 ///
 /// By serializing notify params once, we avoid needing to serialize
-/// for each stratum client. Instead, we pick up the prepared notify
-/// params and use the miner address to build share commitment, thus
-/// the coinbase1 for each individual client.
+/// for each job. Instead, we pick up the prepared notify params and use
+/// the miner address to build the share commitment, thus the coinbase2
+/// for each job.
 pub(crate) struct PreparedNotifyParamsBuilder {
     template: Arc<BlockTemplate>,
     output_distribution: Vec<OutputPair>,
@@ -459,11 +459,11 @@ fn build_per_miner_coinbase2(
 ///
 /// Computes the miner-specific commitment hash, assembles per-miner coinbase2,
 /// overwrites placeholders in the pre-built JSON, and inserts the job into the tracker.
-/// When the address is None (solo or Hydrapool mode), a commitment hash is
-/// still computed from whatever is available, but no `ShareCommitment` is built:
-/// a share needs a bitcoin payout identity.
-// Kept for the tests, the sim and test-utils; the server passes the session's
-// pool signature through build_notify_with_signature.
+/// When the address is None, a commitment hash is still computed from whatever
+/// is available, but no `ShareCommitment` is built: a share needs a bitcoin
+/// payout identity.
+// Kept for the tests and the sim; the hub link passes its root through
+// build_notify_with_signature.
 #[allow(dead_code)]
 pub(crate) fn build_notify_from_prepared(
     prepared: &PreparedNotifyParams,
@@ -488,7 +488,7 @@ fn middle_with_signature(middle: &str, signature: &[u8]) -> Result<String, WorkE
     if signature.len() > 75 || middle.len() < end || middle[..HEX_PER_BYTE] != push_len {
         return Err(WorkError {
             message: format!(
-                "session pool signature is {} bytes; the configured one differs",
+                "job pool signature is {} bytes; the configured one differs",
                 signature.len()
             ),
         });
@@ -500,9 +500,10 @@ fn middle_with_signature(middle: &str, signature: &[u8]) -> Result<String, WorkE
     Ok(out)
 }
 
-/// [`build_notify_from_prepared`] with an optional per-session pool signature
-/// (`mining.set_pool_signature`). A signature whose length differs from the
-/// configured one is ignored with an error log, so the session keeps getting work.
+/// [`build_notify_from_prepared`] with an optional pool signature for this job
+/// in place of the configured one: the hub link's `"HBR1" || root`. A
+/// signature whose length differs from the configured one is ignored with an
+/// error log, so the job still goes out.
 ///
 /// The commitment commits `hub_ledger_root` and the root of `payees`, and the
 /// job keeps the list so a share mined on it carries the list in its body
@@ -562,7 +563,7 @@ pub(crate) fn build_notify_with_signature(
         miner_bitcoin_address,
     );
 
-    // Build per-miner coinbase2, with the session's pool signature if it set one.
+    // Build per-miner coinbase2, with the job's own pool signature if it has one.
     let middle = match pool_signature.map(|s| middle_with_signature(&prepared.coinbase2_middle, s))
     {
         Some(Ok(middle)) => middle,

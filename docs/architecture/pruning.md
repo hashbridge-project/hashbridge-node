@@ -233,10 +233,7 @@ Relevant code:
 | `BitcoinCoinbase` | deleted below the prune target | Body data, and the marker of a stored body |
 | candidate `BlockHeight` entries | deleted at every height below the prune target | Far below the confirmed tip they duplicate the confirmed entries |
 
-Out of scope:
-- the Hydrapool `Share` CF, which has its own TTL pruning
-  (`prune_shares`, Hydrapool mode only);
-- the wallet API, whose window follows `PAYOUT_DEPTH`.
+Out of scope: the wallet API, whose window follows `PAYOUT_DEPTH`.
 
 ### Boundaries
 
@@ -320,10 +317,9 @@ restart.
 
 Pruning is fully automatic. There is no CLI command and no API trigger.
 
-- **Task.** `start_background_tasks` (`p2poolv2_node/src/background_tasks.rs`)
-  starts one task per pool mode. P2Poolv2 mode runs
-  `start_block_body_pruning`; Hydrapool mode runs the PPLNS share pruning
-  instead, since it has no share chain to prune.
+- **Task.** `build_node` starts `start_block_body_pruning`
+  (`p2poolv2_node/src/background_tasks.rs`). Hydrapool mode, which pruned
+  PPLNS shares instead, is gone.
 - **Interval.** Every `BACKGROUND_TASK_INTERVAL`, fixed at 6 hours in code
   (the old `background_task_frequency_hours` config option is removed). The
   first tick fires at startup. A run that overruns the interval delays the
@@ -473,8 +469,6 @@ refused.
   `store.background_task_frequency_hours` option is removed.
 - **A reorg depth limit at the prune target,** refusing forks below it.
 - **No manual compaction and no startup prune** (see "Triggering").
-- **Separate tasks per pool mode:** block body pruning in P2Poolv2 mode,
-  PPLNS share pruning in Hydrapool mode.
 - **Sim depths are compile-time constants** under `cfg(feature = "sim")`,
   not sim config, so every node built from one binary agrees on them.
 - **Deferred:** the conditional-delete tombstone fix, and the fix for the
