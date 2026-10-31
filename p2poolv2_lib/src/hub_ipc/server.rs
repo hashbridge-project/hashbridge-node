@@ -5,7 +5,6 @@
 //! The node side of the hub link: one task per connected hub.
 
 use super::{IpcError, Msg, ROOT_TAG, read_frame, write_frame};
-use crate::address::Address as P2PoolAddress;
 use crate::shares::coinbase_proof::CoinbaseProof;
 use crate::stratum::emission::{Emission, EmissionSender};
 #[cfg(not(feature = "sim"))]
@@ -36,9 +35,6 @@ pub struct HubIpcContext {
     pub network: bitcoin::Network,
     pub genesis: BlockHash,
     pub version_mask: i32,
-    /// The share chain owner of every share mined through a hub
-    /// (`[stratum] miner_address`).
-    pub miner_address: Option<P2PoolAddress>,
     pub tracker: Arc<JobTracker>,
     pub template_rx: watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
     pub emissions_tx: EmissionSender,
@@ -112,7 +108,6 @@ enum LinkError {
 /// The hub's state on this connection.
 struct HubSession {
     payout: Address,
-    miner_address: P2PoolAddress,
     extranonce1_hex: String,
     /// The snapshot sequence and the pool signature `"HBR1" || root`.
     root: Option<(u32, Vec<u8>)>,
@@ -154,14 +149,10 @@ where
                 ctx.network
             ))
         })?;
-    let miner_address = ctx.miner_address.ok_or_else(|| {
-        LinkError::Refused("this node has no [stratum] miner_address to own hub shares".into())
-    })?;
 
     let extranonce1 = RandomState::new().hash_one(&payout_address) as u32;
     let mut session = HubSession {
         payout,
-        miner_address,
         extranonce1_hex: hex::encode(extranonce1.to_le_bytes()),
         root: None,
     };
@@ -238,7 +229,6 @@ async fn send_work<W: AsyncWrite + Unpin>(
     let notify = build_notify_with_signature(
         &prepared,
         Some(&session.payout),
-        Some(&session.miner_address),
         Some(signature),
         Some(&root),
         &ctx.tracker,

@@ -583,29 +583,6 @@ impl DefaultShareValidator {
         Ok((ancestors, uncles_listed_by_ancestors))
     }
 
-    /// Validate the miner address is a P2TR witness program.
-    ///
-    /// `ShareHeader` stores a bare `WitnessProgram`, and its decode enforces
-    /// only the BIP141 2 to 40 byte bounds. Restricting that to taproot is
-    /// this pool's rule, and it belongs here rather than in the codec: a node
-    /// that predates a future witness version must still be able to decode a
-    /// header carrying one and reject it on its merits, which is what makes
-    /// widening a soft fork rather than a format break.
-    ///
-    /// `Address::from_witness_program` applies the same rule to anything an
-    /// operator configures or a miner sends as `p2p=`. This is the same rule
-    /// at the other end, for a program that arrived over the wire.
-    fn validate_miner_address(&self, share_header: &ShareHeader) -> Result<(), ValidationError> {
-        if !share_header.miner_address.is_p2tr() {
-            return Err(ValidationError::consensus(format!(
-                "Miner address is witness version {} with a {} byte program, expected version 1 with 32 bytes",
-                share_header.miner_address.version().to_num(),
-                share_header.miner_address.program().len()
-            )));
-        }
-        Ok(())
-    }
-
     /// Validate the bitcoin coinbase by reconstructing it from the share header
     /// fields and verifying the merkle root matches the bitcoin header.
     fn validate_bitcoin_coinbase(
@@ -829,8 +806,6 @@ impl ShareValidator for DefaultShareValidator {
         share_header: &ShareHeader,
         chain_store_handle: &ChainStoreHandle,
     ) -> Result<(), ValidationError> {
-        self.validate_miner_address(share_header)?;
-
         let parent_hash = share_header.prev_share_blockhash;
         let parent_header = chain_store_handle
             .get_share_header(&parent_hash)
@@ -882,7 +857,6 @@ impl ShareValidator for DefaultShareValidator {
         &self,
         share_header: &ShareHeader,
     ) -> Result<(), ValidationError> {
-        self.validate_miner_address(share_header)?;
         if share_header.uncles.len() > MAX_UNCLES {
             return Err(ValidationError::consensus(format!(
                 "Too many uncles: {} exceeds maximum of {}",

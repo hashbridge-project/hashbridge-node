@@ -65,9 +65,6 @@ p2poolv2_minimum_difficulty: 100
 # p2poolv2_maximum_difficulty:
 p2poolv2_solo_address: ""
 p2poolv2_bootstrap_address: ""
-# Share chain address (p2pool/tp2pool/sp2pool/rp2pool bech32m) that owns
-# this node's share coinbase outputs
-p2poolv2_miner_address: ""
 # p2poolv2_donation_address: ""
 # p2poolv2_donation: 0
 # p2poolv2_fee_address: ""

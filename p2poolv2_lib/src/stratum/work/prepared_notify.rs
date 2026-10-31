@@ -10,7 +10,6 @@ use super::error::WorkError;
 use super::gbt::build_merkle_branches_for_template;
 use super::tracker::JobTracker;
 use crate::accounting::OutputPair;
-use crate::address::Address as P2PoolAddress;
 use crate::shares::share_commitment::{
     ShareCommitment, build_commitment_prefix, build_commitment_suffix, commitment_digest,
     empty_share_witness_root,
@@ -18,7 +17,6 @@ use crate::shares::share_commitment::{
 use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
-use bitcoin::WitnessProgram;
 use bitcoin::hashes::{self, Hash};
 use bitcoin::transaction::Version;
 use bitcoin::{Address, BlockHash, CompactTarget};
@@ -423,14 +421,12 @@ fn get_commitment_hex(
     time: u32,
     commitment_suffix: &[u8],
     miner_bitcoin_address: Option<&Address>,
-    miner_address: Option<WitnessProgram>,
 ) -> String {
     let digest = commitment_digest(
         commitment_prefix,
         time,
         commitment_suffix,
         miner_bitcoin_address,
-        miner_address,
     );
     hex::encode(digest.as_byte_array())
 }
@@ -463,26 +459,18 @@ fn build_per_miner_coinbase2(
 ///
 /// Computes the miner-specific commitment hash, assembles per-miner coinbase2,
 /// overwrites placeholders in the pre-built JSON, and inserts the job into the tracker.
-/// When either address is None (solo or Hydrapool mode), a commitment hash is
+/// When the address is None (solo or Hydrapool mode), a commitment hash is
 /// still computed from whatever is available, but no `ShareCommitment` is built:
-/// a share needs both a bitcoin payout identity and a share chain owner.
+/// a share needs a bitcoin payout identity.
 // Kept for the tests, the sim and test-utils; the server passes the session's
 // pool signature through build_notify_with_signature.
 #[allow(dead_code)]
 pub(crate) fn build_notify_from_prepared(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
-    miner_address: Option<&P2PoolAddress>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
-    build_notify_with_signature(
-        prepared,
-        miner_bitcoin_address,
-        miner_address,
-        None,
-        None,
-        tracker_handle,
-    )
+    build_notify_with_signature(prepared, miner_bitcoin_address, None, None, tracker_handle)
 }
 
 /// coinbase2's static middle with the pool signature push replaced by
@@ -511,7 +499,6 @@ fn middle_with_signature(middle: &str, signature: &[u8]) -> Result<String, WorkE
 pub(crate) fn build_notify_with_signature(
     prepared: &PreparedNotifyParams,
     miner_bitcoin_address: Option<&Address>,
-    miner_address: Option<&P2PoolAddress>,
     pool_signature: Option<&[u8]>,
     hub_ledger_root: Option<&[u8; 32]>,
     tracker_handle: &JobTracker,
@@ -521,26 +508,21 @@ pub(crate) fn build_notify_with_signature(
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
 
-    // Build ShareCommitment only when both addresses are available: the
-    // commitment binds the share chain address and the bitcoin coinbase needs
-    // a payee.
-    let share_commitment = match (miner_bitcoin_address, miner_address) {
-        (Some(bitcoin_address), Some(share_address)) => Some(ShareCommitment {
-            prev_share_blockhash: prepared.prev_share_blockhash,
-            uncles: prepared.uncles.clone(),
-            miner_bitcoin_address: bitcoin_address.clone(),
-            miner_address: share_address.witness_program(),
-            share_witness_root: empty_share_witness_root(),
-            bits: prepared.bits,
-            time: fresh_time,
-            donation_address: prepared.donation_address.clone(),
-            donation: prepared.donation,
-            fee_address: prepared.fee_address.clone(),
-            fee: prepared.fee,
-            hub_ledger_root: root,
-        }),
-        _ => None,
-    };
+    // Build ShareCommitment only when the bitcoin address is available: the
+    // bitcoin coinbase needs a payee.
+    let share_commitment = miner_bitcoin_address.map(|bitcoin_address| ShareCommitment {
+        prev_share_blockhash: prepared.prev_share_blockhash,
+        uncles: prepared.uncles.clone(),
+        miner_bitcoin_address: bitcoin_address.clone(),
+        share_witness_root: empty_share_witness_root(),
+        bits: prepared.bits,
+        time: fresh_time,
+        donation_address: prepared.donation_address.clone(),
+        donation: prepared.donation,
+        fee_address: prepared.fee_address.clone(),
+        fee: prepared.fee,
+        hub_ledger_root: root,
+    });
 
     // The hash the miner embeds in its bitcoin coinbase must be the hash of the
     // commitment we store, so derive one from the other rather than building
@@ -561,7 +543,6 @@ pub(crate) fn build_notify_with_signature(
         fresh_time,
         hub_suffix.as_deref().unwrap_or(&prepared.commitment_suffix),
         miner_bitcoin_address,
-        miner_address.map(|address| address.witness_program()),
     );
 
     // Build per-miner coinbase2, with the session's pool signature if it set one.
@@ -615,8 +596,6 @@ mod tests {
     use super::*;
     use crate::stratum::work::block_template::BlockTemplate;
     use crate::stratum::work::tracker::{JobId, start_tracker_actor};
-    use crate::test_utils::make_test_share_address;
-    use crate::test_utils::make_test_share_program;
     use bitcoin::{CompressedPublicKey, Network};
 
     fn test_template() -> BlockTemplate {
@@ -687,14 +666,12 @@ mod tests {
         let tracker_handle = start_tracker_actor();
         let prepared = test_notify_params_builder(template, false).build().unwrap();
         let address = test_address();
-        let share = make_test_share_address(1, bitcoin::Network::Signet);
 
         // Same length as b"test_pool" (9 bytes).
         let signature = b"HBR1\x01\x02\x03\x04\x05";
         let notify_json = build_notify_with_signature(
             &prepared,
             Some(&address),
-            Some(&share),
             Some(signature),
             None,
             &tracker_handle,
@@ -714,7 +691,6 @@ mod tests {
         let notify_json = build_notify_with_signature(
             &prepared,
             Some(&address),
-            Some(&share),
             Some(b"too long for the slot"),
             None,
             &tracker_handle,
@@ -733,7 +709,6 @@ mod tests {
         let tracker_handle = start_tracker_actor();
         let prepared = test_notify_params_builder(template, false).build().unwrap();
         let address = test_address();
-        let share = make_test_share_address(1, bitcoin::Network::Signet);
         let root = [0x5a; 32];
 
         let mut sent = Vec::new();
@@ -741,7 +716,6 @@ mod tests {
             let notify_json = build_notify_with_signature(
                 &prepared,
                 Some(&address),
-                Some(&share),
                 None,
                 hub_ledger_root,
                 &tracker_handle,
@@ -772,13 +746,8 @@ mod tests {
             .build()
             .expect("build should succeed");
 
-        let notify_json = build_notify_from_prepared(
-            &prepared,
-            Some(&address),
-            Some(&make_test_share_address(1, bitcoin::Network::Signet)),
-            &tracker_handle,
-        )
-        .expect("build_notify_from_prepared should succeed");
+        let notify_json = build_notify_from_prepared(&prepared, Some(&address), &tracker_handle)
+            .expect("build_notify_from_prepared should succeed");
 
         // Verify the result is valid JSON
         let parsed: serde_json::Value =
@@ -820,13 +789,8 @@ mod tests {
             .build()
             .expect("build should succeed");
 
-        let notify_json = build_notify_from_prepared(
-            &prepared,
-            Some(&address),
-            Some(&make_test_share_address(1, bitcoin::Network::Signet)),
-            &tracker_handle,
-        )
-        .expect("build_notify_from_prepared should succeed");
+        let notify_json = build_notify_from_prepared(&prepared, Some(&address), &tracker_handle)
+            .expect("build_notify_from_prepared should succeed");
 
         // Parse job_id from JSON to look up the tracker entry
         let parsed: serde_json::Value = serde_json::from_str(&notify_json).unwrap();
@@ -841,7 +805,6 @@ mod tests {
             prev_share_blockhash: BlockHash::all_zeros(),
             uncles: Vec::new(),
             miner_bitcoin_address: address,
-            miner_address: make_test_share_program(1),
             share_witness_root: empty_share_witness_root(),
             bits,
             time: commitment.time,
@@ -868,7 +831,6 @@ mod tests {
                 .parse()
                 .unwrap();
         let address2 = Address::p2wpkh(&other_pubkey, Network::Signet);
-        let share_address = make_test_share_program(1);
 
         let time = 1_700_000_000;
         let hash1 = get_commitment_hex(
@@ -876,14 +838,12 @@ mod tests {
             time,
             &prepared.commitment_suffix,
             Some(&address1),
-            Some(share_address),
         );
         let hash2 = get_commitment_hex(
             &prepared.commitment_prefix,
             time,
             &prepared.commitment_suffix,
             Some(&address2),
-            Some(share_address),
         );
 
         assert_ne!(
@@ -892,13 +852,6 @@ mod tests {
         );
     }
 
-    /// Mirror of `test_different_addresses_produce_different_hashes`: hold the
-    /// bitcoin address fixed and vary the share address instead.
-    ///
-    /// Both assert on the commitment hash rather than the notify JSON, because
-    /// the JSON carries a fresh job id and timestamp per call and so always
-    /// differs -- which would make either test pass even if the address were
-    /// ignored entirely.
     /// The two callers of `commitment_digest` must agree: the notify path uses
     /// a prefix and suffix pre-built per template, while `ShareCommitment::hash`
     /// serializes its own fields per share. A miner mines the first and every
@@ -912,7 +865,6 @@ mod tests {
             .expect("build should succeed");
 
         let bitcoin_address = test_address();
-        let share_address = make_test_share_program(1);
         let share_witness_root = empty_share_witness_root();
         let time = 1_700_000_000;
 
@@ -921,14 +873,12 @@ mod tests {
             time,
             &prepared.commitment_suffix,
             Some(&bitcoin_address),
-            Some(share_address),
         );
 
         let commitment = ShareCommitment {
             prev_share_blockhash: prepared.prev_share_blockhash,
             uncles: prepared.uncles.clone(),
             miner_bitcoin_address: bitcoin_address,
-            miner_address: share_address,
             share_witness_root,
             bits: prepared.bits,
             time,
@@ -941,40 +891,6 @@ mod tests {
         let from_struct = hex::encode(commitment.hash().as_byte_array());
 
         assert_eq!(from_notify, from_struct);
-    }
-
-    #[test]
-    fn test_different_share_addresses_produce_different_hashes() {
-        let template = Arc::new(test_template());
-        let prepared = test_notify_params_builder(template, false)
-            .build()
-            .expect("build should succeed");
-
-        let bitcoin_address = test_address();
-        let share_address1 = make_test_share_program(1);
-        let share_address2 = make_test_share_program(2);
-        assert_ne!(share_address1, share_address2);
-
-        let time = 1_700_000_000;
-        let hash1 = get_commitment_hex(
-            &prepared.commitment_prefix,
-            time,
-            &prepared.commitment_suffix,
-            Some(&bitcoin_address),
-            Some(share_address1),
-        );
-        let hash2 = get_commitment_hex(
-            &prepared.commitment_prefix,
-            time,
-            &prepared.commitment_suffix,
-            Some(&bitcoin_address),
-            Some(share_address2),
-        );
-
-        assert_ne!(
-            hash1, hash2,
-            "the share address must reach the commitment hash"
-        );
     }
 
     #[test]
@@ -1019,7 +935,7 @@ mod tests {
             .build()
             .expect("build should succeed");
 
-        let notify_json = build_notify_from_prepared(&prepared, None, None, &tracker_handle)
+        let notify_json = build_notify_from_prepared(&prepared, None, &tracker_handle)
             .expect("build_notify_from_prepared with None address should succeed");
 
         // Verify the result is valid JSON

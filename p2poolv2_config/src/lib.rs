@@ -5,7 +5,6 @@
 use bitcoin::address::NetworkChecked;
 use bitcoin::{Address, Network};
 use bitcoindrpc::BitcoinRpcConfig;
-use p2poolv2_wallet::Address as ShareAddress;
 use serde::Deserialize;
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -37,21 +36,6 @@ pub fn parse_address(address: &str, network: Network) -> Result<Address, ConfigE
         .require_network(network)
         .map_err(|_| ConfigError {
             message: format!("Address does not match network: {network}"),
-        })
-}
-
-/// Parse and validate a share chain address string for a given network.
-///
-/// Kept separate from [`parse_address`] because the two live on different
-/// chains: this one owns share coinbase outputs, that one receives bitcoin.
-pub fn parse_share_address(address: &str, network: Network) -> Result<ShareAddress, ConfigError> {
-    ShareAddress::from_str(address)
-        .map_err(|error| ConfigError {
-            message: format!("Invalid share chain address: {error}"),
-        })?
-        .require_network(network)
-        .map_err(|error| ConfigError {
-            message: format!("Invalid share chain address: {error}"),
         })
 }
 
@@ -113,11 +97,6 @@ pub struct StratumConfig<State = Raw> {
     pub fee_address: Option<String>,
     /// The fee basis points
     pub fee: Option<u16>,
-    /// Share chain address owning every share this pool mines (string in Raw
-    /// state). When set, miners need not send `p2p=` in the stratum password,
-    /// and one that disagrees with this address is rejected at authorize.
-    /// P2Poolv2 mode only; Hydrapool builds no share commitment.
-    pub miner_address: Option<String>,
     /// The network can be "main", "testnet4" or "signet
     #[serde(deserialize_with = "deserialize_network")]
     pub network: bitcoin::Network,
@@ -145,8 +124,6 @@ pub struct StratumConfig<State = Raw> {
     pub donation_address_parsed: Option<Address<NetworkChecked>>,
     #[serde(skip)]
     pub fee_address_parsed: Option<Address<NetworkChecked>>,
-    #[serde(skip)]
-    pub miner_address_parsed: Option<ShareAddress>,
 
     #[serde(skip)]
     #[serde(default)]
@@ -175,34 +152,7 @@ impl StratumConfig<Raw> {
             });
         }
 
-        // Hydrapool never builds a share commitment, so a share chain address
-        // could not be used there. Fail at startup rather than let an operator
-        // believe their shares are being assigned to it.
-        if self.miner_address.is_some() && self.mode == PoolMode::Hydrapool {
-            return Err(ConfigError {
-                message:
-                    "miner_address cannot be set when mode is hydrapool, which has no share chain"
-                        .to_string(),
-            });
-        }
-
-        // The network should be one we support an hrp for.
-        if self.mode == PoolMode::P2poolv2 {
-            p2poolv2_wallet::expected_hrp(self.network).map_err(|error| ConfigError {
-                message: format!(
-                    "Network {} cannot be used for a share chain: {error}",
-                    self.network
-                ),
-            })?;
-        }
-
         let bootstrap_address_parsed = parse_address(&self.bootstrap_address, self.network)?;
-
-        let miner_address_parsed = self
-            .miner_address
-            .as_ref()
-            .map(|address| parse_share_address(address, self.network))
-            .transpose()?;
 
         let donation_address_parsed = self
             .donation_address
@@ -229,7 +179,6 @@ impl StratumConfig<Raw> {
             donation: self.donation,
             fee_address: self.fee_address,
             fee: self.fee,
-            miner_address: self.miner_address,
             network: self.network,
             version_mask: self.version_mask,
             ignore_difficulty: self.ignore_difficulty,
@@ -240,7 +189,6 @@ impl StratumConfig<Raw> {
             bootstrap_address_parsed: Some(bootstrap_address_parsed),
             donation_address_parsed,
             fee_address_parsed,
-            miner_address_parsed,
             _state: PhantomData,
         })
     }
@@ -263,14 +211,6 @@ impl StratumConfig<Parsed> {
     pub fn fee_address(&self) -> Option<&Address<NetworkChecked>> {
         self.fee_address_parsed.as_ref()
     }
-
-    /// Get the pool wide share chain address, if the operator configured one.
-    ///
-    /// When present every share this pool mines is owned by this address, and a
-    /// miner supplying a different one in `p2p=` is rejected at authorize.
-    pub fn miner_address(&self) -> Option<ShareAddress> {
-        self.miner_address_parsed
-    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -291,7 +231,6 @@ impl StratumConfig<Raw> {
             donation: None,
             fee_address: None,
             fee: None,
-            miner_address: None,
             network: bitcoin::Network::Signet,
             version_mask: DEFAULT_VERSION_MASK,
             ignore_difficulty: None,
@@ -302,7 +241,6 @@ impl StratumConfig<Raw> {
             bootstrap_address_parsed: None,
             donation_address_parsed: None,
             fee_address_parsed: None,
-            miner_address_parsed: None,
             _state: PhantomData,
         }
     }
@@ -489,11 +427,6 @@ pub struct SimConfig {
     pub enabled: bool,
     /// This node's payout identity (bitcoin address); should be distinct per node.
     pub miner_address: String,
-    /// This node's share chain identity. Cannot be derived from `miner_address`
-    /// -- different chain, different key -- so it is supplied separately.
-    /// Falls back to `[stratum] miner_address` when omitted.
-    #[serde(default)]
-    pub share_address: Option<String>,
     /// Modeled hashrate Hᵢ in hashes/sec; sets the emission rate.
     pub hashrate: f64,
     /// Expected number of shares per bitcoin block (global; same on all nodes).
@@ -1025,41 +958,6 @@ mod tests {
         assert!(config.listen_address.is_empty());
     }
 
-    /// A share address belongs to a network exactly when its prefix is the one
-    /// that network expects, so a network with no prefix can never accept one.
-    /// Caught at startup: otherwise the node runs and rejects every authorize,
-    /// forever, for a reason no miner can fix.
-    ///
-    /// `miner_address` is unset here, which is an ordinary p2poolv2 setup --
-    /// miners supply their own with `p2p=`. So the network cannot be validated
-    /// through a configured address; it has to be checked on its own.
-    #[test]
-    fn parse_rejects_a_network_with_no_share_address_prefix() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.network = Network::Testnet;
-        config.mode = PoolMode::P2poolv2;
-        assert!(config.miner_address.is_none());
-
-        let error = config.parse().expect_err("testnet v3 has no share prefix");
-        assert!(
-            error.message.contains("cannot be used for a share chain"),
-            "unexpected message: {}",
-            error.message
-        );
-    }
-
-    /// Hydrapool builds no share commitment, so it needs no share address and
-    /// must not be held to a rule that does not apply to it.
-    #[test]
-    fn parse_allows_an_unusable_network_in_hydrapool_mode() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.network = Network::Testnet;
-        config.mode = PoolMode::Hydrapool;
-        config.miner_address = None;
-
-        assert!(config.parse().is_ok());
-    }
-
     #[test]
     fn test_pool_signature_option() {
         // Test with None
@@ -1196,119 +1094,5 @@ mod tests {
         config.mode = PoolMode::Hydrapool;
         let parsed = config.parse().unwrap();
         assert_eq!(parsed.mode, PoolMode::Hydrapool);
-    }
-}
-
-#[cfg(test)]
-mod miner_address_tests {
-    use super::*;
-
-    /// BIP086 output key of the genesis NUMS pubkey, encoded for each network.
-    /// The test helper config uses Signet.
-    const SIGNET_ADDRESS: &str =
-        "sp2pool1pvmde7zkgeg9qqcpsy7e6g3w6dm3d7mqwqnudcmuedk6wt8gwgkls4zffd6";
-    const TESTNET4_ADDRESS: &str =
-        "tp2pool1pvmde7zkgeg9qqcpsy7e6g3w6dm3d7mqwqnudcmuedk6wt8gwgkls3qc3th";
-
-    /// A p2poolv2 pool with no configured address is a normal setup, not an
-    /// edge case: each miner supplies its own with `p2p=`. The mode is set
-    /// explicitly rather than left to `PoolMode::default()`, so this keeps
-    /// covering p2poolv2 even if that default ever changes.
-    #[test]
-    fn absent_miner_address_parses_to_none() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.mode = PoolMode::P2poolv2;
-
-        let parsed = config.parse().unwrap();
-        assert!(parsed.miner_address().is_none());
-        assert_eq!(parsed.mode, PoolMode::P2poolv2);
-    }
-
-    #[test]
-    fn valid_miner_address_is_parsed_and_exposed() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some(SIGNET_ADDRESS.to_string());
-
-        let parsed = config.parse().unwrap();
-
-        assert_eq!(
-            parsed.miner_address().map(|address| address.to_string()),
-            Some(SIGNET_ADDRESS.to_string())
-        );
-        assert_eq!(parsed.miner_address().unwrap().network(), Network::Signet);
-    }
-
-    /// A share address for another network must be rejected at config parse,
-    /// so the node fails at startup rather than assigning every share on the
-    /// pool to an address the operator cannot use.
-    #[test]
-    fn miner_address_for_another_network_is_rejected() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some(TESTNET4_ADDRESS.to_string());
-
-        let error = config.parse().unwrap_err();
-
-        assert!(
-            error.message.contains("share chain address"),
-            "unexpected message: {}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn malformed_miner_address_is_rejected() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some("not-a-share-address".to_string());
-
-        let error = config.parse().unwrap_err();
-
-        assert!(
-            error.message.contains("share chain address"),
-            "unexpected message: {}",
-            error.message
-        );
-    }
-
-    /// A bitcoin address here is the mistake the whole address type exists to
-    /// prevent, so it must fail loudly at startup.
-    #[test]
-    fn bitcoin_address_as_miner_address_is_rejected() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some("tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string());
-
-        assert!(config.parse().is_err());
-    }
-
-    /// Hydrapool builds no share commitment, so the field could never be used.
-    #[test]
-    fn miner_address_with_hydrapool_mode_is_rejected() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some(SIGNET_ADDRESS.to_string());
-        config.mode = PoolMode::Hydrapool;
-
-        let error = config.parse().unwrap_err();
-
-        assert!(
-            error.message.contains("hydrapool"),
-            "unexpected message: {}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn hydrapool_without_a_miner_address_still_parses() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.mode = PoolMode::Hydrapool;
-
-        assert!(config.parse().is_ok());
-    }
-
-    #[test]
-    fn miner_address_with_p2poolv2_mode_is_accepted() {
-        let mut config = StratumConfig::<Raw>::new_for_test_default();
-        config.miner_address = Some(SIGNET_ADDRESS.to_string());
-        config.mode = PoolMode::P2poolv2;
-
-        assert!(config.parse().is_ok());
     }
 }

@@ -8,8 +8,7 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use bitcoin::{BlockHash, Network};
-use p2poolv2_lib::address::witness_program_codec::to_address_string;
+use bitcoin::BlockHash;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
 use p2poolv2_lib::store::dag_store::MAX_UNCLES_DEPTH;
 use p2poolv2_lib::store::writer::StoreError;
@@ -52,7 +51,6 @@ pub struct ShareLookupOutput {
     pub parent: String,
     pub uncles: Vec<String>,
     pub miner_bitcoin_address: String,
-    pub miner_address: String,
     pub share_witness_root: String,
     /// The hub's snapshot root the share commits (ADR-006 4.1), hex; all
     /// zeros for a share no hub mined.
@@ -77,7 +75,6 @@ fn build_share_output(
     chain_store_handle: &ChainStoreHandle,
     blockhash: &BlockHash,
     full: bool,
-    network: Network,
     prune_height: u32,
 ) -> Result<ShareLookupOutput, ApiError> {
     let store = chain_store_handle.store_handle().store();
@@ -155,7 +152,6 @@ fn build_share_output(
             .map(|uncle| uncle.to_string())
             .collect(),
         miner_bitcoin_address: share_header.miner_bitcoin_address.to_string(),
-        miner_address: to_address_string(&share_header.miner_address, network),
         share_witness_root: share_header.coinbase_proof.share_witness_root.to_string(),
         hub_ledger_root: hex::encode(share_header.hub_ledger_root),
         bits: format!("{:#x}", share_header.bits.to_consensus()),
@@ -188,22 +184,10 @@ pub(crate) async fn share(
             let blockhash = BlockHash::from_str(&hash_string).map_err(|error| {
                 ApiError::BadRequest(format!("Invalid blockhash '{hash_string}': {error}"))
             })?;
-            let output = build_share_output(
-                chain_store_handle,
-                &blockhash,
-                full,
-                state.app_config.network,
-                prune_height,
-            )?;
+            let output = build_share_output(chain_store_handle, &blockhash, full, prune_height)?;
             Ok(Json(vec![output]))
         }
-        (None, Some(height)) => lookup_by_height(
-            chain_store_handle,
-            height,
-            full,
-            state.app_config.network,
-            prune_height,
-        ),
+        (None, Some(height)) => lookup_by_height(chain_store_handle, height, full, prune_height),
         _ => Err(ApiError::BadRequest(
             "Exactly one of hash or height must be provided".to_string(),
         )),
@@ -216,7 +200,6 @@ fn lookup_by_height(
     chain_store_handle: &ChainStoreHandle,
     height: u32,
     full: bool,
-    network: Network,
     prune_height: u32,
 ) -> Result<Json<Vec<ShareLookupOutput>>, ApiError> {
     let store = chain_store_handle.store_handle().store();
@@ -267,7 +250,6 @@ fn lookup_by_height(
             chain_store_handle,
             blockhash,
             full,
-            network,
             prune_height,
         )?);
     }
@@ -451,14 +433,8 @@ mod tests {
         let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
 
-        let output = build_share_output(
-            &chain_store_handle,
-            &blocks[1].block_hash(),
-            true,
-            Network::Signet,
-            3,
-        )
-        .unwrap();
+        let output =
+            build_share_output(&chain_store_handle, &blocks[1].block_hash(), true, 3).unwrap();
 
         assert!(output.pruned);
         assert!(output.bitcoin_coinbase_txid.is_none());
@@ -473,13 +449,7 @@ mod tests {
         let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
 
-        let result = build_share_output(
-            &chain_store_handle,
-            &blocks[1].block_hash(),
-            true,
-            Network::Signet,
-            0,
-        );
+        let result = build_share_output(&chain_store_handle, &blocks[1].block_hash(), true, 0);
 
         assert!(matches!(result, Err(ApiError::NotFound(_))));
     }
@@ -490,14 +460,8 @@ mod tests {
         let blocks = build_confirmed_test_chain(&chain_store_handle, 4).await;
         chain_store_handle.prune_block_bodies(1, 3).await.unwrap();
 
-        let output = build_share_output(
-            &chain_store_handle,
-            &blocks[3].block_hash(),
-            true,
-            Network::Signet,
-            3,
-        )
-        .unwrap();
+        let output =
+            build_share_output(&chain_store_handle, &blocks[3].block_hash(), true, 3).unwrap();
 
         assert!(!output.pruned);
         assert_eq!(

@@ -32,7 +32,7 @@ scope.
   the anchor only. No config, no bitcoin difficulty, no local tip, and no
   validation status. The producer and every validator must build identical
   outputs, so any change to the walk or weights is a consensus change.
-- **Payee is `miner_bitcoin_address`.** Never `miner_address`.
+- **Payee is `miner_bitcoin_address`.**
 - **No fallback payee.** An empty window, zero total weight, an unresolved
   anchor or a store error is an `Err`. Never pay `bootstrap_address`: it
   is node-local.

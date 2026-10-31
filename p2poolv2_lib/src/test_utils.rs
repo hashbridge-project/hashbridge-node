@@ -33,8 +33,6 @@ use std::str::FromStr;
 // Imports only needed for internal tests
 #[cfg(any(test, feature = "test-utils"))]
 use crate::accounting::OutputPair;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::address::Address as P2PoolAddress;
 #[cfg(test)]
 use crate::pool_difficulty::MockPoolDifficulty;
 #[cfg(test)]
@@ -72,7 +70,6 @@ use crate::stratum::work::tracker::JobTracker;
 use bitcoin::TxMerkleNode;
 #[cfg(any(test, feature = "test-utils"))]
 use bitcoin::script::PushBytesBuf;
-use bitcoin::secp256k1::Secp256k1;
 #[cfg(test)]
 use bitcoin::{Amount, Target};
 #[cfg(test)]
@@ -106,36 +103,6 @@ pub fn make_test_address(index: usize) -> Address {
     Address::p2wpkh(&pubkey, bitcoin::Network::Regtest)
 }
 
-/// Share chain address for a well known test pubkey, via the BIP086 tweak.
-///
-/// The value differs from `make_test_address` for the same index because the
-/// taproot output key is not just the pubkey hash, so tests cannot accidentally
-/// pass one where the other belongs.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn make_test_share_address(index: usize, network: bitcoin::Network) -> P2PoolAddress {
-    let pubkey_hex = match index {
-        1 => PUBKEY_G,
-        2 => PUBKEY_2G,
-        3 => PUBKEY_3G,
-        4 => PUBKEY_4G,
-        5 => PUBKEY_5G,
-        _ => panic!("index must be 1-5"),
-    };
-    let pubkey: bitcoin::CompressedPublicKey = pubkey_hex.parse().unwrap();
-    let secp = Secp256k1::verification_only();
-    P2PoolAddress::from_internal_key(pubkey.0.x_only_public_key().0, None, network, &secp).unwrap()
-}
-
-/// The witness program of a well known test share chain address.
-///
-/// Takes no network, and that is the point: the program is what a
-/// `ShareHeader` stores, and it is identical on every network. Anything that
-/// needs the bech32m spelling wants [`make_test_share_address`] instead.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn make_test_share_program(index: usize) -> bitcoin::WitnessProgram {
-    make_test_share_address(index, bitcoin::Network::Signet).witness_program()
-}
-
 /// A coinbase-shaped transaction for a well known test miner, distinct for
 /// each `index`. Tests use it as a stand-in bitcoin coinbase where its
 /// contents do not matter.
@@ -154,7 +121,7 @@ pub fn test_coinbase_transaction(index: usize) -> bitcoin::Transaction {
         }],
         output: vec![bitcoin::TxOut {
             value: bitcoin::Amount::from_int_btc(1),
-            script_pubkey: bitcoin::ScriptBuf::new_witness_program(&make_test_share_program(index)),
+            script_pubkey: make_test_address(index).script_pubkey(),
         }],
     }
 }
@@ -402,7 +369,6 @@ pub fn create_test_commitment() -> ShareCommitment {
         .unwrap(),
         uncles: vec![],
         miner_bitcoin_address: btcaddress,
-        miner_address: make_test_share_program(1),
         share_witness_root: empty_share_witness_root(),
         // Use signet-easy target so test bitcoin headers can meet pool difficulty.
         // In production, calculate_target_clamped ensures pool target is never
@@ -465,13 +431,7 @@ pub fn build_pool_job_submit(tracker: &JobTracker, enonce1_hex: &str) -> SimpleR
             .bits(pool_bits)
             .build()
             .unwrap();
-    build_notify_from_prepared(
-        &prepared,
-        Some(&miner_bitcoin_address),
-        Some(&make_test_share_address(1, bitcoin::Network::Signet)),
-        tracker,
-    )
-    .unwrap();
+    build_notify_from_prepared(&prepared, Some(&miner_bitcoin_address), tracker).unwrap();
 
     let job_id = tracker.get_latest_job_id();
     let job = tracker.get_job(job_id).unwrap();
@@ -560,7 +520,6 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         prev_share_blockhash: BlockHash::all_zeros(),
         uncles: vec![],
         miner_bitcoin_address: miner_bitcoin_address.clone(),
-        miner_address: make_test_share_program(1),
         share_witness_root: empty_share_witness_root(),
         bits: CompactTarget::from_consensus(0x1b4188f5),
         time: 1700000000u32,
@@ -619,7 +578,6 @@ pub fn build_block_from_work_components(path: &str, nsecs: u64) -> ShareBlock {
         prev_share_blockhash: BlockHash::all_zeros(),
         uncles: vec![],
         miner_bitcoin_address,
-        miner_address: make_test_share_program(1),
         bitcoin_header,
         time: 1700000000u32,
         bits: CompactTarget::from_consensus(0x1b4188f5),
@@ -723,15 +681,6 @@ impl TestShareBlockBuilder {
         let pubkey_hex = self.miner_pubkey.as_deref().unwrap_or(default_pubkey_hex);
         let pubkey = CompressedPublicKey::from_str(pubkey_hex).unwrap();
         let btcaddress = Address::p2wpkh(&pubkey, bitcoin::Network::Signet);
-        let secp = Secp256k1::verification_only();
-        let share_address = P2PoolAddress::from_internal_key(
-            pubkey.0.x_only_public_key().0,
-            None,
-            bitcoin::Network::Signet,
-            &secp,
-        )
-        .unwrap()
-        .witness_program();
 
         test_share_block(
             self.bitcoin_block,
@@ -740,7 +689,6 @@ impl TestShareBlockBuilder {
                 .as_str(),
             self.uncles,
             &btcaddress,
-            &share_address,
             self.share_witness_root,
             self.work,
             self.nonce,
@@ -808,7 +756,6 @@ fn test_share_block(
     prev_share_blockhash: &str,
     uncles: Vec<BlockHash>,
     btcaddress: &Address,
-    share_address: &bitcoin::WitnessProgram,
     share_witness_root: Option<WitnessMerkleNode>,
     work: Option<u32>,
     nonce: Option<u32>,
@@ -842,7 +789,6 @@ fn test_share_block(
                 prev_share_blockhash: prev_blockhash,
                 uncles: uncles.clone(),
                 miner_bitcoin_address: btcaddress.clone(),
-                miner_address: *share_address,
                 share_witness_root,
                 bits: share_bits,
                 time: share_time,
@@ -899,7 +845,6 @@ fn test_share_block(
         prev_share_blockhash: prev_blockhash,
         uncles,
         miner_bitcoin_address: btcaddress.clone(),
-        miner_address: *share_address,
         bitcoin_header,
         time: share_time,
         bits: share_bits,
@@ -956,7 +901,6 @@ impl TestShareHeaderBuilder {
 
     pub fn build(self) -> ShareHeader {
         let default_address = make_test_address(1);
-        let share_address = make_test_share_program(1);
 
         let default_merkle_root = {
             let tx = test_coinbase_transaction(1);
@@ -969,7 +913,6 @@ impl TestShareHeaderBuilder {
             prev_share_blockhash: self.prev_share_blockhash.unwrap_or(BlockHash::all_zeros()),
             uncles: self.uncles,
             miner_bitcoin_address: self.btcaddress.unwrap_or(default_address),
-            miner_address: share_address,
             bitcoin_header: Header {
                 version: bitcoin::block::Version::TWO,
                 prev_blockhash: BlockHash::all_zeros(),

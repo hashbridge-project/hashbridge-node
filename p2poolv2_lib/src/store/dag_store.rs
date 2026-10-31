@@ -7,7 +7,6 @@ use super::{ColumnFamily, Store, writer::StoreError};
 use crate::shares::chain::chain_store_handle::{COMMON_ANCESTOR_DEPTH, ConfirmedHeaderResult};
 use crate::shares::share_block::{ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::shares::validation::MAX_UNCLES;
-use bitcoin::WitnessProgram;
 use bitcoin::consensus::{self, Encodable, encode};
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, Work};
@@ -51,13 +50,6 @@ pub struct ShareInfo {
     pub prev_blockhash: BlockHash,
     pub height: u32,
     pub miner_bitcoin_address: String,
-    /// Miner address, as the witness program the header stores.
-    ///
-    /// Not the bech32m form: rendering that needs a network, and the store is
-    /// network agnostic by design. The API and CLI layers hold the configured
-    /// network and render it there.
-    #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
-    pub miner_address: WitnessProgram,
     pub timestamp: u32,
     pub bits: CompactTarget,
     pub uncles: Vec<UncleInfo>,
@@ -69,10 +61,6 @@ pub struct UncleInfo {
     pub blockhash: BlockHash,
     pub prev_blockhash: BlockHash,
     pub miner_bitcoin_address: String,
-    /// Miner address, as the witness program the header stores. See
-    /// [`ShareInfo::miner_address`].
-    #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
-    pub miner_address: WitnessProgram,
     pub timestamp: u32,
     pub height: Option<u32>,
 }
@@ -653,7 +641,6 @@ impl Store {
                 blockhash,
                 prev_blockhash: header.prev_share_blockhash,
                 miner_bitcoin_address: header.miner_bitcoin_address.to_string(),
-                miner_address: header.miner_address,
                 timestamp: header.time,
                 height: metadata_map.get(&blockhash).copied(),
             })
@@ -711,7 +698,6 @@ impl Store {
                 prev_blockhash: header.prev_share_blockhash,
                 height: *height,
                 miner_bitcoin_address: header.miner_bitcoin_address.to_string(),
-                miner_address: header.miner_address,
                 timestamp: header.time,
                 bits: header.bits,
                 uncles,
@@ -808,16 +794,15 @@ impl Store {
                     .map(|metadata| (metadata.status.to_string(), metadata.chain.to_string()))
                     .unwrap_or_else(|_| ("Unknown".to_string(), "Unknown".to_string()));
 
-                let (parent, uncles, miner_bitcoin_address, miner_address) =
-                    match self.get_share_header(blockhash) {
-                        Ok(Some(header)) => (
-                            header.prev_share_blockhash,
-                            header.uncles.clone(),
-                            header.miner_bitcoin_address.to_string(),
-                            Some(header.miner_address),
-                        ),
-                        _ => (BlockHash::all_zeros(), vec![], "unknown".to_string(), None),
-                    };
+                let (parent, uncles, miner_bitcoin_address) = match self.get_share_header(blockhash)
+                {
+                    Ok(Some(header)) => (
+                        header.prev_share_blockhash,
+                        header.uncles.clone(),
+                        header.miner_bitcoin_address.to_string(),
+                    ),
+                    _ => (BlockHash::all_zeros(), vec![], "unknown".to_string()),
+                };
 
                 let has_block_data = self.share_block_exists(blockhash);
 
@@ -829,7 +814,6 @@ impl Store {
                     parent,
                     uncles,
                     miner_bitcoin_address,
-                    miner_address,
                     has_block_data,
                 });
             }
@@ -854,12 +838,6 @@ pub struct DagEntry {
     pub parent: BlockHash,
     pub uncles: Vec<BlockHash>,
     pub miner_bitcoin_address: String,
-    /// Miner address, or `None` when the header could not be read.
-    ///
-    /// The witness program rather than the bech32m form: the store is network
-    /// agnostic, so the API and CLI layers render it.
-    #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex_option")]
-    pub miner_address: Option<WitnessProgram>,
     pub has_block_data: bool,
 }
 
@@ -867,9 +845,7 @@ pub struct DagEntry {
 mod tests {
     use super::*;
     use crate::test_utils::TestShareBlockBuilder;
-    use crate::test_utils::make_test_share_program;
     use bitcoin::hashes::Hash;
-    use p2poolv2_wallet::witness_program_codec::to_hex;
     use tempfile::tempdir;
 
     #[test]
@@ -4028,7 +4004,6 @@ mod tests {
             prev_blockhash: BlockHash::all_zeros(),
             height: 42,
             miner_bitcoin_address: "tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q".to_string(),
-            miner_address: make_test_share_program(1),
             timestamp: 1_700_000_000,
             bits: CompactTarget::from_consensus(0x1b4188f5),
             uncles: vec![],
@@ -4041,10 +4016,6 @@ mod tests {
                 "\"miner_bitcoin_address\":\"tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q\""
             )
         );
-        assert!(json.contains(&format!(
-            "\"miner_address\":\"{}\"",
-            to_hex(&make_test_share_program(1))
-        )));
         assert!(json.contains("\"timestamp\":1700000000"));
     }
 
@@ -4054,7 +4025,6 @@ mod tests {
             blockhash: BlockHash::all_zeros(),
             prev_blockhash: BlockHash::all_zeros(),
             miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
-            miner_address: make_test_share_program(2),
             timestamp: 1_700_000_010,
             height: Some(41),
         };
@@ -4064,14 +4034,13 @@ mod tests {
             prev_blockhash: BlockHash::all_zeros(),
             height: 42,
             miner_bitcoin_address: "tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q".to_string(),
-            miner_address: make_test_share_program(1),
             timestamp: 1_700_000_020,
             bits: CompactTarget::from_consensus(0x1b4188f5),
             uncles: vec![uncle],
         };
 
         let json = serde_json::to_string(&share_info).unwrap();
-        assert!(json.contains(&format!("\"{}\"", to_hex(&make_test_share_program(2)))));
+        assert!(json.contains("\"tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk\""));
         assert!(json.contains("\"height\":41"));
     }
 
@@ -4081,7 +4050,6 @@ mod tests {
             blockhash: BlockHash::all_zeros(),
             prev_blockhash: BlockHash::all_zeros(),
             miner_bitcoin_address: "tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q".to_string(),
-            miner_address: make_test_share_program(2),
             timestamp: 1_700_000_005,
             height: Some(10),
         };
@@ -4092,10 +4060,6 @@ mod tests {
                 "\"miner_bitcoin_address\":\"tb1q4axuxtvt0q6x4r7g8qjqmzfhkkw4tjgvjrxe7q\""
             )
         );
-        assert!(json.contains(&format!(
-            "\"miner_address\":\"{}\"",
-            to_hex(&make_test_share_program(2))
-        )));
         assert!(json.contains("\"timestamp\":1700000005"));
         assert!(json.contains("\"height\":10"));
     }
@@ -4106,7 +4070,6 @@ mod tests {
             blockhash: BlockHash::all_zeros(),
             prev_blockhash: BlockHash::all_zeros(),
             miner_bitcoin_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
-            miner_address: make_test_share_program(2),
             timestamp: 1_700_000_005,
             height: None,
         };

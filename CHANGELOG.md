@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-This release changes the share block encoding on the wire. Share hashes,
-the genesis hashes and the protocol string are unchanged, but nodes on either
-side of it cannot exchange share blocks.
+This release changes the share header and share block encodings on the
+wire. Share hashes, every network's genesis hash and the protocol string
+change with the header, so nodes on either side of it cannot exchange shares,
+and a store written before it holds another chain: start from a new one.
 
 ### Changed
 
@@ -38,6 +39,14 @@ side of it cannot exchange share blocks.
   `share_block_transactions` options of `/share_headers` and the CLI
   `shares` command.
 - The `bitcoinconsensus` dependency.
+- The share chain address (`miner_address`) from the share header and the
+  share commitment, since no share coinbase pays it any more; the proof of
+  work still binds `miner_bitcoin_address`. With it go the `[stratum]
+  miner_address` and `[sim] share_address` config keys (a config that still
+  sets them loads, and the keys are ignored), the stratum `p2p=` password
+  option, the CLI `address` command, the share chain address in the API, CLI,
+  WebSocket and dashboard output, and the `p2poolv2_wallet` crate. A node no
+  longer needs a share chain address to accept hubs.
 
 ## [v0.16.2] - 2026-10-21
 

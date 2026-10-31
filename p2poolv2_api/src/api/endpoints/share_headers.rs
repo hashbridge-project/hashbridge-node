@@ -10,11 +10,9 @@ use axum::{
     extract::{Query, State},
 };
 use bitcoin::TxMerkleNode;
-use p2poolv2_lib::address_display::render_header_addresses;
 use p2poolv2_lib::shares::share_block::ShareHeader;
 use p2poolv2_lib::store::writer::StoreError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::sync::Arc;
 
 /// Query parameters for the /share_headers endpoint.
@@ -54,7 +52,7 @@ pub struct ShareHeadersResponse {
 pub(crate) async fn share_headers(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ShareHeadersQuery>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<ShareHeadersResponse>, ApiError> {
     let chain_store_handle = &state.chain_store_handle;
     let num = query.num.unwrap_or(10);
 
@@ -122,26 +120,11 @@ pub(crate) async fn share_headers(
             .collect()
     };
 
-    let response = ShareHeadersResponse {
+    Ok(Json(ShareHeadersResponse {
         from_height,
         to_height,
         headers,
-    };
-
-    // ShareHeaderEntry flattens the header, so miner_address sits at the top
-    // level of each entry rather than under a "header" key. Rendering it
-    // needs both the serialized value and the typed source, so the response
-    // is serialized here rather than by axum.
-    let mut value = serde_json::to_value(&response)
-        .map_err(|error| ApiError::ServerError(format!("Failed to serialize response: {error}")))?;
-    render_header_addresses(
-        &mut value["headers"],
-        &response.headers,
-        state.app_config.network,
-        |entry| &entry.header,
-    );
-
-    Ok(Json(value))
+    }))
 }
 
 #[cfg(test)]
@@ -149,9 +132,7 @@ mod tests {
     use super::*;
     use crate::api::server::{AppConfig, AppState};
     use axum::extract::{Query, State};
-    use bitcoin::Network;
     use p2poolv2_lib::accounting::stats::metrics;
-    use p2poolv2_lib::address::witness_program_codec::to_address_string;
     use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
     use p2poolv2_lib::node::actor::NodeHandle;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
@@ -233,7 +214,7 @@ mod tests {
         let result = share_headers(State(state), query).await;
         assert!(result.is_ok());
 
-        let response = result.unwrap().0;
+        let response = serde_json::to_value(result.unwrap().0).unwrap();
         assert_eq!(response["from_height"], 0);
         assert_eq!(response["to_height"], 0);
         assert_eq!(response["headers"].as_array().unwrap().len(), 1);
@@ -242,10 +223,6 @@ mod tests {
         assert_eq!(
             response["headers"][0]["prev_share_blockhash"],
             genesis.header.prev_share_blockhash.to_string()
-        );
-        assert_eq!(
-            response["headers"][0]["miner_address"],
-            to_address_string(&genesis.header.miner_address, Network::Signet)
         );
         assert!(response["headers"][0]["template_merkle_branches"].is_null());
     }
@@ -271,7 +248,7 @@ mod tests {
         let result = share_headers(State(state), query).await;
         assert!(result.is_ok());
 
-        let response = result.unwrap().0;
+        let response = serde_json::to_value(result.unwrap().0).unwrap();
         assert_eq!(response["from_height"], 0);
         assert_eq!(response["to_height"], 0);
         assert_eq!(response["headers"].as_array().unwrap().len(), 1);

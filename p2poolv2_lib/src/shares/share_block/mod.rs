@@ -4,21 +4,18 @@
 
 pub mod short_ids;
 
-use crate::address::Address as P2PoolAddress;
 use crate::shares::coinbase_proof::{CoinbaseProof, MAX_COINBASE_MERKLE_BRANCH_LENGTH};
 use crate::shares::genesis;
 use crate::shares::share_commitment::ShareCommitment;
 use crate::sim_overrides;
 use bitcoin::consensus::encode::Error::ParseFailed;
-use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{
     Address, BlockHash, CompactTarget, CompressedPublicKey, Target, Transaction, TxMerkleNode,
-    VarInt, WitnessProgram,
+    VarInt,
     block::Header,
     consensus::{Decodable, Encodable},
     hashes::Hash,
 };
-use p2poolv2_wallet::witness_program_codec;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 
@@ -58,19 +55,6 @@ pub struct ShareHeader {
     /// Bitcoin address identifying the miner, receiving the bitcoin payout
     #[serde(with = "crate::shares::address_serde")]
     pub miner_bitcoin_address: Address,
-    /// Share chain miner address, stored as the witness program that address
-    /// encodes. A different chain and a different key from
-    /// `miner_bitcoin_address`.
-    ///
-    /// The witness program rather than the `Address` because an address also
-    /// names a network, and the network is not consensus data: the chain knows
-    /// which one it is from its own configuration, and a share from another
-    /// chain fails on its parent hash and difficulty long before its miner
-    /// address matters. Storing it would let one output be spelled four ways, and
-    /// since `block_hash` covers every field, each spelling would be a
-    /// distinct block carrying the same proof of work.
-    #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
-    pub miner_address: WitnessProgram,
     /// Bitcoin header the share is found for
     pub bitcoin_header: Header,
     /// Share chain difficult as compact target
@@ -203,7 +187,6 @@ impl ShareHeader {
             prev_share_blockhash: commitment.prev_share_blockhash,
             uncles: commitment.uncles,
             miner_bitcoin_address: commitment.miner_bitcoin_address,
-            miner_address: commitment.miner_address,
             bitcoin_header,
             bits: commitment.bits,
             time: commitment.time,
@@ -253,7 +236,6 @@ impl ShareHeader {
         len += self.prev_share_blockhash.consensus_encode(w)?;
         len += self.uncles.consensus_encode(w)?;
         len += encode_address(&self.miner_bitcoin_address, w)?;
-        len += witness_program_codec::consensus_encode(&self.miner_address, w)?;
         len += self.bitcoin_header.version.consensus_encode(w)?;
         len += self.bitcoin_header.prev_blockhash.consensus_encode(w)?;
         if include_bitcoin_merkle_root {
@@ -283,7 +265,6 @@ impl ShareHeader {
         let prev_share_blockhash = BlockHash::consensus_decode(r)?;
         let uncles = Vec::<BlockHash>::consensus_decode(r)?;
         let miner_bitcoin_address = decode_address(r)?;
-        let miner_address = witness_program_codec::consensus_decode(r)?;
         let bitcoin_version = bitcoin::block::Version::consensus_decode(r)?;
         let bitcoin_prev_blockhash = BlockHash::consensus_decode(r)?;
         let bitcoin_merkle_root = if include_bitcoin_merkle_root {
@@ -320,7 +301,6 @@ impl ShareHeader {
             prev_share_blockhash,
             uncles,
             miner_bitcoin_address,
-            miner_address,
             bitcoin_header,
             bits,
             time,
@@ -434,7 +414,7 @@ impl ShareBlock {
     /// Build a genesis share chain block from the genesis data
     /// available in the source code.
     ///
-    /// Uses network to derive the addresses of the miner that mined the
+    /// Uses network to derive the address of the miner that mined the
     /// genesis block. This is a NUMS miner pubkey.
     fn build_genesis(
         genesis_data: &genesis::GenesisData,
@@ -445,16 +425,6 @@ impl ShareBlock {
             .parse::<CompressedPublicKey>()
             .unwrap();
         let btcaddress = Address::p2wpkh(&public_key, network);
-        // Genesis is the one place deriving the share address from the bitcoin
-        // key is right: this is a NUMS key nobody can spend on either chain.
-        let secp = Secp256k1::verification_only();
-        let miner_address = P2PoolAddress::from_internal_key(
-            public_key.0.x_only_public_key().0,
-            None,
-            network,
-            &secp,
-        )?
-        .witness_program();
         // panic here, as if the genesis block is bad, we bail at the start of the process
         let bitcoin_block: bitcoin::Block =
             match bitcoin::consensus::deserialize(genesis_data.bitcoin_block) {
@@ -472,7 +442,6 @@ impl ShareBlock {
             prev_share_blockhash: BlockHash::all_zeros(),
             uncles: vec![],
             miner_bitcoin_address: btcaddress,
-            miner_address,
             bitcoin_header: bitcoin_block.header,
             time: genesis_time,
             bits: genesis_bits,
@@ -596,7 +565,6 @@ mod tests {
     };
     use crate::stratum::work::gbt::compute_merkle_root_from_branches;
     use crate::test_utils::TestShareBlockBuilder;
-    use crate::test_utils::make_test_share_program;
     use bitcoin::ScriptBuf;
     use bitcoin::consensus::{deserialize, serialize};
     use bitcoin::transaction::Version;
@@ -642,7 +610,7 @@ mod tests {
         let share = ShareBlock::build_genesis_for_network(bitcoin::Network::Signet).unwrap();
         assert_eq!(
             share.block_hash().to_string(),
-            "9cd1e7f660b64063ab1dc3290f6d313d3ada3660762ea63fad607c77792b363e"
+            "cfba327914931a844fb8a14167c54277492d597be9e17160d989d13ca5323d90"
         );
     }
 
@@ -679,9 +647,7 @@ mod tests {
             .unwrap();
         let btcaddress = Address::p2wpkh(&pubkey, bitcoin::Network::Signet);
 
-        let share_address = make_test_share_program(1);
         let commitment = ShareCommitment {
-            miner_address: share_address,
             share_witness_root: empty_share_witness_root(),
             prev_share_blockhash: BlockHash::from_str(
                 "0000000086704a35f17580d06f76d4c02d2b1f68774800675fb45f0411205bb4",
@@ -709,7 +675,7 @@ mod tests {
         assert_eq!(header.prev_share_blockhash, cloned.prev_share_blockhash);
         assert_eq!(header.uncles, cloned.uncles);
         assert_eq!(header.miner_bitcoin_address, cloned.miner_bitcoin_address);
-        assert_eq!(header.miner_address, cloned.miner_address);
+
         assert_eq!(header.bitcoin_header, bitcoin_header);
         assert_eq!(header.bits, cloned.bits);
         assert_eq!(header.time, cloned.time);
@@ -821,6 +787,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "re-record share_blocks.json from the lab after the step 2 format change"]
     fn test_fixture_coinbase_reconstruction_matches_bitcoin_merkle_root() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/share_sync/share_blocks.json");

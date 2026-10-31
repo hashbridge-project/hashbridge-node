@@ -5,12 +5,10 @@
 use super::address_serde;
 use super::option_address_serde;
 use super::share_block::{ShareBlock, ShareHeader, encode_address};
-use bitcoin::WitnessProgram;
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::io::Write;
 use bitcoin::{Address, BlockHash, CompactTarget, WitnessMerkleNode, hashes};
-use p2poolv2_wallet::witness_program_codec;
 use serde::Serialize;
 
 /// The `share_witness_root` every share commits to.
@@ -47,13 +45,6 @@ pub struct ShareCommitment {
     /// Bitcoin address identifying the miner mining the share
     #[serde(serialize_with = "address_serde::serialize")]
     pub miner_bitcoin_address: Address,
-    /// Share chain miner address, stored as the witness program that address
-    /// encodes. Distinct from `miner_bitcoin_address`, which receives the
-    /// bitcoin payout.
-    ///
-    /// Hashed directly, so the proof of work binds it.
-    #[serde(with = "p2poolv2_wallet::witness_program_codec::serde_hex")]
-    pub miner_address: WitnessProgram,
     /// Always `empty_share_witness_root()`: shares carry no transactions of
     /// their own. The slot is kept so the commitment encoding, and every share
     /// hash, is unchanged.
@@ -97,14 +88,9 @@ const MAX_ENCODED_SCRIPT_PUBKEY_SIZE: usize = 1 + 1 + 1 + 40;
 /// The network class byte written before the bitcoin address script.
 const ADDRESS_NETWORK_CLASS_SIZE: usize = 1;
 
-/// A witness program as `witness_program_codec` writes it: version, length,
-/// and at most 40 program bytes.
-const MAX_ENCODED_WITNESS_PROGRAM_SIZE: usize = 1 + 1 + 40;
-
 /// Bytes appended after the suffix, per miner. Only a capacity hint, so an
 /// over-estimate costs nothing and an under-estimate costs one realloc.
-const COMMITMENT_TAIL_SIZE: usize =
-    ADDRESS_NETWORK_CLASS_SIZE + MAX_ENCODED_SCRIPT_PUBKEY_SIZE + MAX_ENCODED_WITNESS_PROGRAM_SIZE;
+const COMMITMENT_TAIL_SIZE: usize = ADDRESS_NETWORK_CLASS_SIZE + MAX_ENCODED_SCRIPT_PUBKEY_SIZE;
 
 /// Serialize the commitment fields before time:
 /// prev_share_blockhash + uncles + bits.
@@ -177,7 +163,6 @@ pub(crate) fn commitment_digest(
     time: u32,
     suffix: &[u8],
     miner_bitcoin_address: Option<&Address>,
-    miner_address: Option<WitnessProgram>,
 ) -> hashes::sha256::Hash {
     let mut serialized = Vec::with_capacity(
         prefix.len() + COMMITMENT_TIME_SIZE + suffix.len() + COMMITMENT_TAIL_SIZE,
@@ -195,10 +180,6 @@ pub(crate) fn commitment_digest(
         encode_address(address, &mut serialized)
             .expect("encoding miner bitcoin address should never fail");
     }
-    if let Some(program) = miner_address {
-        witness_program_codec::consensus_encode(&program, &mut serialized)
-            .expect("encoding miner address should never fail");
-    }
 
     hashes::sha256::Hash::hash(&serialized)
 }
@@ -215,9 +196,6 @@ impl ShareCommitment {
     /// the donation and fee addresses. That is fine here, because this path
     /// runs once per received share during validation rather than once per
     /// connected miner per template.
-    ///
-    /// `miner_address` is digested directly, so the proof of work binds a
-    /// share's owner.
     ///
     /// Every field is digested: a field the header carries but the digest
     /// leaves out could be changed without touching the proof of work, giving
@@ -237,7 +215,6 @@ impl ShareCommitment {
             self.time,
             &suffix,
             Some(&self.miner_bitcoin_address),
-            Some(self.miner_address),
         )
     }
 
@@ -264,7 +241,6 @@ impl ShareCommitment {
             prev_share_blockhash: header.prev_share_blockhash,
             uncles: header.uncles.clone(),
             miner_bitcoin_address: header.miner_bitcoin_address.clone(),
-            miner_address: header.miner_address,
             share_witness_root,
             bits: header.bits,
             time: header.time,
@@ -302,7 +278,6 @@ mod tests {
     use crate::shares::share_block::ShareHeader;
     use crate::stratum::work::block_template::BlockTemplate;
     use crate::test_utils::create_test_commitment;
-    use crate::test_utils::make_test_share_program;
     use crate::test_utils::test_coinbase_transaction;
     use bitcoin::hashes::Hash;
     use bitcoin::{CompressedPublicKey, Network, ScriptBuf, TxMerkleNode, Wtxid, merkle_tree};
@@ -373,22 +348,6 @@ mod tests {
         let hash2 = commitment2.hash();
 
         assert_ne!(hash1, hash2);
-    }
-
-    /// The share chain miner address is digested, so changing it changes the
-    /// commitment hash.
-    #[test]
-    fn test_hash_uniqueness_different_share_address() {
-        let commitment1 = create_test_commitment();
-        let mut commitment2 = create_test_commitment();
-
-        assert_eq!(
-            commitment1.miner_bitcoin_address, commitment2.miner_bitcoin_address,
-            "only the share address may differ for this test to mean anything"
-        );
-        commitment2.miner_address = make_test_share_program(2);
-
-        assert_ne!(commitment1.hash(), commitment2.hash());
     }
 
     /// The root slot is still digested, so a header whose proof carries
@@ -495,7 +454,6 @@ mod tests {
         let expected_prev = commitment.prev_share_blockhash;
         let expected_uncles = commitment.uncles.clone();
         let expected_address = commitment.miner_bitcoin_address.clone();
-        let expected_share_address = commitment.miner_address;
         let expected_bits = commitment.bits;
         let expected_time = commitment.time;
 
@@ -506,7 +464,6 @@ mod tests {
         assert_eq!(reconstructed.prev_share_blockhash, expected_prev);
         assert_eq!(reconstructed.uncles, expected_uncles);
         assert_eq!(reconstructed.miner_bitcoin_address, expected_address);
-        assert_eq!(reconstructed.miner_address, expected_share_address);
         assert_eq!(reconstructed.bits, expected_bits);
         assert_eq!(reconstructed.time, expected_time);
     }

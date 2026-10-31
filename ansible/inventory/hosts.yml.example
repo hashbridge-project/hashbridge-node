@@ -54,7 +54,6 @@ all:
               minimum_difficulty: 100
               solo_address: "YOUR_MAINNET_ADDRESS"
               bootstrap_address: "YOUR_MAINNET_ADDRESS"
-              miner_address: "YOUR_MAINNET_SHARE_ADDRESS"
               bitcoin_network: main
               bitcoin_rpc_url: "http://127.0.0.1:8332"
               bitcoin_rpc_user: "{{ vault_bitcoin_rpc_user }}"
@@ -76,7 +75,6 @@ all:
               minimum_difficulty: 1000
               solo_address: "YOUR_TESTNET4_ADDRESS"
               bootstrap_address: "YOUR_TESTNET4_ADDRESS"
-              miner_address: "YOUR_TESTNET4_SHARE_ADDRESS"
               bitcoin_network: testnet4
               bitcoin_rpc_url: "http://127.0.0.1:48332"
               bitcoin_rpc_user: "{{ vault_bitcoin_rpc_user }}"

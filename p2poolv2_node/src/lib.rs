@@ -319,8 +319,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let notify_tx_for_node = notify_tx.clone();
     let exit_sender_stratum = exit_sender.clone();
     let exit_receiver_stratum = exit_sender.subscribe();
-    let configured_miner_address = stratum_config.miner_address();
-    let hub_ipc_miner_address = stratum_config.miner_address();
     let hub_ipc_version_mask = stratum_config.version_mask;
 
     tokio::spawn(async move {
@@ -344,7 +342,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             .wait_for_chain_sync(stratum_config.wait_for_chain_sync)
             .chain_store_handle(chain_store_handle_for_stratum)
             .mode(stratum_config.mode)
-            .miner_address(configured_miner_address)
             .build()
             .await
             .unwrap();
@@ -411,7 +408,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             network: stratum_config.network,
             genesis,
             version_mask: hub_ipc_version_mask,
-            miner_address: hub_ipc_miner_address,
             tracker: tracker_handle.clone(),
             template_rx: template_rx_for_handles.clone(),
             emissions_tx: emissions_tx_for_handles.clone(),

@@ -34,7 +34,6 @@
         p2poolv2_minimum_difficulty: "{{ instance.minimum_difficulty }}"
         p2poolv2_solo_address: "{{ instance.solo_address }}"
         p2poolv2_bootstrap_address: "{{ instance.bootstrap_address }}"
-        p2poolv2_miner_address: "{{ instance.miner_address | default('') }}"
         p2poolv2_bitcoin_network: "{{ instance.bitcoin_network }}"
         p2poolv2_bitcoin_rpc_url: "{{ instance.bitcoin_rpc_url }}"
         p2poolv2_bitcoin_rpc_user: "{{ instance.bitcoin_rpc_user }}"

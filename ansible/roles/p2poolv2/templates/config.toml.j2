@@ -37,9 +37,6 @@ maximum_difficulty = {{ p2poolv2_maximum_difficulty }}
 {% endif %}
 solo_address = "{{ p2poolv2_solo_address }}"
 bootstrap_address = "{{ p2poolv2_bootstrap_address }}"
-{% if p2poolv2_miner_address | length > 0 %}
-miner_address = "{{ p2poolv2_miner_address }}"
-{% endif %}
 {% if p2poolv2_donation_address is defined %}
 donation_address = "{{ p2poolv2_donation_address }}"
 donation = {{ p2poolv2_donation | default(0) }}

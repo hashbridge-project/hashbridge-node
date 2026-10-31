@@ -9,7 +9,7 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use p2poolv2_lib::address_display::ShareInfoDisplay;
+use p2poolv2_lib::store::dag_store::ShareInfo;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub struct CandidatesQuery {
 pub struct CandidatesResponse {
     pub from_height: u32,
     pub to_height: u32,
-    pub shares: Vec<ShareInfoDisplay>,
+    pub shares: Vec<ShareInfo>,
 }
 
 /// Returns candidate shares and their uncles for a height range.
@@ -72,7 +72,7 @@ pub(crate) async fn candidates(
     Ok(Json(CandidatesResponse {
         from_height,
         to_height,
-        shares: ShareInfoDisplay::from_share_infos(&candidates, Some(state.app_config.network)),
+        shares: candidates,
     }))
 }
 

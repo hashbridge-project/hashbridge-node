@@ -234,9 +234,7 @@ mod tests {
     use super::*;
     use crate::accounting::OutputPair;
     use crate::stratum::work::coinbase::build_bitcoin_coinbase_transaction;
-    use crate::test_utils::{
-        TestShareBlockBuilder, create_test_commitment, make_test_address, make_test_share_program,
-    };
+    use crate::test_utils::{TestShareBlockBuilder, create_test_commitment, make_test_address};
     use bitcoin::script::PushBytesBuf;
     use bitcoin::transaction::Version;
     use bitcoin::{Address, Amount, BlockHash, CompactTarget, Network};
@@ -311,13 +309,6 @@ mod tests {
             header.miner_bitcoin_address,
             non_genesis_share_header().miner_bitcoin_address
         );
-        assert!(CoinbaseProof::verify(&header, &[]).is_err());
-    }
-
-    #[test]
-    fn test_coinbase_proof_rejects_changed_miner_address() {
-        let mut header = non_genesis_share_header();
-        header.miner_address = make_test_share_program(2);
         assert!(CoinbaseProof::verify(&header, &[]).is_err());
     }
 

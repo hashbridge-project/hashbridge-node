@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-pub mod address;
 pub mod api_client;
 pub mod blocked_ips;
 pub mod candidates;
@@ -18,17 +17,15 @@ pub mod share;
 pub mod shares;
 
 use crate::commands;
-use bitcoin::Network;
 use clap::{ArgGroup, Parser, Subcommand};
 use p2poolv2_lib::config::Config;
 use std::error::Error;
-use std::path::Path;
 
 /// P2Pool v2 CLI utility
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
-    /// Path to p2poolv2 config file (not required for address, gen-auth or --db-path commands)
+    /// Path to p2poolv2 config file (not required for gen-auth or --db-path commands)
     #[arg(short, long, env("P2POOL_CONFIG"), global = true)]
     pub config: Option<String>,
 
@@ -130,18 +127,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: DbCommands,
     },
-    /// Print the share chain address for a taproot output key
-    ///
-    /// Takes the `witness_program` field of `bitcoin-cli getaddressinfo`, the
-    /// already tweaked 32 byte taproot output key, in hex. Reads it from stdin
-    /// when no argument is given.
-    Address {
-        /// Taproot output key, hex. Omit to read it from stdin.
-        witness_program: Option<String>,
-        /// Network whose prefix to encode under: main, testnet4, signet or regtest
-        #[arg(short, long, value_parser = commands::address::parse_network)]
-        network: Network,
-    },
     /// Generate API authentication credentials (salt, password, HMAC)
     GenAuth {
         /// Username for API authentication
@@ -181,12 +166,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
     match &cli.command {
-        Some(Commands::Address {
-            witness_program,
-            network,
-        }) => {
-            commands::address::execute(witness_program.clone(), *network)?;
-        }
         Some(Commands::GenAuth { username, password }) => {
             commands::gen_auth::execute(username.clone(), password.clone())?;
         }
@@ -225,16 +204,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 // Direct database query mode (offline, no running node required)
                 let store = commands::db_query::open_store(db_path)?;
 
-                // A miner address is stored as the bare witness program it
-                // encodes, so rendering it needs the network. --config is
-                // documented as not required here.
-                let network = match &cli.config {
-                    Some(config_path) if Path::new(config_path).exists() => {
-                        Some(Config::load(config_path)?.stratum.network)
-                    }
-                    _ => None,
-                };
-
                 match &cli.command {
                     Some(Commands::Info) => {
                         commands::db_query::info(&store)?;
@@ -248,29 +217,23 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                     }
                     Some(Commands::Shares { to, num, dot, .. }) => {
                         if *dot {
-                            commands::db_query::shares_dot(&store, *to, *num, network)?;
+                            commands::db_query::shares_dot(&store, *to, *num)?;
                         } else {
-                            commands::db_query::shares(&store, *to, *num, network)?;
+                            commands::db_query::shares(&store, *to, *num)?;
                         }
                     }
                     Some(Commands::Candidates { to, num, dot }) => {
                         if *dot {
-                            commands::db_query::candidates_dot(&store, *to, *num, network)?;
+                            commands::db_query::candidates_dot(&store, *to, *num)?;
                         } else {
-                            commands::db_query::candidates(&store, *to, *num, network)?;
+                            commands::db_query::candidates(&store, *to, *num)?;
                         }
                     }
                     Some(Commands::Share { hash, height, full }) => {
-                        commands::db_query::share_lookup(
-                            &store,
-                            hash.clone(),
-                            *height,
-                            *full,
-                            network,
-                        )?;
+                        commands::db_query::share_lookup(&store, hash.clone(), *height, *full)?;
                     }
                     Some(Commands::Dag { to, num, dot }) => {
-                        commands::db_query::dag(&store, *to, *num, *dot, network)?;
+                        commands::db_query::dag(&store, *to, *num, *dot)?;
                     }
                     _ => unreachable!(),
                 }

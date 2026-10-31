@@ -4,7 +4,7 @@
 
 use crate::accounting::payout::simple_pplns::share_worker::PplnsShareSender;
 use crate::accounting::stats::metrics;
-use crate::address::Address as P2PoolAddress;
+
 pub use crate::config::PoolMode;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
@@ -48,8 +48,6 @@ pub struct StratumServer {
     pub max_connections: Option<u32>,
     pub wait_for_chain_sync: bool,
     pub mode: PoolMode,
-    /// Pool wide share chain address from `[stratum] miner_address`, if set.
-    pub miner_address: Option<P2PoolAddress>,
     shutdown_rx: oneshot::Receiver<()>,
     connections_handle: ClientConnectionsHandle,
     emissions_tx: EmissionSender,
@@ -78,7 +76,6 @@ pub struct StratumServerBuilder {
     zmqpubhashblock: Option<String>,
     chain_store_handle: Option<ChainStoreHandle>,
     mode: Option<PoolMode>,
-    miner_address: Option<P2PoolAddress>,
 }
 
 impl StratumServerBuilder {
@@ -172,11 +169,6 @@ impl StratumServerBuilder {
         self
     }
 
-    pub fn miner_address(mut self, miner_address: Option<P2PoolAddress>) -> Self {
-        self.miner_address = miner_address;
-        self
-    }
-
     pub async fn build(self) -> Result<StratumServer, Box<dyn std::error::Error + Send + Sync>> {
         Ok(StratumServer {
             hostname: self.hostname.ok_or("hostname is required")?,
@@ -203,7 +195,6 @@ impl StratumServerBuilder {
             max_connections: self.max_connections.unwrap_or(None),
             wait_for_chain_sync: self.wait_for_chain_sync.unwrap_or(true),
             mode: self.mode.unwrap_or_default(),
-            miner_address: self.miner_address,
             chain_store_handle: self
                 .chain_store_handle
                 .ok_or("chain store handle is required")?,
@@ -324,7 +315,6 @@ impl StratumServer {
                                         metrics: metrics.clone(),
                                         chain_store_handle: self.chain_store_handle.clone(),
                                         mode: self.mode,
-                                        miner_address: self.miner_address,
                                     };
                                     accept_connection(
                                         stream,
@@ -442,10 +432,6 @@ pub(crate) struct StratumContext {
     pub metrics: metrics::MetricsHandle,
     pub chain_store_handle: ChainStoreHandle,
     pub mode: PoolMode,
-    /// Pool wide share chain address from `[stratum] miner_address`, when the
-    /// operator configured one. Every share then carries it as its miner
-    /// address, and a miner sending a different `p2p=` is rejected at authorize.
-    pub miner_address: Option<P2PoolAddress>,
 }
 
 /// Handles a single connection to the Stratum server.  This function
@@ -501,18 +487,14 @@ where
             // Clone inside a block to ensure the watch Ref guard is dropped before await
             let prepared_template = { template_rx.borrow_and_update().clone() };
             if let Some(prepared) = prepared_template {
-                let (commitment_address, share_address) = if is_hydrapool {
-                    (None, None)
+                let commitment_address = if is_hydrapool {
+                    None
                 } else {
-                    (
-                        session.parsed_address.as_ref(),
-                        session.miner_address.as_ref(),
-                    )
+                    session.parsed_address.as_ref()
                 };
                 match build_notify_with_signature(
                     &prepared,
                     commitment_address,
-                    share_address,
                     session.pool_signature.as_deref(),
                     None,
                     &ctx.tracker_handle,
@@ -559,12 +541,12 @@ where
                 if session.username.is_none() {
                     // Not yet authorized, skip building notify
                 } else if let Some(prepared) = prepared_template {
-                    let (commitment_address, share_address) = if is_hydrapool {
-                        (None, None)
+                    let commitment_address = if is_hydrapool {
+                        None
                     } else {
-                        (session.parsed_address.as_ref(), session.miner_address.as_ref())
+                        session.parsed_address.as_ref()
                     };
-                    match build_notify_with_signature(&prepared, commitment_address, share_address, session.pool_signature.as_deref(), None, &ctx.tracker_handle) {
+                    match build_notify_with_signature(&prepared, commitment_address, session.pool_signature.as_deref(), None, &ctx.tracker_handle) {
                         Ok(notify_json) => {
                             debug!("Send notify in reponse to new template");
                             if let Err(e) = writer.write_all(format!("{notify_json}\n").as_bytes()).await {
@@ -696,7 +678,6 @@ mod stratum_server_tests {
     use crate::stratum::messages::SimpleRequest;
     use crate::stratum::server;
     use crate::stratum::work::tracker::start_tracker_actor;
-    use crate::test_utils::make_test_share_address;
     use crate::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoindrpc::test_utils::setup_mock_bitcoin_rpc;
@@ -823,7 +804,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Regtest,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Run the handler
@@ -947,7 +927,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Regtest,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Run the handler
@@ -1032,7 +1011,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Regtest,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Run the handler
@@ -1115,7 +1093,6 @@ mod stratum_server_tests {
             metrics: metrics_handle,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Run the handler
@@ -1217,7 +1194,6 @@ mod stratum_server_tests {
             metrics: metrics_handle,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Spawn the handler in a separate task
@@ -1339,7 +1315,6 @@ mod stratum_server_tests {
             metrics: metrics_handle,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Spawn the handler in a separate task
@@ -1451,7 +1426,6 @@ mod stratum_server_tests {
                 network: bitcoin::network::Network::Regtest,
                 chain_store_handle,
                 mode: PoolMode::P2poolv2,
-                miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
             };
 
             // wait for subscribe/authorize messages
@@ -1535,7 +1509,6 @@ mod stratum_server_tests {
                 network: bitcoin::network::Network::Signet,
                 chain_store_handle,
                 mode: PoolMode::P2poolv2,
-                miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
             };
 
             let subscribe_message =
@@ -1675,7 +1648,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Testnet4,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Pre-load a template before starting handle_connection
@@ -1805,7 +1777,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Testnet4,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         // Start with no template - will send one after authorization
@@ -1945,7 +1916,6 @@ mod stratum_server_tests {
             network: bitcoin::network::Network::Regtest,
             chain_store_handle,
             mode: PoolMode::P2poolv2,
-            miner_address: Some(make_test_share_address(1, bitcoin::Network::Testnet4)),
         };
 
         let (template_tx, template_rx) = watch::channel(None);

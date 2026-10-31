@@ -229,19 +229,17 @@ blocks, they are enqueued for validation (see EmissionWorker), and the organise
 worker's `validate_mark_promote` marks them `BlockValid` after chain-context
 validation, just before confirmation.
 
-#### Two addresses, two chains
+#### The payout address
 
-A `ShareHeader` carries `miner_bitcoin_address` (a `bitcoin::Address`,
-receiving the PPLNS payout from a found block's coinbase) and `miner_address`
-(a `p2poolv2_address::Address`, the share chain identity). They are never
-derived from one another. The PPLNS window, `append_proportional_distribution`
-and `validate_bitcoin_payout` use `miner_bitcoin_address` only.
+A `ShareHeader` carries one address, `miner_bitcoin_address` (a
+`bitcoin::Address`), which receives the PPLNS payout from a found block's
+coinbase. The PPLNS window, `append_proportional_distribution` and
+`validate_bitcoin_payout` use it, and `ShareCommitment::hash()` digests it, so
+the proof of work binds it.
 
-`ShareCommitment::hash()` digests `miner_address` directly, together with
-`share_witness_root`. Shares carry no transactions of their own, so the root
-is always `empty_share_witness_root()` (all zeros, the BIP141 root of a lone
-coinbase leaf); the slot is kept so share hashes did not change. See
-`docs/architecture/address-format.md`.
+`ShareCommitment::hash()` also digests `share_witness_root`. Shares carry no
+transactions of their own, so the root is always `empty_share_witness_root()`
+(all zeros, the BIP141 root of a lone coinbase leaf).
 
 ### OrganiseWorker (`node/organise_worker.rs`)
 - Runs in dedicated tokio task, spawned by NodeActor
