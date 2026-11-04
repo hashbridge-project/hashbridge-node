@@ -145,7 +145,13 @@ pub fn anchor_target() -> CompactTarget {
     }
     #[cfg(not(feature = "sim"))]
     {
-        CompactTarget::from_consensus(0x1b4188f5)
+        // A chain's first share is at its genesis's target: ASERT measures from
+        // the parent's time, and no time has passed since the parent. So a test
+        // network's easier floor must be its anchor too, which gives it its own
+        // genesis hash and keeps its nodes off every other network.
+        CompactTarget::from_consensus(
+            crate::shares::share_block::share_floor_override().unwrap_or(0x1b4188f5),
+        )
     }
 }
 

@@ -14,6 +14,10 @@ and a store written before it holds another chain: start from a new one.
 
 ### Added
 
+- `HASHBRIDGE_SHARE_FLOOR_BITS`, set when building the node (a Docker build argument), for a
+  test network with less hashrate than a share at the real floor takes: it replaces
+  `MAX_POOL_TARGET`, ASERT's ceiling and the genesis's target, so such a network has its own
+  genesis hash. Unset, nothing changes.
 - Payee lists (HashBridge TDR 05). A share block's body ends with a list of
   up to 256 standard scripts (P2PKH, P2SH, P2WPKH, P2WSH, P2TR), sorted and
   unique, each with a positive part of the share in units of 2^-32, the parts

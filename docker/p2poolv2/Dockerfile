@@ -48,6 +48,10 @@ COPY --parents p2poolv2_node/ .
 
 ENV RUST_LOG=info
 
+# A test network's easier share floor, compiled in. Empty for every real network.
+ARG HASHBRIDGE_SHARE_FLOOR_BITS=""
+ENV HASHBRIDGE_SHARE_FLOOR_BITS=$HASHBRIDGE_SHARE_FLOOR_BITS
+
 # Build and install
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

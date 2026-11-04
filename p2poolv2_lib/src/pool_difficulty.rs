@@ -32,7 +32,10 @@ use crate::sim_overrides;
 /// Maximum (easiest) target as a consensus u32. This is the regtest maximum and
 /// serves as the ceiling for the share chain target. Stored as u32 because
 /// `CompactTarget::from_consensus` is not a const fn.
-const MAX_TARGET_CONSENSUS: u32 = 0x1b4188f5;
+const MAX_TARGET_CONSENSUS: u32 = match crate::shares::share_block::share_floor_override() {
+    Some(bits) => bits,
+    None => 0x1b4188f5,
+};
 
 /// Fixed-point radix for the ASERT exponent representation (2^16)
 const RADIX: i64 = 65536;

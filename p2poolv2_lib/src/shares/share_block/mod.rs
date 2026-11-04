@@ -20,8 +20,41 @@ use bitcoin::{
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 
-/// The maximum target a share needs to have to be a valid share.
-pub const MAX_POOL_TARGET: u32 = 0x1b384bd7;
+/// The maximum target a share needs to have to be a valid share. A test network
+/// with less hashrate than a share at this target takes (about 5e12 hashes) sets
+/// `HASHBRIDGE_SHARE_FLOOR_BITS` at build time; every node of it must.
+pub const MAX_POOL_TARGET: u32 = match share_floor_override() {
+    Some(bits) => bits,
+    None => 0x1b384bd7,
+};
+
+/// `HASHBRIDGE_SHARE_FLOOR_BITS`, as eight hex digits. Unset or empty, none.
+pub const fn share_floor_override() -> Option<u32> {
+    let Some(text) = option_env!("HASHBRIDGE_SHARE_FLOOR_BITS") else {
+        return None;
+    };
+    let digits = text.as_bytes();
+    if digits.is_empty() {
+        return None;
+    }
+    assert!(
+        digits.len() == 8,
+        "HASHBRIDGE_SHARE_FLOOR_BITS: eight hex digits"
+    );
+    let mut bits = 0u32;
+    let mut i = 0;
+    while i < 8 {
+        let digit = match digits[i] {
+            b'0'..=b'9' => digits[i] - b'0',
+            b'a'..=b'f' => digits[i] - b'a' + 10,
+            b'A'..=b'F' => digits[i] - b'A' + 10,
+            _ => panic!("HASHBRIDGE_SHARE_FLOOR_BITS: eight hex digits"),
+        };
+        bits = (bits << 4) | digit as u32;
+        i += 1;
+    }
+    Some(bits)
+}
 
 /// The cumulative chain work multipler. We need at least as much work
 /// on the cummulative chain as derived from MAX_POOL_TARGET times this constant.
