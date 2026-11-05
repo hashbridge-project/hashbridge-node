@@ -660,6 +660,20 @@ mod tests {
             share.block_hash().to_string(),
             "e8c85565a9e955390bab5a2ce462c4c0a322d821c3ad0e1ade393e9c85896703"
         );
+        let hash = |network| {
+            ShareBlock::build_genesis_for_network(network)
+                .unwrap()
+                .block_hash()
+                .to_string()
+        };
+        assert_eq!(
+            hash(bitcoin::Network::Testnet4),
+            "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
+        );
+        assert_eq!(
+            hash(bitcoin::Network::Bitcoin),
+            "96d8f631cdb469dfcb18cf606e9c4dde0f6f998a6b0dbdcbe0010207c9bd3cf2"
+        );
     }
 
     #[test]

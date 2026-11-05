@@ -26,6 +26,42 @@ pub struct GenesisData {
     pub timestamp: u32,
 }
 
+/// `HASHBRIDGE_GENESIS_TIME`, as seconds since the epoch. Unset or empty, none.
+pub const fn genesis_time_override() -> Option<u32> {
+    match option_env!("HASHBRIDGE_GENESIS_TIME") {
+        Some(text) => parse_time(text.as_bytes()),
+        None => None,
+    }
+}
+
+const fn parse_time(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut time = 0u32;
+    let mut i = 0;
+    while i < digits.len() {
+        assert!(
+            digits[i].is_ascii_digit(),
+            "HASHBRIDGE_GENESIS_TIME: seconds since the epoch"
+        );
+        time = time * 10 + (digits[i] - b'0') as u32;
+        i += 1;
+    }
+    Some(time)
+}
+
+/// When a share chain starts, which is ASERT's anchor. A chain launched after this
+/// time stays at the share floor until its height catches up, a share for every 10
+/// seconds of the gap, so a network launching later sets `HASHBRIDGE_GENESIS_TIME` at
+/// build time; every node of it must.
+const fn launch_time(default: u32) -> u32 {
+    match genesis_time_override() {
+        Some(time) => time,
+        None => default,
+    }
+}
+
 /// The HashBridge share chains' genesis key, in place of P2Poolv2's. A
 /// different key gives every network a different genesis share, so the
 /// protocol string differs too (`node::behaviour::request_response`) and
@@ -43,7 +79,7 @@ const SIGNET_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("signet.dat"),
     bitcoin_height: 0,
-    timestamp: 1776855600,
+    timestamp: launch_time(1776855600),
 };
 
 // Testnet4 block hash 0000000000a57b6dd9b7340a2e2cbb7069a0ccdf28f3db69070ea89d7287444b,
@@ -52,7 +88,7 @@ const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("testnet4.dat"),
     bitcoin_height: 157012,
-    timestamp: 1792472400, // 10-20-2026T0500
+    timestamp: launch_time(1792472400), // 10-20-2026T0500
 };
 
 // Mainnet block hash 000000000000000000006fa29653a523d531657ad20d6f946d0fef88c97cd935,
@@ -61,7 +97,7 @@ const MAINNET_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("main.dat"),
     bitcoin_height: 920527,
-    timestamp: 1776855600,
+    timestamp: launch_time(1776855600),
 };
 
 // Bitcoin regtest genesis block (height 0), hash
@@ -72,7 +108,7 @@ const REGTEST_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("regtest.dat"),
     bitcoin_height: 0,
-    timestamp: 1776855600,
+    timestamp: launch_time(1776855600),
 };
 
 /// Get the genesis data for a given network
@@ -104,6 +140,18 @@ mod tests {
                 .unwrap()
         );
         assert!(block.check_merkle_root());
+    }
+
+    #[test]
+    fn test_parse_time() {
+        assert_eq!(parse_time(b""), None);
+        assert_eq!(parse_time(b"1792472400"), Some(1792472400));
+    }
+
+    #[test]
+    #[should_panic(expected = "seconds since the epoch")]
+    fn test_parse_time_refuses_anything_else() {
+        parse_time(b"2026-11-04");
     }
 
     #[test]

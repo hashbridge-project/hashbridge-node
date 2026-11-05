@@ -52,6 +52,11 @@ ENV RUST_LOG=info
 ARG HASHBRIDGE_SHARE_FLOOR_BITS=""
 ENV HASHBRIDGE_SHARE_FLOOR_BITS=$HASHBRIDGE_SHARE_FLOOR_BITS
 
+# When this network's share chain starts, for a network launching after the time in
+# the source. Seconds since the epoch.
+ARG HASHBRIDGE_GENESIS_TIME=""
+ENV HASHBRIDGE_GENESIS_TIME=$HASHBRIDGE_GENESIS_TIME
+
 # Build and install
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

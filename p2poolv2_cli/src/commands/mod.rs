@@ -18,6 +18,7 @@ pub mod shares;
 use crate::commands;
 use clap::{ArgGroup, Parser, Subcommand};
 use p2poolv2_lib::config::Config;
+use p2poolv2_lib::shares::share_block::ShareBlock;
 use std::error::Error;
 
 /// P2Pool v2 CLI utility
@@ -41,6 +42,12 @@ pub struct Cli {
 pub enum Commands {
     /// List information about the chain
     Info,
+    /// Print a network's genesis share hash as this build computes it
+    Genesis {
+        /// bitcoin, testnet4, signet or regtest
+        #[arg(short, long)]
+        network: bitcoin::Network,
+    },
     /// Display confirmed share headers for a height range
     Shares {
         /// Height to get shares up to, inclusive. Default is chain tip.
@@ -155,6 +162,11 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     match &cli.command {
         Some(Commands::GenAuth { username, password }) => {
             commands::gen_auth::execute(username.clone(), password.clone())?;
+        }
+        Some(Commands::Genesis { network }) => {
+            let genesis =
+                ShareBlock::build_genesis_for_network(*network).map_err(|e| e.to_string())?;
+            println!("{}", genesis.block_hash());
         }
         Some(Commands::ExportShares { from, count }) => {
             let db_path = cli

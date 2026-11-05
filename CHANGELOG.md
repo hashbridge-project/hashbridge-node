@@ -14,6 +14,9 @@ and a store written before it holds another chain: start from a new one.
 
 ### Added
 
+- `HASHBRIDGE_GENESIS_TIME`, set when building the node (a Docker build argument), the time a
+  network's share chain starts. ASERT is anchored there, so a chain launched long after the time
+  in the source stays at the share floor until its height catches up. It changes the genesis hash.
 - `HASHBRIDGE_SHARE_FLOOR_BITS`, set when building the node (a Docker build argument), for a
   test network with less hashrate than a share at the real floor takes: it replaces
   `MAX_POOL_TARGET`, ASERT's ceiling and the genesis's target, so such a network has its own
