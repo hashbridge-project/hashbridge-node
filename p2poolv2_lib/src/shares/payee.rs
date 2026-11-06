@@ -455,18 +455,40 @@ mod tests {
     }
 
     #[derive(Deserialize)]
-    struct Vectors {
-        roots: Vec<RootVector>,
+    struct CheckInput {
+        list: Vec<Payee>,
+        max_payees: usize,
     }
 
-    /// Every root in the TDR 05 vectors (`p2poolv2_tests/test_data/payee_lists`),
-    /// and each list's encoding round-trips.
-    #[test]
-    fn test_payee_root_vectors() {
+    /// `{"ok": true}`, or `{"error": ...}` in the hub's words.
+    #[derive(Deserialize)]
+    struct CheckOutput {
+        error: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CheckVector {
+        input: CheckInput,
+        output: CheckOutput,
+    }
+
+    #[derive(Deserialize)]
+    struct Vectors {
+        roots: Vec<RootVector>,
+        checks: Vec<CheckVector>,
+    }
+
+    /// The TDR 05 vectors (`p2poolv2_tests/test_data/payee_lists`).
+    fn vectors() -> Vectors {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../p2poolv2_tests/test_data/payee_lists/vectors.json");
-        let vectors: Vectors =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Every root in the TDR 05 vectors, and each list's encoding round-trips.
+    #[test]
+    fn test_payee_root_vectors() {
+        let vectors = vectors();
         assert_eq!(vectors.roots.len(), 60);
 
         for (index, vector) in vectors.roots.iter().enumerate() {
@@ -479,6 +501,23 @@ mod tests {
             encode_payees(&vector.list, &mut encoded).unwrap();
             let decoded = decode_payees(&mut encoded.as_slice()).unwrap();
             assert_eq!(decoded, vector.list, "root {index} round trip");
+        }
+    }
+
+    /// Every check in the TDR 05 vectors: `check_payees` takes the lists the
+    /// hub takes and refuses the ones it refuses.
+    #[test]
+    fn test_check_payees_vectors() {
+        let vectors = vectors();
+        assert_eq!(vectors.checks.len(), 19);
+
+        for (index, vector) in vectors.checks.iter().enumerate() {
+            assert_eq!(vector.input.max_payees, MAX_PAYEES, "check {index}");
+            let verdict = check_payees(&vector.input.list);
+            match &vector.output.error {
+                None => assert!(verdict.is_ok(), "check {index}: {verdict:?}"),
+                Some(error) => assert!(verdict.is_err(), "check {index}: the hub says {error}"),
+            }
         }
     }
 

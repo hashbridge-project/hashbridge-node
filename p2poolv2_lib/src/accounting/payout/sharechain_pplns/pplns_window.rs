@@ -1258,7 +1258,9 @@ mockall::mock! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounting::payout::payout_distribution::append_window_distribution;
+    use crate::accounting::payout::payout_distribution::{
+        append_proportional_distribution, append_window_distribution, include_address_and_cut,
+    };
     use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
     use crate::shares::payee::{PARTS_PER_SHARE, PayeeLimits};
     use crate::shares::share_block::ShareHeader;
@@ -3683,11 +3685,51 @@ mod tests {
         windows: Vec<WindowVector>,
     }
 
+    /// The network a vector's `chain` names.
+    fn vector_network(chain: &str) -> bitcoin::Network {
+        match chain {
+            "mainnet" => bitcoin::Network::Bitcoin,
+            "signet" => bitcoin::Network::Signet,
+            "testnet4" => bitcoin::Network::Testnet4,
+            "regtest" => bitcoin::Network::Regtest,
+            other => panic!("unknown chain {other}"),
+        }
+    }
+
+    /// A cache holding a vector's window, newest first and ending at height
+    /// 0, with no maturity skip. Its newest entry, the anchor, is `[1; 32]`.
+    fn vector_window(network: bitcoin::Network, shares: &[VectorShare]) -> PplnsWindow {
+        let share_count = shares.len();
+        let mut window = PplnsWindow::new_with_window_sizes(network, 0, share_count);
+        for (position, share) in shares.iter().enumerate() {
+            let uncle_entries = share
+                .uncles
+                .iter()
+                .map(|uncle| {
+                    window.build_uncle_entry(
+                        &uncle.script,
+                        uncle.difficulty.parse().unwrap(),
+                        &uncle.payees,
+                    )
+                })
+                .collect();
+            let entry = window.build_confirmed_entry(
+                BlockHash::from_byte_array([position as u8 + 1; 32]),
+                (share_count - 1 - position) as u32,
+                &share.script,
+                share.difficulty.parse().unwrap(),
+                &share.payees,
+                uncle_entries,
+            );
+            window.confirmed_entries.push_back(entry);
+        }
+        window
+    }
+
     //* Every window in the TDR 05 vectors
-    //* (`p2poolv2_tests/test_data/payee_lists`): the cache holds the vector's
-    //* window, newest first and ending at height 0, with no maturity skip,
-    //* and the outputs are the window's distribution after the fold, with
-    //* the vector's limits and no cuts. No store is read: the anchor is the
+    //* (`p2poolv2_tests/test_data/payee_lists`), in a `vector_window`: the
+    //* outputs are the window's distribution after the fold, with the
+    //* vector's limits and no cuts. No store is read: the anchor is the
     //* newest cached entry.
     #[test]
     fn test_payee_list_window_vectors() {
@@ -3695,41 +3737,11 @@ mod tests {
             .join("../p2poolv2_tests/test_data/payee_lists/vectors.json");
         let vectors: Vectors =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(vectors.windows.len(), 40);
+        assert_eq!(vectors.windows.len(), 60);
 
         for (index, vector) in vectors.windows.iter().enumerate() {
             let input = &vector.input;
-            let network = match input.chain.as_str() {
-                "mainnet" => bitcoin::Network::Bitcoin,
-                "signet" => bitcoin::Network::Signet,
-                "testnet4" => bitcoin::Network::Testnet4,
-                "regtest" => bitcoin::Network::Regtest,
-                other => panic!("window {index}: unknown chain {other}"),
-            };
-            let share_count = input.window.len();
-            let mut window = PplnsWindow::new_with_window_sizes(network, 0, share_count);
-            for (position, share) in input.window.iter().enumerate() {
-                let uncle_entries = share
-                    .uncles
-                    .iter()
-                    .map(|uncle| {
-                        window.build_uncle_entry(
-                            &uncle.script,
-                            uncle.difficulty.parse().unwrap(),
-                            &uncle.payees,
-                        )
-                    })
-                    .collect();
-                let entry = window.build_confirmed_entry(
-                    BlockHash::from_byte_array([position as u8 + 1; 32]),
-                    (share_count - 1 - position) as u32,
-                    &share.script,
-                    share.difficulty.parse().unwrap(),
-                    &share.payees,
-                    uncle_entries,
-                );
-                window.confirmed_entries.push_back(entry);
-            }
+            let mut window = vector_window(vector_network(&input.chain), &input.window);
             let limits = PayeeLimits {
                 max_payees: input.limits.max_payees,
                 max_outputs: input.limits.max_outputs,
@@ -3762,6 +3774,109 @@ mod tests {
                 .map(|output| (output.script.clone(), output.value))
                 .collect();
             assert_eq!(paid, expected, "window {index}");
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct VectorCut {
+        bps: u16,
+        script: ScriptBuf,
+    }
+
+    #[derive(Deserialize)]
+    struct PayoutInput {
+        chain: String,
+        donation: Option<VectorCut>,
+        fee: Option<VectorCut>,
+        total_sats: u64,
+        window: Vec<VectorShare>,
+    }
+
+    /// The outputs, or for a refused case an error in the hub's words.
+    #[derive(Deserialize)]
+    struct PayoutOutput {
+        #[serde(default)]
+        outputs: Vec<VectorOutput>,
+        error: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct PayoutVector {
+        input: PayoutInput,
+        output: PayoutOutput,
+    }
+
+    #[derive(Deserialize)]
+    struct PayoutVectors {
+        cases: Vec<PayoutVector>,
+    }
+
+    //* Every case in the ADR-004 payout vectors
+    //* (`p2poolv2_tests/test_data/payout`): the donation cut, the fee cut of
+    //* what is left, then the rest split over a `vector_window` by address
+    //* string, P2PKH and P2SH among bech32 by their base58 strings. A refused
+    //* case is a window holding a script with no address on its network, or
+    //* an empty window, whose split has no weight.
+    #[test]
+    fn test_payout_address_vectors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../p2poolv2_tests/test_data/payout/vectors.json");
+        let vectors: PayoutVectors =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(vectors.cases.len(), 43);
+
+        for (index, vector) in vectors.cases.iter().enumerate() {
+            let input = &vector.input;
+            let network = vector_network(&input.chain);
+            let cut = |cut: &Option<VectorCut>| {
+                let address = cut
+                    .as_ref()
+                    .map(|cut| Address::from_script(&cut.script, network).unwrap());
+                (address, cut.as_ref().map(|cut| cut.bps))
+            };
+            let mut outputs = Vec::new();
+            let (donation_address, donation_bps) = cut(&input.donation);
+            let remaining = include_address_and_cut(
+                &mut outputs,
+                Amount::from_sat(input.total_sats),
+                &donation_address,
+                donation_bps,
+            );
+            let (fee_address, fee_bps) = cut(&input.fee);
+            let remaining = include_address_and_cut(&mut outputs, remaining, &fee_address, fee_bps);
+
+            let weights = if input.window.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                vector_window(network, &input.window)
+                    .get_distribution_from_start_hash(
+                        BlockHash::from_byte_array([1; 32]),
+                        &MockChainStoreHandle::default(),
+                    )
+                    .map(|window_weights| window_weights.weights)
+                    .map_err(|error| error.to_string())
+            };
+            let split = weights.and_then(|weights| {
+                append_proportional_distribution(&weights, remaining, &mut outputs)
+                    .map_err(|error| error.to_string())
+            });
+
+            if let Some(error) = &vector.output.error {
+                assert!(split.is_err(), "case {index}: the hub says {error}");
+                continue;
+            }
+            split.unwrap_or_else(|error| panic!("case {index}: {error}"));
+            let paid: Vec<(ScriptBuf, u64)> = outputs
+                .iter()
+                .map(|output| (output.address.script_pubkey(), output.amount.to_sat()))
+                .collect();
+            let expected: Vec<(ScriptBuf, u64)> = vector
+                .output
+                .outputs
+                .iter()
+                .map(|output| (output.script.clone(), output.value))
+                .collect();
+            assert_eq!(paid, expected, "case {index}");
         }
     }
 }
