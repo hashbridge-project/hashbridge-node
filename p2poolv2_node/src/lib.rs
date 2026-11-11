@@ -19,11 +19,12 @@ use p2poolv2_lib::accounting::payout::sharechain_pplns;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
 use p2poolv2_lib::hub_ipc;
-use p2poolv2_lib::hub_ipc::server::{ChainSyncGate, HubIpcContext};
+use p2poolv2_lib::hub_ipc::server::{ChainSyncGate, HubIpcContext, MedianTimePast};
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::pool_difficulty::PoolDifficulty;
 use p2poolv2_lib::shares::chain::chain_store_handle::ChainStoreHandle;
 use p2poolv2_lib::shares::share_block::ShareBlock;
+use p2poolv2_lib::shares::validation;
 use p2poolv2_lib::store::Store;
 use p2poolv2_lib::store::writer::{StoreHandle, StoreWriter, write_channel};
 use p2poolv2_lib::stratum::emission::Emission;
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tracing::{error, info, trace};
+use tracing::{debug, error, info, trace};
 
 /// Interval in seconds to poll for new block templates since the last zmq event signal
 const GBT_POLL_INTERVAL: u64 = 10;
@@ -300,6 +301,12 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         let chain_sync = ChainSyncGate::new(hub_ipc.wait_for_chain_sync, move || {
             chain_store_for_hub_ipc.is_current()
         });
+        let chain_store_for_median = chain_store_handle.clone();
+        let median_time_past: MedianTimePast = Arc::new(move |parent| {
+            validation::median_time_past(&chain_store_for_median, *parent)
+                .inspect_err(|error| debug!("No median time past for the hub's work: {error}"))
+                .ok()
+        });
         let ctx = HubIpcContext {
             token: hub_ipc.token,
             network: stratum_config.network,
@@ -310,6 +317,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             emissions_tx: emissions_tx.clone(),
             bitcoindrpc_client,
             chain_sync,
+            median_time_past,
         };
         let exit_sender_hub_ipc = exit_sender.clone();
         tokio::spawn(async move {

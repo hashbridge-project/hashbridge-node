@@ -14,6 +14,7 @@ use crate::stratum::work::coinbase::EXTRANONCE2_SIZE;
 use crate::stratum::work::difficulty::validate::{Submission, validate_bitcoin_difficulty};
 use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_with_signature};
 use crate::stratum::work::tracker::{JobId, JobTracker};
+use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, BlockHash, ScriptBuf};
 use bitcoindrpc::BitcoindRpcClient;
@@ -23,10 +24,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 /// How long a new connection has to send `Hello`.
@@ -57,7 +58,15 @@ pub struct HubIpcContext {
     pub bitcoindrpc_client: BitcoindRpcClient,
     /// Holds work back until the share chain is current.
     pub chain_sync: ChainSyncGate,
+    /// The median time past of a share chain parent, which the time of a
+    /// share built on it must exceed.
+    pub median_time_past: MedianTimePast,
 }
+
+/// The median time past of the share named, from its own time and its
+/// ancestors' (`shares::validation::median_time_past`), or `None` when their
+/// headers cannot be read.
+pub type MedianTimePast = Arc<dyn Fn(&BlockHash) -> Option<u32> + Send + Sync>;
 
 /// Whether hubs may have work yet (`[hub_ipc] wait_for_chain_sync`). Work on
 /// a stale share chain tip would have every share it finds orphaned.
@@ -168,6 +177,10 @@ struct HubSession {
     root: Option<HubRoot>,
     /// Work is being held back until the share chain is current.
     waiting_for_sync: bool,
+    /// Work is being held back until this instant, when the clock passes its
+    /// parent's median time past: the share chain would refuse every share
+    /// of a job built before then.
+    held_until: Option<Instant>,
 }
 
 /// A checked `SetRoot`.
@@ -224,6 +237,7 @@ where
         extranonce1_hex: hex::encode(extranonce1.to_le_bytes()),
         root: None,
         waiting_for_sync: false,
+        held_until: None,
     };
     write_frame(
         writer,
@@ -298,6 +312,9 @@ where
             _ = sync_check.tick(), if session.waiting_for_sync => {
                 send_work(writer, &ctx, &mut session, 0).await?;
             }
+            _ = tokio::time::sleep_until(session.held_until.unwrap_or_else(Instant::now)), if session.held_until.is_some() => {
+                send_work(writer, &ctx, &mut session, 0).await?;
+            }
         }
     }
 }
@@ -339,6 +356,17 @@ async fn send_work<W: AsyncWrite + Unpin>(
         );
         session.waiting_for_sync = false;
     }
+    session.held_until = wait_for_median_time_past(ctx, &prepared).map(|wait| {
+        debug!(
+            "Hub {}: holding work {} ms, until the clock passes its parent's median time past",
+            session.agent,
+            wait.as_millis()
+        );
+        Instant::now() + wait
+    });
+    if session.held_until.is_some() {
+        return Ok(());
+    }
     // The root goes in the share header (ADR-006 4.1) and, until the hub's
     // auditor reads it there, in the coinbase scriptSig too.
     let root: [u8; 32] = signature[ROOT_TAG.len()..]
@@ -366,6 +394,27 @@ async fn send_work<W: AsyncWrite + Unpin>(
     }
     write_frame(writer, id, work).await?;
     Ok(())
+}
+
+/// How long until the clock passes the median time past of `prepared`'s
+/// parent, when a job built now would be stamped with a second not later
+/// than it. Without the median, as when its headers cannot be read, work
+/// goes out at once.
+///
+/// A job's share time is the second it was built in, and the node builds the
+/// next job when the template or the confirmed tip changes. Once the parent
+/// and enough of its ancestors carry the current second, as when shares come
+/// several a second, a job built in that second has every share refused, and
+/// no accepted share moves the tip to replace it.
+fn wait_for_median_time_past(
+    ctx: &HubIpcContext,
+    prepared: &PreparedNotifyParams,
+) -> Option<Duration> {
+    let median = (ctx.median_time_past)(&prepared.prev_share_blockhash())?;
+    let now = SystemTimeProvider.now().duration_since(UNIX_EPOCH).ok()?;
+    Duration::from_secs(u64::from(median) + 1)
+        .checked_sub(now)
+        .filter(|wait| !wait.is_zero())
 }
 
 /// The payee list a `SetRoot` names, checked as a share's list is (TDR 05
@@ -574,6 +623,8 @@ mod tests {
     const TOKEN: &str = "secret";
     const PAYOUT_ADDRESS: &str = "tb1qm33t2l8lxf0wwrezecsmze6f8545e0spjze50k";
     const VERSION_MASK: i32 = 0x1fffe000;
+    /// The hash of the test template's share chain parent.
+    const PARENT: [u8; 32] = [7; 32];
 
     /// The hub's end of a link to a node serving one template. The test
     /// stands in for the share chain: it takes the node's emissions and
@@ -590,12 +641,13 @@ mod tests {
     impl TestHub {
         /// Connect to a node whose share chain is current and say Hello.
         async fn connect() -> Self {
-            Self::connect_with(ChainSyncGate::new(true, || true)).await
+            Self::connect_with(ChainSyncGate::new(true, || true), Arc::new(|_| None)).await
         }
 
-        /// Connect to a node whose hub link waits on `chain_sync` and say
-        /// Hello.
-        async fn connect_with(chain_sync: ChainSyncGate) -> Self {
+        /// Connect to a node whose hub link waits on `chain_sync`, reading
+        /// its template's parent's median time past from `median_time_past`,
+        /// and say Hello.
+        async fn connect_with(chain_sync: ChainSyncGate, median_time_past: MedianTimePast) -> Self {
             let mut template: BlockTemplate = serde_json::from_str(include_str!(
                 "../../../p2poolv2_tests/test_data/gbt/regtest/ckpool/one-txn/gbt.json"
             ))
@@ -620,6 +672,7 @@ mod tests {
                 false,
             )
             .bits(CompactTarget::from_consensus(0x207fffff))
+            .prev_share_blockhash(BlockHash::from_byte_array(PARENT))
             .build()
             .unwrap();
             let (template_tx, template_rx) = watch::channel(Some(Arc::new(prepared)));
@@ -636,6 +689,7 @@ mod tests {
                 bitcoindrpc_client: BitcoindRpcClient::new("http://127.0.0.1:1", "user", "pass")
                     .unwrap(),
                 chain_sync,
+                median_time_past,
             };
             let (stream, node_end) = tokio::io::duplex(1 << 16);
             tokio::spawn(run_connection(node_end, "test hub", ctx));
@@ -919,9 +973,10 @@ mod tests {
     async fn work_waits_until_the_share_chain_is_current() {
         let current = Arc::new(AtomicBool::new(false));
         let chain = Arc::clone(&current);
-        let mut hub = TestHub::connect_with(ChainSyncGate::new(true, move || {
-            chain.load(Ordering::SeqCst)
-        }))
+        let mut hub = TestHub::connect_with(
+            ChainSyncGate::new(true, move || chain.load(Ordering::SeqCst)),
+            Arc::new(|_| None),
+        )
         .await;
 
         hub.send(Msg::SetRoot {
@@ -960,9 +1015,39 @@ mod tests {
     /// stale the share chain.
     #[tokio::test]
     async fn without_the_wait_work_goes_out_on_a_stale_chain() {
-        let mut hub = TestHub::connect_with(ChainSyncGate::new(false, || false)).await;
+        let mut hub =
+            TestHub::connect_with(ChainSyncGate::new(false, || false), Arc::new(|_| None)).await;
         let work = hub.set_root(Vec::new()).await;
         assert_eq!(snapshot_of(&work), 7);
+    }
+
+    /// Work whose time would not pass its parent's median time past, which
+    /// the share chain refuses every share of, waits until the clock passes
+    /// that median, and then goes out.
+    #[tokio::test]
+    async fn work_waits_until_the_clock_passes_its_parents_median_time() {
+        let median = SystemTimeProvider.seconds_since_epoch() as u32 + 1;
+        let mut hub = TestHub::connect_with(
+            ChainSyncGate::new(true, || true),
+            Arc::new(move |parent| {
+                (*parent == BlockHash::from_byte_array(PARENT)).then_some(median)
+            }),
+        )
+        .await;
+
+        hub.send(Msg::SetRoot {
+            snapshot_seq: 7,
+            root: "11".repeat(32),
+            payees: Vec::new(),
+        })
+        .await;
+        let work = tokio::time::timeout(Duration::from_secs(5), hub.recv())
+            .await
+            .expect("no work once the clock passed the median")
+            .msg;
+        let job = hub.job(&work);
+        let time = job.share_commitment.as_ref().unwrap().time;
+        assert!(time > median, "work at {time}, median time past {median}");
     }
 
     /// The snapshot `work` commits.

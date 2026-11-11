@@ -146,6 +146,11 @@ impl PreparedNotifyParams {
     pub fn bits(&self) -> bitcoin::CompactTarget {
         self.bits
     }
+
+    /// The share chain parent of shares built on these params.
+    pub fn prev_share_blockhash(&self) -> BlockHash {
+        self.prev_share_blockhash
+    }
 }
 
 /// Serialize the merkle branches array as a JSON array string.

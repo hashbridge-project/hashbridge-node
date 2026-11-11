@@ -958,11 +958,9 @@ impl ShareValidator for DefaultShareValidator {
         Ok(())
     }
 
-    /// Median time past is the median timestamp of up to MTP_WINDOW
-    /// ancestors ending at the parent. Walk the share's own prev-pointer
-    /// chain (not the confirmed index) so the check is stable even when the
-    /// parent leads or forks off the confirmed tip; stop at genesis
-    /// (all-zeros prev) or after MTP_WINDOW ancestors.
+    /// A share's time must be later than its parent's median time past
+    /// (`median_time_past`) and no more than MAX_FUTURE_TIME_SECS ahead of
+    /// local time.
     fn validate_timestamp(
         &self,
         share: &ShareBlock,
@@ -977,36 +975,7 @@ impl ShareValidator for DefaultShareValidator {
                 "Share timestamp {share_timestamp} is more than {MAX_FUTURE_TIME_SECS} seconds ahead of local time {current_time}"
             )));
         }
-        let mut ancestor_times = Vec::with_capacity(MTP_WINDOW);
-        let mut current = share.header.prev_share_blockhash;
-        while ancestor_times.len() < MTP_WINDOW && !is_terminal_blockhash(&current) {
-            let header =
-                chain_store_handle
-                    .get_share_header(&current)
-                    .map_err(|err| match err {
-                        StoreError::NotFound(_) => ValidationError::recoverable(format!(
-                            "Ancestor header {current} for MTP check is not in the store: {err}"
-                        )),
-                        _ => ValidationError::store_access(format!(
-                            "Failed to fetch ancestor header {current} for MTP check: {err}"
-                        )),
-                    })?;
-            ancestor_times.push(header.time);
-            current = header.prev_share_blockhash;
-        }
-        // The walk is empty only when the loop never ran, which needs a terminal
-        // (all-zeros) parent pointer: a share claiming to have no parent. The
-        // organise worker drops those before validation, because parent_state()
-        // finds no metadata for the terminal hash and reports the parent
-        // Unknown. So this is a fatal error.
-        if ancestor_times.is_empty() {
-            return Err(ValidationError::store_access(format!(
-                "No ancestor headers found for MTP check from parent {}",
-                share.header.prev_share_blockhash
-            )));
-        }
-        ancestor_times.sort_unstable();
-        let median = ancestor_times[ancestor_times.len() / 2];
+        let median = median_time_past(chain_store_handle, share.header.prev_share_blockhash)?;
         if share.header.time <= median {
             return Err(ValidationError::consensus(format!(
                 "Share timestamp {share_timestamp} is not greater than median time past {median}"
@@ -1026,6 +995,46 @@ impl ShareValidator for DefaultShareValidator {
         self.validate_timestamp(share, chain_store_handle, self.time_provider.as_ref())?;
         self.validate_bitcoin_coinbase(share, chain_store_handle, pplns_window)
     }
+}
+
+/// The median time past of `parent`: the median timestamp of up to
+/// MTP_WINDOW headers, `parent`'s and its ancestors'. A share built on
+/// `parent` must have a later time. Walks the prev-pointer chain (not the
+/// confirmed index) so the median is stable even when the parent leads or
+/// forks off the confirmed tip; stops at genesis (all-zeros prev) or after
+/// MTP_WINDOW headers.
+pub fn median_time_past(
+    chain_store_handle: &ChainStoreHandle,
+    parent: BlockHash,
+) -> Result<u32, ValidationError> {
+    let mut ancestor_times = Vec::with_capacity(MTP_WINDOW);
+    let mut current = parent;
+    while ancestor_times.len() < MTP_WINDOW && !is_terminal_blockhash(&current) {
+        let header = chain_store_handle
+            .get_share_header(&current)
+            .map_err(|err| match err {
+                StoreError::NotFound(_) => ValidationError::recoverable(format!(
+                    "Ancestor header {current} for MTP check is not in the store: {err}"
+                )),
+                _ => ValidationError::store_access(format!(
+                    "Failed to fetch ancestor header {current} for MTP check: {err}"
+                )),
+            })?;
+        ancestor_times.push(header.time);
+        current = header.prev_share_blockhash;
+    }
+    // The walk is empty only when the loop never ran, which needs a terminal
+    // (all-zeros) parent pointer: a share claiming to have no parent. The
+    // organise worker drops those before validation, because parent_state()
+    // finds no metadata for the terminal hash and reports the parent
+    // Unknown. So this is a fatal error.
+    if ancestor_times.is_empty() {
+        return Err(ValidationError::store_access(format!(
+            "No ancestor headers found for MTP check from parent {parent}"
+        )));
+    }
+    ancestor_times.sort_unstable();
+    Ok(ancestor_times[ancestor_times.len() / 2])
 }
 
 // Mock for DefaultShareValidator using mockall.

@@ -130,6 +130,16 @@ and a store written before it holds another chain: start from a new one.
   fails at once, from 5 s doubling to 300 s; it was redialled every 5 s.
   When it connects the backoff resets, and if it drops it is redialled at
   the next check.
+- The hub link no longer sends work that the share chain would refuse every
+  share of. A job's share time is the second it is built in, so when shares
+  come several a second (at the share floor, while ASERT catches up) the
+  parent's median time past reached the current second, every share on the
+  next job failed "Share timestamp is not greater than median time past", and
+  as no refused share moves the tip, the hub mined that job until the next
+  template, up to 10 s. Work now waits until the clock passes the parent's
+  median time past, under a second in that case. A HashBridge lab hub with
+  one ASIC had 36-91% of its shares refused this way, hour by hour.
+  `shares::validation::median_time_past` is the check's own walk.
 
 ## [v0.16.2] - 2026-10-21
 
