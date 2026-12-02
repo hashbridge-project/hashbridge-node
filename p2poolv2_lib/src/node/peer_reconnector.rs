@@ -393,12 +393,12 @@ impl PeerReconnector {
         result
     }
 
-    /// Return whether reachable dynamic peer state changed since the last save,
     /// Returns true when reachable dynamic peers have changed since the last save.
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
+    /// Return whether reachable dynamic peer state changed since the last save,
     /// clearing the dirty flag.
     pub fn take_dirty(&mut self) -> bool {
         let was_dirty = self.dirty;

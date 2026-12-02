@@ -13,8 +13,13 @@ use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::{debug, warn};
+
+/// Monotonic sequence number for temporary peer-store filenames so a shutdown
+/// save cannot collide with an in-flight background save.
+static PEER_STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of peer multiaddr strings carried in a single `PeerAddresses`
 /// message. Enforced at wire decode time and again on gossip/receive.
@@ -579,8 +584,9 @@ pub fn save_persisted_peers(path: &Path, peers: &[Multiaddr]) -> std::io::Result
     let encoded = serde_json::to_vec_pretty(&entries)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
 
+    let sequence = PEER_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = OsString::from(path.as_os_str());
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".tmp.{sequence}"));
     let tmp_path = PathBuf::from(tmp_os);
 
     {
