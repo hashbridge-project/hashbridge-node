@@ -809,7 +809,7 @@ mod tests {
         assert!(should_allow_private_pex(
             None,
             "/ip4/0.0.0.0/tcp/46885",
-            &["/ip4/192.168.10.22/tcp/46885".to_string()],
+            &["/ip4/192.168.1.22/tcp/46885".to_string()],
         ));
         assert!(!should_allow_private_pex(
             Some(false),
@@ -856,13 +856,13 @@ mod tests {
         let listen_addrs = vec!["/ip4/0.0.0.0/tcp/6884".parse().unwrap()];
         let derived = derive_reachable_peer_address(
             peer_id,
-            Some("192.168.10.22".parse().unwrap()),
+            Some("192.168.1.22".parse().unwrap()),
             &listen_addrs,
         )
         .unwrap();
         assert_eq!(
             derived.to_string(),
-            format!("/ip4/192.168.10.22/tcp/6884/p2p/{peer_id}")
+            format!("/ip4/192.168.1.22/tcp/6884/p2p/{peer_id}")
         );
     }
 
