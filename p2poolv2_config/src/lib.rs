@@ -238,6 +238,13 @@ pub struct NetworkConfig {
     /// connected peers. Defaults to true.
     #[serde(default = "default_pex_enabled")]
     pub pex_enabled: bool,
+    /// Allow exchanging private (RFC1918/ULA/link-local) and loopback addresses
+    /// over PEX. When omitted (`None`), private/loopback PEX is enabled only
+    /// when `listen_address` is loopback or at least one static `dial_peers`
+    /// entry uses a private/loopback IP; public nodes default to `false` so
+    /// Docker or NAT gateways cannot leak or inject LAN addresses.
+    #[serde(default)]
+    pub pex_allow_private: Option<bool>,
     /// DNS seed endpoints as `host:port` strings resolved via `lookup_host`
     /// when outbound peer count is below `target_outbound_peers`.
     #[serde(default)]
@@ -277,6 +284,7 @@ impl Default for NetworkConfig {
             blocked_ips: vec![],
             node_key_file: None,
             pex_enabled: default_pex_enabled(),
+            pex_allow_private: None,
             dns_seeds: vec![],
             target_outbound_peers: default_target_outbound_peers(),
             max_known_peers: default_max_known_peers(),
@@ -572,6 +580,11 @@ impl Config {
 
     pub fn with_pex_enabled(mut self, pex_enabled: bool) -> Self {
         self.network.pex_enabled = pex_enabled;
+        self
+    }
+
+    pub fn with_pex_allow_private(mut self, pex_allow_private: Option<bool>) -> Self {
+        self.network.pex_allow_private = pex_allow_private;
         self
     }
 
@@ -1222,6 +1235,7 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
 
         assert!(config.network.pex_enabled);
+        assert_eq!(config.network.pex_allow_private, None);
         assert!(config.network.dns_seeds.is_empty());
         assert_eq!(config.network.target_outbound_peers, 8);
         assert_eq!(config.network.max_known_peers, 256);
@@ -1235,7 +1249,10 @@ mod tests {
         let path = directory.join("custom.toml");
         let raw = std::fs::read_to_string("../config.sample.toml")
             .unwrap()
-            .replace("pex_enabled = true", "pex_enabled = false")
+            .replace(
+                "pex_enabled = true",
+                "pex_enabled = false\npex_allow_private = false",
+            )
             .replace(
                 "dns_seeds = []",
                 "dns_seeds = [\"seed1.example.org:6884\", \"seed2.example.org:6884\"]",
@@ -1248,6 +1265,7 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
 
         assert!(!config.network.pex_enabled);
+        assert_eq!(config.network.pex_allow_private, Some(false));
         assert_eq!(
             config.network.dns_seeds,
             vec![

@@ -50,6 +50,7 @@ use std::error::Error;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -117,6 +118,10 @@ const PEX_QUERIES_PER_TICK: usize = 2;
 struct PexPeerState {
     last_queried_at: Instant,
     empty_responses: u32,
+    /// Monotonic count of fast-tier PEX queries sent to this peer; never reset
+    /// on non-empty responses so a noisy peer trickling addresses cannot keep
+    /// itself in the 5-second fast-poll tier indefinitely.
+    fast_queries_sent: u32,
 }
 
 /// Close a connection after this long with no streams in use and no protocol
@@ -140,11 +145,14 @@ struct Node {
     peer_reconnector: peer_reconnector::PeerReconnector,
     connection_tracker: ConnectionTracker,
     pex_enabled: bool,
+    allow_private_pex: bool,
     dns_seeds: Vec<String>,
     max_known_peers: usize,
     peer_store_path: Option<PathBuf>,
     local_listen_endpoints: HashSet<(IpAddr, u16)>,
     pex_query_state: HashMap<PeerId, PexPeerState>,
+    peer_save_in_flight: Arc<AtomicBool>,
+    active_outbound_peers: Arc<AtomicU32>,
 }
 
 impl Node {
@@ -335,6 +343,12 @@ impl Node {
             }
         }
 
+        let allow_private_pex = pex::should_allow_private_pex(
+            config.network.pex_allow_private,
+            &config.network.listen_address,
+            &config.network.dial_peers,
+        );
+
         let mut node = Self {
             swarm,
             swarm_tx,
@@ -344,17 +358,21 @@ impl Node {
             peer_reconnector,
             connection_tracker: ConnectionTracker::new(blocked_ips),
             pex_enabled: config.network.pex_enabled,
+            allow_private_pex,
             dns_seeds: config.network.dns_seeds,
             max_known_peers: config.network.max_known_peers,
             peer_store_path,
             local_listen_endpoints,
             pex_query_state: HashMap::with_capacity(16),
+            peer_save_in_flight: Arc::new(AtomicBool::new(false)),
+            active_outbound_peers: Arc::new(AtomicU32::new(0)),
         };
 
         // Dial reloaded persisted peers at startup if outbound slots remain.
         if node.peer_reconnector.dynamic_peer_count() > 0 {
             node.attempt_reconnections();
         }
+        node.sync_active_outbound_count();
 
         Ok(node)
     }
@@ -367,30 +385,55 @@ impl Node {
 
     #[allow(dead_code)]
     pub fn shutdown(&mut self) -> Result<(), Box<dyn Error>> {
-        self.persist_known_peers(true);
         for peer_id in self.swarm.connected_peers().cloned().collect::<Vec<_>>() {
             self.swarm.disconnect_peer_id(peer_id).unwrap_or_default();
         }
         Ok(())
     }
 
-    /// Persist known reachable dynamic peers atomically alongside `node_key_file`.
-    fn persist_known_peers(&mut self, force: bool) {
-        if let Some(ref path) = self.peer_store_path {
-            let dirty = self.peer_reconnector.take_dirty();
-            if force || dirty {
-                let reachable = self.peer_reconnector.reachable_dynamic_addresses();
-                if let Err(error) = pex::save_persisted_peers(path, &reachable) {
-                    warn!("Failed to persist peers to {}: {error}", path.display());
-                } else {
+    /// Prepare the final persisted-peers snapshot for an awaited
+    /// `spawn_blocking` write during actor shutdown.
+    pub(crate) fn prepare_shutdown_peer_save(&mut self) -> Option<(PathBuf, Vec<Multiaddr>)> {
+        let path = self.peer_store_path.clone()?;
+        let _ = self.peer_reconnector.take_dirty();
+        let reachable = self.peer_reconnector.reachable_dynamic_addresses();
+        Some((path, reachable))
+    }
+
+    /// Offload atomic peer persistence onto a blocking worker thread so the
+    /// `NodeActor` select loop never stalls on disk fsync/rename I/O.
+    fn persist_known_peers_async(&mut self) {
+        let Some(path) = self.peer_store_path.clone() else {
+            return;
+        };
+        if !self.peer_reconnector.is_dirty() {
+            return;
+        }
+        if self
+            .peer_save_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.peer_reconnector.take_dirty();
+        let reachable = self.peer_reconnector.reachable_dynamic_addresses();
+        let in_flight = Arc::clone(&self.peer_save_in_flight);
+        tokio::task::spawn_blocking(move || {
+            match pex::save_persisted_peers(&path, &reachable) {
+                Ok(()) => {
                     debug!(
                         "Persisted {} reachable peer(s) to {}",
                         reachable.len(),
                         path.display()
                     );
                 }
+                Err(error) => {
+                    warn!("Failed to persist peers to {}: {error}", path.display());
+                }
             }
-        }
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     /// Count active outbound connections (established plus pending outgoing) to
@@ -402,6 +445,25 @@ impl Node {
             .num_established_outgoing()
             .max(self.connection_tracker.connected_outbound_count());
         established_outbound.saturating_add(counters.num_pending_outgoing())
+    }
+
+    /// Update the shared outbound-peer atomic read by the DNS seed worker.
+    fn sync_active_outbound_count(&self) -> u32 {
+        let count = self.active_outbound_count();
+        self.active_outbound_peers.store(count, Ordering::Relaxed);
+        count
+    }
+
+    /// Send an outbound `GetPeerAddresses` request and register its
+    /// `OutboundRequestId` so only solicited `PeerAddresses` replies are accepted.
+    fn send_pex_request(&mut self, peer_id: PeerId) {
+        let request_id = self
+            .swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer_id, Message::GetPeerAddresses);
+        self.request_response_handler
+            .record_outbound_pex_request(request_id, peer_id);
     }
 
     /// Build a bounded `Message::PeerAddresses` response for `requester_peer_id`.
@@ -426,6 +488,7 @@ impl Node {
             self.swarm.local_peer_id(),
             &self.local_listen_endpoints,
             self.connection_tracker.blocked_ips_ref(),
+            self.allow_private_pex,
         );
         Message::PeerAddresses(addresses)
     }
@@ -447,18 +510,17 @@ impl Node {
             &local_peer_id,
             &self.local_listen_endpoints,
             self.connection_tracker.blocked_ips_ref(),
+            self.allow_private_pex,
         );
         let added = self.peer_reconnector.add_dynamic_peers(accepted, false);
-        if let Some(state) = self.pex_query_state.get_mut(&sender_peer) {
-            if added > 0 {
-                state.empty_responses = 0;
-            } else {
-                state.empty_responses = state.empty_responses.saturating_add(1);
-            }
+        if let Some(state) = self.pex_query_state.get_mut(&sender_peer)
+            && added == 0
+        {
+            state.empty_responses = state.empty_responses.saturating_add(1);
         }
         if added > 0 {
             debug!("Learned {added} new peer address(es) via PEX from {sender_peer}");
-            if self.active_outbound_count() < self.peer_reconnector.target_outbound_peers() {
+            if self.sync_active_outbound_count() < self.peer_reconnector.target_outbound_peers() {
                 self.attempt_reconnections();
             }
         }
@@ -482,22 +544,22 @@ impl Node {
         let added = self.peer_reconnector.add_dynamic_peers(filtered, false);
         if added > 0 {
             info!("Discovered {added} dynamic peer address(es) from DNS seeds");
-            if self.active_outbound_count() < self.peer_reconnector.target_outbound_peers() {
+            if self.sync_active_outbound_count() < self.peer_reconnector.target_outbound_peers() {
                 self.attempt_reconnections();
             }
         }
     }
 
-    /// Periodic PEX maintenance tick: persists dirty reachable peer state and
-    /// sends due `GetPeerAddresses` requests to connected peers.
+    /// Periodic PEX maintenance tick: persists dirty reachable peer state
+    /// asynchronously and sends due `GetPeerAddresses` requests to connected peers.
     pub(crate) fn on_pex_tick(&mut self) {
-        self.persist_known_peers(false);
+        self.persist_known_peers_async();
+        let active_outbound = self.sync_active_outbound_count();
         if !self.pex_enabled {
             return;
         }
 
-        let under_target =
-            self.active_outbound_count() < self.peer_reconnector.target_outbound_peers();
+        let under_target = active_outbound < self.peer_reconnector.target_outbound_peers();
         let now = Instant::now();
         let connected = self.connected_peers();
         let mut queried = 0usize;
@@ -506,25 +568,33 @@ impl Node {
             if queried < PEX_QUERIES_PER_TICK {
                 let is_due = match self.pex_query_state.get(&peer_id) {
                     Some(state) => {
-                        let cooldown_secs =
-                            if under_target && state.empty_responses < PEX_MAX_FAST_EMPTY_RETRIES {
-                                PEX_UNDER_TARGET_INTERVAL_SECS
-                            } else {
-                                PEX_REFRESH_INTERVAL_SECS
-                            };
+                        let use_fast_tier = under_target
+                            && state.empty_responses < PEX_MAX_FAST_EMPTY_RETRIES
+                            && state.fast_queries_sent < PEX_MAX_FAST_EMPTY_RETRIES;
+                        let cooldown_secs = if use_fast_tier {
+                            PEX_UNDER_TARGET_INTERVAL_SECS
+                        } else {
+                            PEX_REFRESH_INTERVAL_SECS
+                        };
                         now.duration_since(state.last_queried_at)
                             >= Duration::from_secs(cooldown_secs)
                     }
                     None => true,
                 };
                 if is_due {
-                    self.swarm.send_request(&peer_id, Message::GetPeerAddresses);
+                    self.send_pex_request(peer_id);
                     self.pex_query_state
                         .entry(peer_id)
-                        .and_modify(|state| state.last_queried_at = now)
+                        .and_modify(|state| {
+                            state.last_queried_at = now;
+                            if under_target {
+                                state.fast_queries_sent = state.fast_queries_sent.saturating_add(1);
+                            }
+                        })
                         .or_insert(PexPeerState {
                             last_queried_at: now,
                             empty_responses: 0,
+                            fast_queries_sent: u32::from(under_target),
                         });
                     queried += 1;
                 }
@@ -554,7 +624,7 @@ impl Node {
     fn attempt_reconnections(&mut self) {
         let connected_dial_addresses = self.connection_tracker.connected_dial_addresses();
         let connected_peer_ids = self.connection_tracker.connected_peer_ids();
-        let active_outbound = self.active_outbound_count();
+        let active_outbound = self.sync_active_outbound_count();
         let addresses = self.peer_reconnector.addresses_to_dial(
             &connected_dial_addresses,
             &connected_peer_ids,
@@ -571,6 +641,7 @@ impl Node {
                 }
             }
         }
+        self.sync_active_outbound_count();
     }
 
     /// Send a message to a specific peer
@@ -580,10 +651,16 @@ impl Node {
         message: Message,
     ) -> Result<(), Box<dyn Error>> {
         debug!("Sending message to peer: {peer_id}, message: {message:?}");
-        self.swarm
+        let is_pex_request = matches!(message, Message::GetPeerAddresses);
+        let request_id = self
+            .swarm
             .behaviour_mut()
             .request_response
             .send_request(peer_id, message);
+        if is_pex_request {
+            self.request_response_handler
+                .record_outbound_pex_request(request_id, *peer_id);
+        }
         Ok(())
     }
 
@@ -651,6 +728,7 @@ impl Node {
                 }
 
                 self.request_response_handler.add_peer(peer_id);
+                self.sync_active_outbound_count();
                 Ok(())
             }
             SwarmEvent::ConnectionClosed {
@@ -662,6 +740,7 @@ impl Node {
                 self.connection_tracker.clear_ping_failures(connection_id);
                 self.connection_tracker
                     .handle_closed(&peer_id, num_established);
+                self.sync_active_outbound_count();
                 if num_established > 0 {
                     info!(
                         "Closed connection {connection_id} to peer {peer_id}, {num_established} still open"
@@ -720,12 +799,13 @@ impl Node {
                     debug!("Recorded reachable listen address {reachable_addr} for peer {peer_id}");
                 }
                 if self.pex_enabled && !self.pex_query_state.contains_key(&peer_id) {
-                    self.swarm.send_request(&peer_id, Message::GetPeerAddresses);
+                    self.send_pex_request(peer_id);
                     self.pex_query_state.insert(
                         peer_id,
                         PexPeerState {
                             last_queried_at: Instant::now(),
                             empty_responses: 0,
+                            fast_queries_sent: 1,
                         },
                     );
                 }
@@ -848,6 +928,7 @@ mod tests {
             blocked_ips: vec![],
             node_key_file: None,
             pex_enabled: true,
+            pex_allow_private: None,
             dns_seeds: vec![],
             target_outbound_peers: 8,
             max_known_peers: 256,
@@ -967,6 +1048,7 @@ mod tests {
                 blocked_ips: vec![],
                 node_key_file: None,
                 pex_enabled: true,
+                pex_allow_private: None,
                 dns_seeds: vec![],
                 target_outbound_peers: 8,
                 max_known_peers: 256,

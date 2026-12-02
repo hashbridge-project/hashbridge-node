@@ -9,6 +9,7 @@ use crate::store::dag_store::{MAX_BLOCKS_PER_HEIGHT, MAX_UNCLES_DEPTH};
 use bitcoin::consensus::{Encodable, encode};
 use bitcoin::{BlockHash, Work};
 use rocksdb::{BlockBasedOptions, ColumnFamilyDescriptor, DB, Options as RocksDbOptions};
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use tracing::{debug, info};
 use writer::StoreError;
@@ -294,26 +295,34 @@ impl Store {
             top_confirmed_height,
         );
         let height_entries = self.get_blockhashes_for_height_range(start_height, end_height);
+        let mut excluded_invalid: HashSet<BlockHash> = HashSet::with_capacity(16);
 
         for (height, raw_hashes) in height_entries {
-            let mut hashes_at_height: Vec<BlockHash> = self
-                .get_block_metadata_batch(&raw_hashes)?
-                .into_iter()
-                .filter(|(hash, metadata)| {
-                    metadata.status != Status::Pending
-                        && (metadata.status != Status::Invalid || self.get_nephews(hash).is_some())
-                })
-                .map(|(hash, _)| hash)
-                .collect();
+            let metadata_batch = self.get_block_metadata_batch(&raw_hashes)?;
+            let mut hashes_at_height = Vec::with_capacity(metadata_batch.len());
+            let mut invalid_candidates = Vec::new();
+            for (hash, metadata) in metadata_batch {
+                if metadata.status == Status::Pending {
+                    // Pending blocks are never served.
+                } else if metadata.status == Status::Invalid {
+                    if self.should_include_invalid_in_descendants(&hash, &excluded_invalid)? {
+                        hashes_at_height.push(hash);
+                        invalid_candidates.push(hash);
+                    } else {
+                        excluded_invalid.insert(hash);
+                    }
+                } else {
+                    hashes_at_height.push(hash);
+                }
+            }
             hashes_at_height.sort();
             if hashes_at_height.len() > MAX_BLOCKS_PER_HEIGHT {
-                hashes_at_height.truncate(MAX_BLOCKS_PER_HEIGHT);
-                if let Ok(confirmed_hash) = self.get_confirmed_at_height(height)
-                    && !hashes_at_height.contains(&confirmed_hash)
-                    && let Some(last) = hashes_at_height.last_mut()
-                {
-                    *last = confirmed_hash;
-                    hashes_at_height.sort();
+                hashes_at_height =
+                    self.truncate_height_preserving_required_blocks(height, hashes_at_height);
+                for invalid_hash in invalid_candidates {
+                    if !hashes_at_height.contains(&invalid_hash) {
+                        excluded_invalid.insert(invalid_hash);
+                    }
                 }
             }
 
@@ -329,6 +338,70 @@ impl Store {
         }
 
         Ok(blockhashes)
+    }
+
+    /// Return true if an `Invalid` block should still be served in a header
+    /// batch (it is referenced as an uncle by a nephew and its own parent is
+    /// not an excluded `Invalid` block).
+    fn should_include_invalid_in_descendants(
+        &self,
+        blockhash: &BlockHash,
+        excluded_invalid: &HashSet<BlockHash>,
+    ) -> Result<bool, StoreError> {
+        if self.get_nephews(blockhash).is_none() {
+            return Ok(false);
+        }
+        let Some(header) = self.get_share_header(blockhash)? else {
+            return Ok(false);
+        };
+        let parent_hash = header.prev_share_blockhash;
+        if excluded_invalid.contains(&parent_hash) {
+            return Ok(false);
+        }
+        if let Ok(parent_metadata) = self.get_block_metadata(&parent_hash)
+            && parent_metadata.status == Status::Invalid
+            && self.get_nephews(&parent_hash).is_none()
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Truncate a dense height (> `MAX_BLOCKS_PER_HEIGHT`) while preserving
+    /// both the confirmed block at `height` and any block referenced as an
+    /// uncle (`get_nephews().is_some()`), then re-sort lexicographically.
+    fn truncate_height_preserving_required_blocks(
+        &self,
+        height: u32,
+        sorted_hashes: Vec<BlockHash>,
+    ) -> Vec<BlockHash> {
+        let confirmed_hash = self.get_confirmed_at_height(height).ok();
+        let mut selected = Vec::with_capacity(MAX_BLOCKS_PER_HEIGHT);
+        let mut referenced_uncles = Vec::with_capacity(MAX_BLOCKS_PER_HEIGHT);
+        let mut others = Vec::with_capacity(sorted_hashes.len());
+
+        for hash in sorted_hashes {
+            if confirmed_hash == Some(hash) {
+                selected.push(hash);
+            } else if self.get_nephews(&hash).is_some() {
+                referenced_uncles.push(hash);
+            } else {
+                others.push(hash);
+            }
+        }
+
+        let remaining_after_confirmed = MAX_BLOCKS_PER_HEIGHT.saturating_sub(selected.len());
+        selected.extend(
+            referenced_uncles
+                .into_iter()
+                .take(remaining_after_confirmed),
+        );
+
+        let remaining_after_uncles = MAX_BLOCKS_PER_HEIGHT.saturating_sub(selected.len());
+        selected.extend(others.into_iter().take(remaining_after_uncles));
+
+        selected.sort();
+        selected
     }
 
     /// Get genesis block hash from chain state

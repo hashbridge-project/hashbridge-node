@@ -21,7 +21,7 @@ use crate::shares::share_block::{
     MAX_POOL_TARGET, MIN_CUMULATIVE_CHAIN_WORK_MULTIPLIER, ShareHeader,
 };
 use crate::shares::validation::ShareValidator;
-use crate::store::block_tx_metadata::BlockMetadata;
+use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
 use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
 use crate::store::writer::StoreError;
 use bitcoin::hashes::Hash;
@@ -29,6 +29,7 @@ use bitcoin::{BlockHash, CompactTarget, Target, Work};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
@@ -45,15 +46,115 @@ const MAX_CONSECUTIVE_HEADER_RETRIES: u32 = 5;
 const HEADER_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Maximum consecutive full batches from the same peer that neither advance
-/// the candidate tip nor deliver an unknown frontier header before stopping
+/// the candidate tip nor advance the batch frontier before stopping
 /// immediate pagination.
 const MAX_STALLED_FULL_BATCHES: u32 = 2;
+
+/// Number of advancing full header batches between intermediate block-fetch
+/// triggers during multi-page catch-up. Page 1 and the final short batch
+/// always trigger block fetch; intermediate pages trigger every N pages to
+/// avoid quadratic store rescans across deep syncs (e.g. 120,960 shares).
+const FULL_BATCH_BLOCK_FETCH_INTERVAL: u32 = 16;
 
 /// Bound on the per-peer retry tracker map so rotating peers cannot grow it
 /// without limit.
 const MAX_TRACKED_RETRY_PEERS: usize = 256;
 
-/// Per-peer header sync retry and stall state, tracked inside ResponseWorker.
+/// Shared map of per-peer off-chain header-sync frontier hashes.
+///
+/// Populated by `HeaderSyncRetryTracker` inside `ResponseWorker` while paging
+/// through a competing side fork that has not yet outworked the local candidate
+/// tip, and read by `NodeActor` when sending follow-up or sync-retry
+/// `GetShareHeaders` requests so interrupted catch-up resumes from the frontier
+/// instead of restarting from the fork point.
+///
+/// Locking discipline: leaf `RwLock` only; never held across `.await` points
+/// and never acquired while holding another lock.
+#[derive(Clone, Debug, Default)]
+pub struct PeerSyncFrontiers {
+    frontiers: Arc<RwLock<HashMap<libp2p::PeerId, BlockHash>>>,
+}
+
+impl PeerSyncFrontiers {
+    /// Create an empty shared frontier map.
+    pub fn new() -> Self {
+        Self {
+            frontiers: Arc::new(RwLock::new(HashMap::with_capacity(16))),
+        }
+    }
+
+    /// Look up the currently tracked off-chain frontier hash for `peer_id`.
+    pub fn get(&self, peer_id: &libp2p::PeerId) -> Option<BlockHash> {
+        let guard = self.frontiers.read().ok()?;
+        guard.get(peer_id).copied()
+    }
+
+    /// Record or update the off-chain frontier hash for `peer_id`, keeping the
+    /// map bounded to `MAX_TRACKED_RETRY_PEERS`.
+    pub fn set(&self, peer_id: libp2p::PeerId, frontier_hash: BlockHash) {
+        if let Ok(mut guard) = self.frontiers.write() {
+            if !guard.contains_key(&peer_id)
+                && guard.len() >= MAX_TRACKED_RETRY_PEERS
+                && let Some(evicted) = guard.keys().next().copied()
+            {
+                guard.remove(&evicted);
+            }
+            guard.insert(peer_id, frontier_hash);
+        }
+    }
+
+    /// Remove any tracked frontier hash for `peer_id`.
+    pub fn remove(&self, peer_id: &libp2p::PeerId) {
+        if let Ok(mut guard) = self.frontiers.write() {
+            guard.remove(peer_id);
+        }
+    }
+}
+
+/// If `frontiers` holds a valid off-chain frontier header for `peer_id` that is
+/// still known in the store and not yet on the candidate or confirmed chain,
+/// prepend it to `locator` so side-fork pagination resumes from that frontier.
+/// Stale, promoted, or invalid frontier entries are removed automatically.
+pub(crate) fn prepend_peer_frontier_if_valid(
+    frontiers: &PeerSyncFrontiers,
+    peer_id: &libp2p::PeerId,
+    chain_store_handle: &ChainStoreHandle,
+    locator: &mut Vec<BlockHash>,
+) {
+    let Some(frontier_hash) = frontiers.get(peer_id) else {
+        return;
+    };
+    if locator.contains(&frontier_hash) {
+        return;
+    }
+    match chain_store_handle.get_block_metadata(&frontier_hash) {
+        Ok(metadata)
+            if metadata.chain == ChainMembership::None
+                && metadata.status != Status::Pending
+                && metadata.status != Status::Invalid =>
+        {
+            locator.insert(0, frontier_hash);
+        }
+        _ => {
+            frontiers.remove(peer_id);
+        }
+    }
+}
+
+/// Decision for whether to trigger block fetching on an advancing full header batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockFetchThrottle {
+    /// First advancing full batch: resolve fork point and trigger block fetch.
+    FetchWithForkPoint,
+    /// Periodic intermediate batch: trigger block fetch from confirmed tip + 1
+    /// without repeating the fork-point parent walk.
+    FetchWithoutForkPoint,
+    /// Intermediate full batch between fetch intervals: defer until next interval
+    /// or the final short batch.
+    Skip,
+}
+
+/// Per-peer header sync retry, frontier, and stall state, tracked inside ResponseWorker.
 #[derive(Debug, Clone)]
 struct PeerHeaderSyncState {
     candidate_tip_height: u32,
@@ -61,6 +162,9 @@ struct PeerHeaderSyncState {
     last_retry_depth: u32,
     last_retry_at: Instant,
     stalled_full_batches: u32,
+    last_frontier_hash: Option<BlockHash>,
+    last_frontier_height: Option<u32>,
+    full_batches_since_block_fetch: u32,
 }
 
 /// Decision returned by `HeaderSyncRetryTracker` on a retryable header error.
@@ -70,29 +174,55 @@ pub(crate) enum RetryDecision {
     Suppress { attempt: u32 },
 }
 
-/// Tracks per-peer retryable header-sync errors and no-progress full batches
-/// to escalate locator depth and break tight livelock loops.
+/// Tracks per-peer retryable header-sync errors, side-fork pagination frontiers,
+/// and no-progress full batches to escalate locator depth and break tight
+/// livelock loops without wedging multi-page side-fork catch-up.
 #[derive(Debug, Default)]
 pub struct HeaderSyncRetryTracker {
     peers: HashMap<libp2p::PeerId, PeerHeaderSyncState>,
+    frontiers: PeerSyncFrontiers,
 }
 
 impl HeaderSyncRetryTracker {
-    /// Create an empty retry tracker.
+    /// Create an empty retry tracker with its own frontier map.
     pub fn new() -> Self {
+        Self::with_frontiers(PeerSyncFrontiers::new())
+    }
+
+    /// Create a retry tracker backed by a shared `PeerSyncFrontiers` handle.
+    pub fn with_frontiers(frontiers: PeerSyncFrontiers) -> Self {
         Self {
             peers: HashMap::with_capacity(16),
+            frontiers,
         }
     }
 
-    /// Clear retry/stall state for a peer after forward progress.
+    /// Return a clone of the shared per-peer frontier map.
+    pub fn frontiers(&self) -> PeerSyncFrontiers {
+        self.frontiers.clone()
+    }
+
+    /// Clear retry, stall, and frontier state for a peer after forward progress
+    /// or completion of a sync pass.
     pub fn record_progress(&mut self, peer_id: &libp2p::PeerId) {
         self.peers.remove(peer_id);
+        self.frontiers.remove(peer_id);
+    }
+
+    /// Clear only the shared side-fork frontier for `peer_id` (for example when
+    /// a side-fork batch ends with fewer than `max_headers_in_response` headers).
+    pub(crate) fn clear_frontier(&mut self, peer_id: &libp2p::PeerId) {
+        self.frontiers.remove(peer_id);
+        if let Some(state) = self.peers.get_mut(peer_id) {
+            state.last_frontier_hash = None;
+            state.last_frontier_height = None;
+        }
     }
 
     /// Remove state for a disconnected peer.
     pub fn remove_peer(&mut self, peer_id: &libp2p::PeerId) {
         self.peers.remove(peer_id);
+        self.frontiers.remove(peer_id);
     }
 
     /// Evict the stalest entry when at capacity to keep memory bounded.
@@ -106,7 +236,55 @@ impl HeaderSyncRetryTracker {
                 .map(|(peer, state)| (*peer, state.last_retry_at))
         {
             self.peers.remove(&oldest_peer);
+            self.frontiers.remove(&oldest_peer);
         }
+    }
+
+    /// Record an advancing full batch on the candidate chain and return whether
+    /// to trigger an immediate block fetch on this page.
+    pub(crate) fn record_advancing_full_batch(
+        &mut self,
+        peer_id: libp2p::PeerId,
+        now: Instant,
+    ) -> BlockFetchThrottle {
+        self.evict_if_full(&peer_id);
+        self.frontiers.remove(&peer_id);
+
+        if let Some(state) = self.peers.get_mut(&peer_id) {
+            state.consecutive_retries = 0;
+            state.last_retry_depth = 0;
+            state.stalled_full_batches = 0;
+            state.last_frontier_hash = None;
+            state.last_frontier_height = None;
+            state.last_retry_at = now;
+
+            let previous = state.full_batches_since_block_fetch;
+            if previous == 0 {
+                state.full_batches_since_block_fetch = 1;
+                return BlockFetchThrottle::FetchWithForkPoint;
+            }
+            if previous >= FULL_BATCH_BLOCK_FETCH_INTERVAL {
+                state.full_batches_since_block_fetch = 1;
+                return BlockFetchThrottle::FetchWithoutForkPoint;
+            }
+            state.full_batches_since_block_fetch = previous.saturating_add(1);
+            return BlockFetchThrottle::Skip;
+        }
+
+        self.peers.insert(
+            peer_id,
+            PeerHeaderSyncState {
+                candidate_tip_height: 0,
+                consecutive_retries: 0,
+                last_retry_depth: 0,
+                last_retry_at: now,
+                stalled_full_batches: 0,
+                last_frontier_hash: None,
+                last_frontier_height: None,
+                full_batches_since_block_fetch: 1,
+            },
+        );
+        BlockFetchThrottle::FetchWithForkPoint
     }
 
     /// Record a retryable header-sync error for `peer_id` at `tip_height` and
@@ -138,11 +316,15 @@ impl HeaderSyncRetryTracker {
                 state.last_retry_depth >= tip_height && state.consecutive_retries >= 2;
             if state.consecutive_retries > MAX_CONSECUTIVE_HEADER_RETRIES || already_reached_genesis
             {
+                self.frontiers.remove(&peer_id);
                 return RetryDecision::Suppress {
                     attempt: state.consecutive_retries,
                 };
             }
 
+            if state.consecutive_retries >= 2 {
+                self.frontiers.remove(&peer_id);
+            }
             let escalated = state
                 .last_retry_depth
                 .saturating_mul(2)
@@ -165,17 +347,30 @@ impl HeaderSyncRetryTracker {
                 last_retry_depth: depth,
                 last_retry_at: now,
                 stalled_full_batches: 0,
+                last_frontier_hash: None,
+                last_frontier_height: None,
+                full_batches_since_block_fetch: 0,
             },
         );
         RetryDecision::Retry { depth, attempt: 1 }
     }
 
-    /// Record a full batch that made no progress at `tip_height`. Returns
-    /// `true` when immediate pagination should stop to prevent a livelock.
-    pub(crate) fn record_stalled_full_batch(
+    /// Record a full batch that did not advance the candidate tip.
+    ///
+    /// Frontier movement (a strictly higher `frontier_height` than the previous
+    /// batch from this peer, or a brand-new unseen frontier header) counts as
+    /// forward progress: stall and retry counters reset and the new frontier is
+    /// persisted so interrupted side-fork catch-up can resume without wedging.
+    ///
+    /// Returns `true` when repeated full batches fail to advance the frontier
+    /// and immediate pagination should stop.
+    pub(crate) fn record_side_fork_batch(
         &mut self,
         peer_id: libp2p::PeerId,
         tip_height: u32,
+        frontier_hash: BlockHash,
+        frontier_height: Option<u32>,
+        last_header_already_known: bool,
         now: Instant,
     ) -> bool {
         self.evict_if_full(&peer_id);
@@ -183,11 +378,33 @@ impl HeaderSyncRetryTracker {
         if let Some(state) = self.peers.get_mut(&peer_id)
             && state.candidate_tip_height == tip_height
         {
-            state.stalled_full_batches = state.stalled_full_batches.saturating_add(1);
+            let height_advanced = match (state.last_frontier_height, frontier_height) {
+                (Some(previous), Some(current)) => current > previous,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let frontier_advanced = height_advanced || !last_header_already_known;
             state.last_retry_at = now;
-            return state.stalled_full_batches >= MAX_STALLED_FULL_BATCHES;
+
+            if frontier_advanced {
+                state.stalled_full_batches = 0;
+                state.consecutive_retries = 0;
+                state.last_frontier_hash = Some(frontier_hash);
+                state.last_frontier_height = frontier_height;
+                self.frontiers.set(peer_id, frontier_hash);
+                return false;
+            }
+
+            state.stalled_full_batches = state.stalled_full_batches.saturating_add(1);
+            if state.stalled_full_batches >= MAX_STALLED_FULL_BATCHES {
+                self.frontiers.remove(&peer_id);
+                return true;
+            }
+            self.frontiers.set(peer_id, frontier_hash);
+            return false;
         }
 
+        let initial_stalls = u32::from(last_header_already_known);
         self.peers.insert(
             peer_id,
             PeerHeaderSyncState {
@@ -195,9 +412,13 @@ impl HeaderSyncRetryTracker {
                 consecutive_retries: 0,
                 last_retry_depth: 0,
                 last_retry_at: now,
-                stalled_full_batches: 1,
+                stalled_full_batches: initial_stalls,
+                last_frontier_hash: Some(frontier_hash),
+                last_frontier_height: frontier_height,
+                full_batches_since_block_fetch: 0,
             },
         );
+        self.frontiers.set(peer_id, frontier_hash);
         false
     }
 }
@@ -363,7 +584,7 @@ pub async fn handle_share_headers<C: Send + Sync>(
     share_validator: &(dyn ShareValidator + Send + Sync),
     retry_tracker: &mut HeaderSyncRetryTracker,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    handle_share_headers_with_limit(
+    handle_share_headers_inner(
         peer_id,
         header_batch,
         chain_store_handle,
@@ -377,10 +598,35 @@ pub async fn handle_share_headers<C: Send + Sync>(
 }
 
 /// Process a received `ShareHeaderBatch` using an explicit `max_headers_in_response`
-/// pagination threshold. Production callers use `MAX_HEADERS_IN_RESPONSE`; tests
-/// pass smaller thresholds to exercise multi-batch DAG sync across boundaries.
+/// pagination threshold. Exposed only under `test` / `test-utils` so integration
+/// tests can exercise multi-batch DAG sync across small pagination boundaries.
+#[cfg(any(test, feature = "test-utils"))]
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_share_headers_with_limit<C: Send + Sync>(
+    peer_id: libp2p::PeerId,
+    header_batch: ShareHeaderBatch,
+    chain_store_handle: ChainStoreHandle,
+    swarm_tx: mpsc::Sender<SwarmSend<C>>,
+    block_fetcher_handle: BlockFetcherHandle,
+    share_validator: &(dyn ShareValidator + Send + Sync),
+    retry_tracker: &mut HeaderSyncRetryTracker,
+    max_headers_in_response: usize,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    handle_share_headers_inner(
+        peer_id,
+        header_batch,
+        chain_store_handle,
+        swarm_tx,
+        block_fetcher_handle,
+        share_validator,
+        retry_tracker,
+        max_headers_in_response,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_share_headers_inner<C: Send + Sync>(
     peer_id: libp2p::PeerId,
     header_batch: ShareHeaderBatch,
     chain_store_handle: ChainStoreHandle,
@@ -437,12 +683,33 @@ pub async fn handle_share_headers_with_limit<C: Send + Sync>(
                         debug!(
                             "Retryable header sync error from peer {peer_id} at candidate height {tip_height}, sending getheaders with depth {depth}: {sync_error}"
                         );
+                        if retry_tracker.frontiers.get(&peer_id).is_some() {
+                            let mut locator = chain_store_handle.build_locator(depth)?;
+                            prepend_peer_frontier_if_valid(
+                                &retry_tracker.frontiers,
+                                &peer_id,
+                                &chain_store_handle,
+                                &mut locator,
+                            );
+                            let request = Message::GetShareHeaders(locator, BlockHash::all_zeros());
+                            if let Err(send_error) =
+                                swarm_tx.send(SwarmSend::Request(peer_id, request)).await
+                            {
+                                error!("Failed to send getheaders request: {}", send_error);
+                                return Err(format!(
+                                    "Failed to send getheaders request: {send_error}"
+                                )
+                                .into());
+                            }
+                        } else {
+                            send_getheaders(peer_id, chain_store_handle, swarm_tx, depth).await?;
+                        }
                     } else {
                         warn!(
                             "Repeated retryable header sync error (attempt {attempt}) from peer {peer_id} at candidate height {tip_height}, escalating getheaders depth to {depth}: {sync_error}"
                         );
+                        send_getheaders(peer_id, chain_store_handle, swarm_tx, depth).await?;
                     }
-                    send_getheaders(peer_id, chain_store_handle, swarm_tx, depth).await?;
                 }
                 RetryDecision::Suppress { attempt } => {
                     warn!(
@@ -488,10 +755,6 @@ pub async fn handle_share_headers_with_limit<C: Send + Sync>(
         {
             candidate_tip_advanced = true;
         }
-    }
-
-    if candidate_tip_advanced {
-        retry_tracker.record_progress(&peer_id);
     }
 
     let first_blockhash = share_headers[0].block_hash();
@@ -794,6 +1057,11 @@ async fn trigger_or_request<C: Send + Sync>(
     };
 
     if share_headers.len() < max_headers_in_response {
+        if candidate_tip_advanced {
+            retry_tracker.record_progress(&peer_id);
+        } else {
+            retry_tracker.clear_frontier(&peer_id);
+        }
         let fork_height = resolve_fork_height();
         return trigger_block_fetch(
             peer_id,
@@ -804,24 +1072,43 @@ async fn trigger_or_request<C: Send + Sync>(
         .await;
     }
 
-    if candidate_tip_advanced {
-        let fork_height = resolve_fork_height();
-        trigger_block_fetch(
-            peer_id,
-            chain_store_handle,
-            block_fetcher_handle,
-            fork_height,
-        )
-        .await?;
-    } else if last_header_already_known {
+    let side_fork_frontier = if candidate_tip_advanced {
+        match retry_tracker.record_advancing_full_batch(peer_id, Instant::now()) {
+            BlockFetchThrottle::FetchWithForkPoint => {
+                let fork_height = resolve_fork_height();
+                trigger_block_fetch(
+                    peer_id,
+                    chain_store_handle,
+                    block_fetcher_handle,
+                    fork_height,
+                )
+                .await?;
+            }
+            BlockFetchThrottle::FetchWithoutForkPoint => {
+                trigger_block_fetch(peer_id, chain_store_handle, block_fetcher_handle, None)
+                    .await?;
+            }
+            BlockFetchThrottle::Skip => {}
+        }
+        None
+    } else {
+        let (frontier_hash, frontier_height) =
+            best_batch_frontier(share_headers, chain_store_handle);
         let tip_height = chain_store_handle
             .get_candidate_tip_height()
             .ok()
             .flatten()
             .unwrap_or(0);
-        if retry_tracker.record_stalled_full_batch(peer_id, tip_height, Instant::now()) {
+        if retry_tracker.record_side_fork_batch(
+            peer_id,
+            tip_height,
+            frontier_hash,
+            frontier_height,
+            last_header_already_known,
+            Instant::now(),
+        ) {
             warn!(
-                "Stopping header sync pagination for peer {peer_id} at candidate height {tip_height}: repeated full batches made no progress"
+                "Stopping header sync pagination for peer {peer_id} at candidate height {tip_height}: repeated full batches did not advance frontier"
             );
             let fork_height = resolve_fork_height();
             return trigger_block_fetch(
@@ -832,12 +1119,13 @@ async fn trigger_or_request<C: Send + Sync>(
             )
             .await;
         }
-    }
+        Some(frontier_hash)
+    };
 
     request_next_headers(
         peer_id,
-        share_headers,
-        candidate_tip_advanced,
+        share_headers.len(),
+        side_fork_frontier,
         chain_store_handle,
         swarm_tx,
     )
@@ -894,24 +1182,23 @@ async fn trigger_block_fetch(
 /// exponential ladder back to genesis as a fallback.
 async fn request_next_headers<C: Send + Sync>(
     peer_id: libp2p::PeerId,
-    share_headers: &[ShareHeader],
-    candidate_tip_advanced: bool,
+    batch_size: usize,
+    side_fork_frontier: Option<BlockHash>,
     chain_store_handle: &ChainStoreHandle,
     swarm_tx: &mpsc::Sender<SwarmSend<C>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let stop_block_hash = BlockHash::all_zeros();
     let mut locator = chain_store_handle.build_locator(0)?;
-    if !candidate_tip_advanced {
-        let frontier_hash = best_batch_frontier_hash(share_headers, chain_store_handle);
-        if !locator.contains(&frontier_hash) {
-            locator.insert(0, frontier_hash);
-        }
+    if let Some(frontier_hash) = side_fork_frontier
+        && !locator.contains(&frontier_hash)
+    {
+        locator.insert(0, frontier_hash);
     }
     debug!(
         "Requesting more share headers, locator_len={}, head={:?}, batch_size={}",
         locator.len(),
         locator.first(),
-        share_headers.len(),
+        batch_size,
     );
     let getheaders_request = Message::GetShareHeaders(locator, stop_block_hash);
     if let Err(send_error) = swarm_tx
@@ -924,12 +1211,13 @@ async fn request_next_headers<C: Send + Sync>(
     Ok(())
 }
 
-/// Pick the highest-height, highest-work header in `share_headers` to serve
-/// as a side-fork pagination frontier when the candidate tip has not moved.
-fn best_batch_frontier_hash(
+/// Pick the highest-height, highest-work header in `share_headers` along with
+/// its expected height to serve as a side-fork pagination frontier when the
+/// candidate tip has not moved.
+fn best_batch_frontier(
     share_headers: &[ShareHeader],
     chain_store_handle: &ChainStoreHandle,
-) -> BlockHash {
+) -> (BlockHash, Option<u32>) {
     let mut best_hash = share_headers.last().unwrap().block_hash();
     let mut best_key: Option<(u32, Work)> = None;
     for header in share_headers.iter().rev() {
@@ -941,7 +1229,7 @@ fn best_batch_frontier_hash(
             match best_key {
                 Some((best_height, best_work)) => {
                     if height < best_height {
-                        return best_hash;
+                        return (best_hash, Some(best_height));
                     }
                     if candidate_key > (best_height, best_work) {
                         best_key = Some(candidate_key);
@@ -955,7 +1243,7 @@ fn best_batch_frontier_hash(
             }
         }
     }
-    best_hash
+    (best_hash, best_key.map(|(height, _)| height))
 }
 
 #[cfg(test)]

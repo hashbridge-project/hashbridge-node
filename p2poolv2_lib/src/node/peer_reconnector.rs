@@ -11,7 +11,9 @@
 //! connections are below `target_outbound_peers`, and evicted after
 //! `MAX_DYNAMIC_DIAL_FAILURES` consecutive failures.
 
-use crate::node::pex::{extract_endpoint_from_multiaddr, extract_peer_id_from_multiaddr};
+use crate::node::pex::{
+    IpScope, classify_ip, extract_endpoint_from_multiaddr, extract_peer_id_from_multiaddr,
+};
 use libp2p::swarm::DialError;
 use libp2p::{Multiaddr, PeerId};
 use std::collections::HashSet;
@@ -38,6 +40,44 @@ const DEFAULT_MAX_KNOWN_PEERS: usize = 256;
 /// Consecutive dial failures after which a dynamic peer is evicted from the
 /// peer table to make room for fresh peers.
 pub const MAX_DYNAMIC_DIAL_FAILURES: u32 = 6;
+
+/// Maximum dynamic peers allowed from a single public subnet (IPv4 /16 or
+/// IPv6 /32) to prevent a single hosting prefix from eclipsing the peer table.
+/// Loopback and private addresses are exempt so local multi-node tests and LAN
+/// deployments are unaffected.
+pub const MAX_DYNAMIC_PEERS_PER_SUBNET: usize = 4;
+
+/// Public subnet bucket used to cap dynamic peers from the same IPv4 /16 or
+/// IPv6 /32 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicSubnetBucket {
+    Ipv4Slash16(u8, u8),
+    Ipv6Slash32(u16, u16),
+}
+
+/// Extract the public subnet bucket for `address`, or `None` for loopback,
+/// private, or non-IP multiaddrs (which are not subject to the public cap).
+fn public_subnet_bucket(address: &Multiaddr) -> Option<PublicSubnetBucket> {
+    let (ip, _) = extract_endpoint_from_multiaddr(address)?;
+    if classify_ip(ip) != IpScope::Public {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(ipv4) => {
+            let octets = ipv4.octets();
+            Some(PublicSubnetBucket::Ipv4Slash16(octets[0], octets[1]))
+        }
+        IpAddr::V6(ipv6) => {
+            if let Some(mapped_v4) = ipv6.to_ipv4_mapped() {
+                let octets = mapped_v4.octets();
+                Some(PublicSubnetBucket::Ipv4Slash16(octets[0], octets[1]))
+            } else {
+                let segments = ipv6.segments();
+                Some(PublicSubnetBucket::Ipv6Slash32(segments[0], segments[1]))
+            }
+        }
+    }
+}
 
 /// Backoff state for a single dial address.
 struct PeerBackoff {
@@ -247,6 +287,35 @@ impl PeerReconnector {
             return false;
         }
 
+        if let Some(bucket) = public_subnet_bucket(&address) {
+            let same_subnet_count = self
+                .dynamic_peers
+                .iter()
+                .filter(|entry| public_subnet_bucket(&entry.backoff.address) == Some(bucket))
+                .count();
+            if same_subnet_count >= MAX_DYNAMIC_PEERS_PER_SUBNET {
+                if !mark_reachable {
+                    return false;
+                }
+                let replaceable = self
+                    .dynamic_peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        !entry.reachable
+                            && public_subnet_bucket(&entry.backoff.address) == Some(bucket)
+                    })
+                    .max_by_key(|(_, entry)| entry.consecutive_failures)
+                    .map(|(index, _)| index);
+                match replaceable {
+                    Some(index) => {
+                        self.dynamic_peers.swap_remove(index);
+                    }
+                    None => return false,
+                }
+            }
+        }
+
         if self.dynamic_peers.len() >= self.max_known_peers {
             let eviction_index = self.select_eviction_index(mark_reachable);
             match eviction_index {
@@ -325,6 +394,11 @@ impl PeerReconnector {
     }
 
     /// Return whether reachable dynamic peer state changed since the last save,
+    /// Returns true when reachable dynamic peers have changed since the last save.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// clearing the dirty flag.
     pub fn take_dirty(&mut self) -> bool {
         let was_dirty = self.dirty;
@@ -744,15 +818,20 @@ mod tests {
         assert_eq!(reconnector.dynamic_peer_count(), 1);
 
         // Static peer survives MAX_DYNAMIC_DIAL_FAILURES failures.
-        for _ in 0..MAX_DYNAMIC_DIAL_FAILURES {
-            reconnector.record_dial_failure(&static_addr);
-        }
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
         assert!(reconnector.has_peers());
 
         // Dynamic peer is evicted on its 6th consecutive failure.
-        for _ in 0..(MAX_DYNAMIC_DIAL_FAILURES - 1) {
-            reconnector.record_dial_failure(&dynamic_addr);
-        }
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
         assert_eq!(reconnector.dynamic_peer_count(), 1);
 
         reconnector.record_dial_failure(&dynamic_addr);
@@ -762,9 +841,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn dynamic_peer_table_bounded_and_protects_reachable_peers() {
         let mut reconnector = PeerReconnector::with_limits(&[], 8, 2);
-        let reachable_a: Multiaddr = "/ip4/203.0.113.1/tcp/6884".parse().unwrap();
-        let reachable_b: Multiaddr = "/ip4/203.0.113.2/tcp/6884".parse().unwrap();
-        let unproven_c: Multiaddr = "/ip4/203.0.113.3/tcp/6884".parse().unwrap();
+        let reachable_a: Multiaddr = "/ip4/1.1.1.1/tcp/6884".parse().unwrap();
+        let reachable_b: Multiaddr = "/ip4/1.1.1.2/tcp/6884".parse().unwrap();
+        let unproven_c: Multiaddr = "/ip4/8.8.4.3/tcp/6884".parse().unwrap();
 
         assert!(reconnector.add_dynamic_peer(reachable_a.clone(), true));
         assert!(reconnector.add_dynamic_peer(reachable_b.clone(), true));
@@ -779,9 +858,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dynamic_peer_table_enforces_public_subnet_cap_without_capping_loopback() {
+        let mut reconnector = PeerReconnector::with_limits(&[], 8, 32);
+
+        // First 4 public peers in the same /16 are admitted; the 5th is rejected.
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.1.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.2.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.3.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.4.1/tcp/6884".parse().unwrap(), false));
+        assert!(!reconnector.add_dynamic_peer("/ip4/1.1.5.1/tcp/6884".parse().unwrap(), false));
+
+        // A peer in a different public /16 is still admitted.
+        assert!(reconnector.add_dynamic_peer("/ip4/8.8.1.1/tcp/6884".parse().unwrap(), false));
+
+        // Loopback addresses are exempt so local multi-node tests can exceed 4 peers.
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7001".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7002".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7003".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7004".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7005".parse().unwrap(), false));
+        assert_eq!(reconnector.dynamic_peer_count(), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dynamic_peer_success_marks_reachable_and_dirty() {
         let mut reconnector = PeerReconnector::with_limits(&[], 8, 8);
-        let dynamic_addr: Multiaddr = "/ip4/203.0.113.10/tcp/6884".parse().unwrap();
+        let dynamic_addr: Multiaddr = "/ip4/1.1.1.10/tcp/6884".parse().unwrap();
         assert!(reconnector.add_dynamic_peer(dynamic_addr.clone(), false));
         assert!(reconnector.reachable_dynamic_addresses().is_empty());
         assert!(!reconnector.take_dirty());

@@ -112,6 +112,32 @@ impl Store {
             current = share_header.prev_share_blockhash;
         }
     }
+
+    /// Walk backwards from `blockhash` following parent links until finding the
+    /// first ancestor where `is_on_chain` returns true, visiting at most
+    /// `max_steps` parent hops.
+    ///
+    /// Returns `Ok(Some(ancestor))` when an ancestor on the target chain is
+    /// found within `max_steps`, or `Ok(None)` if the chain terminates without
+    /// reaching it or the step budget is exhausted.
+    pub fn find_ancestor_on_chain(
+        &self,
+        blockhash: &BlockHash,
+        max_steps: usize,
+        is_on_chain: impl Fn(&BlockHash) -> bool,
+    ) -> Result<Option<BlockHash>, StoreError> {
+        let mut current = *blockhash;
+        for _ in 0..=max_steps {
+            if is_on_chain(&current) {
+                return Ok(Some(current));
+            }
+            let Some(share_header) = self.get_share_header(&current)? else {
+                return Ok(None);
+            };
+            current = share_header.prev_share_blockhash;
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -120,7 +146,7 @@ mod tests {
     use crate::test_utils::TestShareBlockBuilder;
     use tempfile::tempdir;
 
-    // ── get_branch_to_chain tests ─────────────────────────────────────────
+    // -- get_branch_to_chain tests --
 
     #[test]
     fn test_get_branch_to_chain_returns_single_entry_when_already_candidate() {

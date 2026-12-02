@@ -870,3 +870,24 @@ impl TestShareHeaderBuilder {
         }
     }
 }
+
+/// Store `count` valid off-chain sibling blocks descending from `parent`
+/// starting at `nonce_start`, returning their blockhashes.
+#[cfg(test)]
+pub fn populate_store_siblings(
+    store: &Store,
+    parent: BlockHash,
+    count: u32,
+    nonce_start: u32,
+) -> Vec<BlockHash> {
+    let mut hashes = Vec::with_capacity(count as usize);
+    for offset in 0..count {
+        let sibling = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent.to_string())
+            .nonce(nonce_start + offset)
+            .build();
+        store.store_with_valid_metadata(&sibling);
+        hashes.push(sibling.block_hash());
+    }
+    hashes
+}

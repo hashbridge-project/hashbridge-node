@@ -1123,8 +1123,8 @@ mod tests {
     #[test]
     fn test_message_peer_addresses_roundtrip() {
         let addresses = vec![
-            "/ip4/203.0.113.10/tcp/6884".to_string(),
-            "/ip6/2001:db8::1/tcp/6884".to_string(),
+            "/ip4/1.1.1.10/tcp/6884".to_string(),
+            "/ip6/2606:4700:4700::1111/tcp/6884".to_string(),
         ];
         let message = Message::PeerAddresses(addresses.clone());
         let mut encoded = Vec::new();

@@ -15,7 +15,9 @@ use crate::node::SwarmSend;
 use crate::node::messages::Message;
 use crate::node::p2p_message_handlers::handle_response;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
-use crate::node::p2p_message_handlers::receivers::share_headers::HeaderSyncRetryTracker;
+use crate::node::p2p_message_handlers::receivers::share_headers::{
+    HeaderSyncRetryTracker, PeerSyncFrontiers,
+};
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
 use crate::node::validation_worker::ValidationSender;
 #[cfg(test)]
@@ -86,6 +88,7 @@ impl ResponseWorker {
         validation_tx: ValidationSender,
         block_receiver_handle: BlockReceiverHandle,
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
+        peer_sync_frontiers: PeerSyncFrontiers,
     ) -> Self {
         Self {
             receiver,
@@ -95,7 +98,7 @@ impl ResponseWorker {
             validation_tx,
             block_receiver_handle,
             share_validator,
-            header_sync_retry_tracker: HeaderSyncRetryTracker::new(),
+            header_sync_retry_tracker: HeaderSyncRetryTracker::with_frontiers(peer_sync_frontiers),
         }
     }
 
