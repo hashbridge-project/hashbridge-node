@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.20
-FROM alpine:latest AS base
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS base
 
 FROM base AS builder
 

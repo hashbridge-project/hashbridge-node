@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to dry-run (e.g. v0.2.0-rc1)"
+        description: "Release tag to dry-run (defaults to v<workspace_version>-rc1)"
         required: false
         type: string
 
@@ -20,26 +20,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
       is_tag_push: ${{ steps.check.outputs.is_tag_push }}
     steps:
-      - name: Validate tag format
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate tag against Cargo.toml workspace version
         id: check
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          CARGO_VERSION="$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          [ -n "$CARGO_VERSION" ] || { echo "Failed to parse [workspace.package] version from Cargo.toml" >&2; exit 1; }
+
+          if [[ "${EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             IS_TAG_PUSH="true"
+            if [[ "$TAG" != "v${CARGO_VERSION}" && "$TAG" != "v${CARGO_VERSION}-rc"* ]]; then
+              echo "Tag '${TAG}' does not match Cargo.toml workspace version '${CARGO_VERSION}' (expected v${CARGO_VERSION} or v${CARGO_VERSION}-rc*)" >&2
+              exit 1
+            fi
           else
-            TAG="${INPUT_TAG:-v0.2.0-rc1}"
+            TAG="${INPUT_TAG:-v${CARGO_VERSION}-rc1}"
             IS_TAG_PUSH="false"
-          fi
-
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Invalid release tag format: ${TAG}" >&2
-            exit 1
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "Invalid release tag format: ${TAG}" >&2
+              exit 1
+            fi
           fi
 
           if [[ "$TAG" == *-* ]]; then
@@ -48,25 +58,35 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
-          echo "Validated tag=${TAG} (prerelease=${IS_PRERELEASE}, tag_push=${IS_TAG_PUSH})"
+          echo "Validated tag=${TAG} workspace_version=${CARGO_VERSION} (prerelease=${IS_PRERELEASE}, tag_push=${IS_TAG_PUSH})"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "is_tag_push=${IS_TAG_PUSH}" >> "$GITHUB_OUTPUT"
 
-  build-x86_64:
-    name: Build Linux tarball (x86_64-unknown-linux-gnu)
+  build-tarballs:
+    name: Build Linux tarball (${{ matrix.target }})
     needs: verify-tag
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install native build dependencies
+      - name: Install native build dependencies (Debian Trixie glibc 2.41 baseline)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             build-essential \
             clang \
             cmake \
+            git \
             libbz2-dev \
             liblz4-dev \
             libsnappy-dev \
@@ -75,84 +95,40 @@ jobs:
             libzstd-dev \
             pkg-config \
             zlib1g-dev
+          rm -rf /var/lib/apt/lists/*
 
-      - name: Install Rust 1.99.0 toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-x86_64-unknown-linux-gnu
+          key: release-trixie-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --locked -p p2poolv2_node --bin p2poolv2 --bin p2poolv2_cli
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p p2poolv2_node --bin p2poolv2 --bin p2poolv2_cli
 
       - name: Package release tarball
         env:
           TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          PKG="hashbridge-node-${TAG}-x86_64-unknown-linux-gnu"
+          PKG="hashbridge-node-${TAG}-${TARGET}"
           STAGE="${RUNNER_TEMP}/${PKG}"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
-          install -m 0755 target/release/p2poolv2 "${STAGE}/p2poolv2"
-          install -m 0755 target/release/p2poolv2_cli "${STAGE}/p2poolv2_cli"
+          install -m 0755 "target/${TARGET}/release/p2poolv2" "${STAGE}/p2poolv2"
+          install -m 0755 "target/${TARGET}/release/p2poolv2_cli" "${STAGE}/p2poolv2_cli"
           install -m 0644 LICENSE-APACHE LICENSE-MIT README.adoc config.sample.toml config-docker.sample.toml "${STAGE}/"
           mkdir -p dist
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             -C "${RUNNER_TEMP}" -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -lh "dist/${PKG}.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: tarball-x86_64-unknown-linux-gnu
-          path: dist/*.tar.gz
-
-  build-aarch64:
-    name: Build Linux tarball (aarch64-unknown-linux-gnu)
-    needs: verify-tag
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Build arm64 binaries inside digest-pinned Trixie image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/p2poolv2/Dockerfile
-          platforms: linux/arm64
-          load: true
-          tags: hashbridge-node:release-arm64
-          cache-from: type=gha,scope=node-release-arm64
-          cache-to: type=gha,scope=node-release-arm64,mode=max
-
-      - name: Extract binaries and package release tarball
-        env:
-          TAG: ${{ needs.verify-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-          PKG="hashbridge-node-${TAG}-aarch64-unknown-linux-gnu"
-          STAGE="${RUNNER_TEMP}/${PKG}"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE"
-          CID="$(docker create hashbridge-node:release-arm64)"
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-          docker cp "${CID}:/usr/local/bin/p2poolv2" "${STAGE}/p2poolv2"
-          docker cp "${CID}:/usr/local/bin/p2poolv2_cli" "${STAGE}/p2poolv2_cli"
-          chmod 0755 "${STAGE}/p2poolv2" "${STAGE}/p2poolv2_cli"
-          install -m 0644 LICENSE-APACHE LICENSE-MIT README.adoc config.sample.toml config-docker.sample.toml "${STAGE}/"
-          mkdir -p dist
-          tar --sort=name --owner=0 --group=0 --numeric-owner \
-            -C "${RUNNER_TEMP}" -czf "dist/${PKG}.tar.gz" "${PKG}"
-          ls -lh "dist/${PKG}.tar.gz"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tarball-aarch64-unknown-linux-gnu
+          name: tarball-${{ matrix.target }}
           path: dist/*.tar.gz
 
   sbom:
@@ -160,10 +136,10 @@ jobs:
     needs: verify-tag
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Generate CycloneDX JSON SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: .
           format: cyclonedx-json
@@ -171,37 +147,40 @@ jobs:
           upload-artifact: false
 
       - name: Generate SPDX JSON SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: .
           format: spdx-json
           output-file: dist/hashbridge-node-${{ needs.verify-tag.outputs.tag }}.spdx.json
           upload-artifact: false
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-artifacts
           path: dist/*.json
 
   container:
-    name: Build multi-arch container image
+    name: Build and push multi-arch container image
     needs: verify-tag
+    if: vars.ENABLE_GHCR == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
+    env:
+      REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/hashbridge-node
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/hashbridge-node
           tags: |
             type=raw,value=${{ needs.verify-tag.outputs.tag }}
             type=sha,prefix=sha-
@@ -210,61 +189,70 @@ jobs:
             org.opencontainers.image.description=HashBridge federation sharechain node (P2Poolv2 fork with Hub IPC v3 and per-share payee lists)
             org.opencontainers.image.licenses=MIT OR Apache-2.0
 
-      - name: Log in to GHCR
-        if: vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true'
-        uses: docker/login-action@v3
+      - name: Log in to container registry
+        if: needs.verify-tag.outputs.is_tag_push == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ vars.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
 
-      - name: Build (and optionally push) multi-arch image
+      - name: Build (and push on tag) multi-arch image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/p2poolv2/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true' }}
+          push: ${{ needs.verify-tag.outputs.is_tag_push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          provenance: ${{ vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true' }}
-          sbom: ${{ vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true' }}
+          provenance: ${{ needs.verify-tag.outputs.is_tag_push == 'true' }}
+          sbom: ${{ needs.verify-tag.outputs.is_tag_push == 'true' }}
           cache-from: type=gha,scope=node-container
           cache-to: type=gha,scope=node-container,mode=max
 
       - name: Install cosign
-        if: vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true'
-        uses: sigstore/cosign-installer@v3
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
-      - name: Sign container image digest with keyless cosign
+      - name: Sign container image digest (key-based or GitHub OIDC keyless)
         id: sign
-        if: vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true'
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
         env:
           IMAGE_NAME: ${{ fromJson(steps.meta.outputs.json).tags[0] }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
           set -euo pipefail
           IMAGE_REPO="${IMAGE_NAME%:*}"
-          cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          if [ -n "${COSIGN_PRIVATE_KEY}" ]; then
+            cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          else
+            cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          fi
           echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
 
-      - name: Attest container build provenance
-        if: vars.ENABLE_GHCR == 'true' && needs.verify-tag.outputs.is_tag_push == 'true'
-        uses: actions/attest-build-provenance@v2
+      - name: Attest container build provenance (GitHub OIDC)
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && github.server_url == 'https://github.com'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ${{ steps.sign.outputs.image_repo }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
   publish-release:
-    name: Assemble SHA256SUMS and publish release
-    needs: [verify-tag, build-x86_64, build-aarch64, sbom, container]
+    name: Assemble SHA256SUMS, sign, and publish release
+    needs: [verify-tag, build-tarballs, sbom, container]
+    if: always() && needs.verify-tag.result == 'success' && needs.build-tarballs.result == 'success' && needs.sbom.result == 'success' && (needs.container.result == 'success' || needs.container.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -276,14 +264,44 @@ jobs:
           LC_ALL=C sha256sum hashbridge-node-*.tar.gz hashbridge-node-*.json > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - name: Install cosign
+        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign SHA256SUMS with cosign (key-based or GitHub OIDC keyless)
+        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${COSIGN_PRIVATE_KEY}" ]; then
+            cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
+              --output-signature dist/SHA256SUMS.sig \
+              dist/SHA256SUMS
+          else
+            cosign sign-blob --yes \
+              --output-signature dist/SHA256SUMS.sig \
+              --output-certificate dist/SHA256SUMS.pem \
+              dist/SHA256SUMS
+          fi
+
+      - name: Attest SHA256SUMS and tarballs build provenance (GitHub OIDC)
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && github.server_url == 'https://github.com'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/SHA256SUMS
+            dist/*.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundle-${{ needs.verify-tag.outputs.tag }}
           path: dist/*
 
       - name: Publish Release
         if: needs.verify-tag.outputs.is_tag_push == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.verify-tag.outputs.tag }}
           name: HashBridge Node ${{ needs.verify-tag.outputs.tag }}
