@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: ASCII, Format, and Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check ASCII-only compliance
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          always_check = [
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml",
+              ".devcontainer/Dockerfile",
+              "docker/p2poolv2/Dockerfile",
+              "docker/dev.Dockerfile",
+              "docker/bitcoind/Dockerfile",
+              "docker/docker-compose.metrics.yml",
+          ]
+          targets = set(always_check)
+
+          event = os.environ.get("EVENT_NAME", "")
+          base = ""
+          if event == "pull_request":
+              base = os.environ.get("PR_BASE", "")
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE", "")
+              if before and set(before) != {"0"}:
+                  base = before
+
+          if base:
+              changed = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--diff-filter=AM", f"{base}..HEAD"],
+                  text=True,
+              ).splitlines()
+              for path in changed:
+                  if (
+                      path.endswith((".rs", ".toml", ".yml", ".yaml"))
+                      or path.endswith("Dockerfile")
+                  ):
+                      targets.add(path)
+
+          failures = []
+          for rel in sorted(targets):
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              data = p.read_bytes()
+              bad = [i for i, b in enumerate(data) if b > 0x7F]
+              if bad:
+                  failures.append(f"{rel}: {len(bad)} non-ASCII byte(s) (first offset {bad[0]})")
+
+          if failures:
+              print("ASCII-only check failed:", file=sys.stderr)
+              for item in failures:
+                  print(f"  {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"ASCII-only check passed ({len(targets)} file(s) checked).")
+          PY
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            libbz2-dev \
+            liblz4-dev \
+            libsnappy-dev \
+            libssl-dev \
+            libzmq3-dev \
+            libzstd-dev \
+            pkg-config \
+            zlib1g-dev
+
+      - name: Install Rust 1.99.0 toolchain
+        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Nextest (workspace + sim)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            libbz2-dev \
+            liblz4-dev \
+            libsnappy-dev \
+            libssl-dev \
+            libzmq3-dev \
+            libzstd-dev \
+            pkg-config \
+            zlib1g-dev
+
+      - name: Install Rust 1.99.0 toolchain
+        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace tests
+        run: cargo nextest run --workspace
+
+      - name: Run sim-feature tests
+        run: cargo nextest run -p p2poolv2_lib --features sim
