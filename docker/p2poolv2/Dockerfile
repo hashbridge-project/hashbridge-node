@@ -75,7 +75,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /p2poolv2
-VOLUME /p2poolv2
 
 # api, p2p. The hub link ([hub_ipc] listen) is left unexposed on purpose:
 # hubs reach it on the host or a private network only.
@@ -83,8 +82,8 @@ EXPOSE 46884 \
     6884
 
 # Set sane container defaults
-ENV RUST_BACKTRACE=full \
-    RUST_LOG=debug \
+ENV RUST_BACKTRACE=1 \
+    RUST_LOG=info \
     P2POOL_LOGGING__CONSOLE=1 \
     P2POOL_CONFIG=/etc/p2poolv2/config.toml
 
@@ -96,7 +95,14 @@ LABEL org.opencontainers.image.source=https://github.com/p2poolv2/p2poolv2
 LABEL org.opencontainers.image.description="P2Poolv2 is a peer-to-peer Bitcoin mining pool where miners coordinate directly and verify their rewards without centralized operators."
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-# TODO: add non-root user
+RUN groupadd -r -g 10001 p2poolv2 \
+    && useradd -r -u 10001 -g p2poolv2 -s /usr/sbin/nologin -d /p2poolv2 p2poolv2 \
+    && chown -R p2poolv2:p2poolv2 /p2poolv2 \
+    && chmod 0644 /etc/p2poolv2/config.toml
+
+VOLUME /p2poolv2
+
+USER p2poolv2
 
 HEALTHCHECK --interval=5s --timeout=1s --start-period=1s --retries=3 \
     CMD ["curl", "-sf", "http://127.0.0.1:46884/health"]

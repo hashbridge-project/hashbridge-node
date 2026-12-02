@@ -39,6 +39,7 @@ struct JsonRpcError {
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct BitcoinRpcConfig {
     pub url: String,
