@@ -21,6 +21,7 @@ use crate::node::p2p_message_handlers::receivers::block_receiver::{
 };
 use crate::node::p2p_message_handlers::senders::build_getheaders_message;
 use crate::node::p2p_message_handlers::senders::send_share_block_broadcast;
+use crate::node::pex::resolve_dns_seeds;
 use crate::node::request_response_handler::block_fetcher::{
     BlockFetcher, create_block_fetcher_channel,
 };
@@ -456,6 +457,35 @@ impl NodeActor {
             .id();
         worker_names.insert(emission_worker_id, "Emission worker");
 
+        if !node.dns_seeds.is_empty() {
+            let dns_seeds = node.dns_seeds.clone();
+            let max_known_peers = node.max_known_peers;
+            let swarm_tx_for_seeds = node.swarm_tx.clone();
+            let dns_seed_worker_id = workers
+                .spawn(async move {
+                    const DNS_SEED_REFRESH_INTERVAL_SECS: u64 = 900;
+                    let mut refresh_interval = tokio::time::interval(
+                        std::time::Duration::from_secs(DNS_SEED_REFRESH_INTERVAL_SECS),
+                    );
+                    refresh_interval
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        refresh_interval.tick().await;
+                        let discovered = resolve_dns_seeds(&dns_seeds, max_known_peers).await;
+                        if !discovered.is_empty()
+                            && swarm_tx_for_seeds
+                                .send(SwarmSend::DiscoveredSeedAddresses(discovered))
+                                .await
+                                .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                })
+                .id();
+            worker_names.insert(dns_seed_worker_id, "DNS seed resolver");
+        }
+
         let (stopping_tx, stopping_rx) = oneshot::channel();
         Ok((
             Self {
@@ -485,6 +515,12 @@ impl NodeActor {
         sync_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sync_retry_interval.tick().await;
         self.last_retry_confirmed_tip = self.chain_store_handle.get_chain_tip().ok();
+
+        let mut pex_interval = tokio::time::interval(std::time::Duration::from_secs(
+            crate::node::PEX_TICK_INTERVAL_SECS,
+        ));
+        pex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        pex_interval.tick().await;
 
         let stop_reason = loop {
             tokio::select! {
@@ -529,6 +565,9 @@ impl NodeActor {
                 }
                 _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers() => {
                     self.node.attempt_reconnections();
+                }
+                _ = pex_interval.tick() => {
+                    self.node.on_pex_tick();
                 }
                 _ = sync_retry_interval.tick(), if !self.chain_store_handle.is_current() => {
                     self.on_sync_retry_tick();
@@ -604,6 +643,22 @@ impl NodeActor {
                 } else {
                     debug!("Disconnected peer: {peer_id}");
                 }
+            }
+            SwarmSend::ReplyPeerAddresses(peer_id, response_channel) => {
+                let response = self.node.build_peer_addresses_response(&peer_id);
+                let result = self
+                    .node
+                    .swarm
+                    .behaviour_mut()
+                    .request_response
+                    .send_response(response_channel, response);
+                debug!("Sent PeerAddresses response to {peer_id}: {result:?}");
+            }
+            SwarmSend::LearnedPeerAddresses(peer_id, addresses) => {
+                self.node.handle_learned_peer_addresses(peer_id, addresses);
+            }
+            SwarmSend::DiscoveredSeedAddresses(addresses) => {
+                self.node.handle_discovered_seed_addresses(addresses);
             }
         }
     }

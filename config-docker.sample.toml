@@ -1,9 +1,16 @@
 [network]
 listen_address = "/ip4/0.0.0.0/tcp/6884"
-# Peers to dial and keep reconnecting to, by IP or DNS name
-# ("/dns4/node.example.org/tcp/6884"). There is no peer discovery: a node
-# talks only to these and to the nodes that dial it.
+# Static peers to dial and keep reconnecting to, by IP or DNS name
+# ("/dns4/node.example.org/tcp/6884").
 dial_peers = []
+# Lightweight Peer Exchange (PEX) discovers peers from connected peers.
+pex_enabled = true
+# Optional DNS seed endpoints ("host:port") resolved when outbound peers are low.
+dns_seeds = []
+# Target outbound peer count maintained with dynamic peers from PEX and DNS seeds.
+target_outbound_peers = 8
+# Maximum number of dynamic peer addresses kept in memory and persisted on disk.
+max_known_peers = 256
 # Keeps the peer ID across restarts; created on first start.
 node_key_file = "/p2poolv2/data/node_key"
 max_pending_incoming = 10

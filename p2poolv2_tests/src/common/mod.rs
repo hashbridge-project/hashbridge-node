@@ -30,6 +30,10 @@ pub fn default_test_config() -> Config {
             dial_timeout_secs: 30,
             blocked_ips: vec![],
             node_key_file: None,
+            pex_enabled: true,
+            dns_seeds: vec![],
+            target_outbound_peers: 8,
+            max_known_peers: 256,
         },
         bitcoinrpc: BitcoinRpcConfig {
             url: "http://localhost:8332".to_string(),

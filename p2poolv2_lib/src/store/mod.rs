@@ -282,29 +282,48 @@ impl Store {
             Ok(height) => height,
             Err(_) => return Ok(blockhashes),
         };
+        if start_height > top_confirmed_height {
+            return Ok(blockhashes);
+        }
 
+        let min_end_height = locator_height.saturating_add(1);
         let end_height = std::cmp::min(
-            start_height.saturating_add(limit as u32),
+            start_height
+                .saturating_add(limit as u32)
+                .max(min_end_height),
             top_confirmed_height,
         );
         let height_entries = self.get_blockhashes_for_height_range(start_height, end_height);
 
-        for (_height, raw_hashes) in height_entries {
+        for (height, raw_hashes) in height_entries {
             let mut hashes_at_height: Vec<BlockHash> = self
                 .get_block_metadata_batch(&raw_hashes)?
                 .into_iter()
-                .filter(|(_, metadata)| {
-                    metadata.status != Status::Pending && metadata.status != Status::Invalid
+                .filter(|(hash, metadata)| {
+                    metadata.status != Status::Pending
+                        && (metadata.status != Status::Invalid || self.get_nephews(hash).is_some())
                 })
                 .map(|(hash, _)| hash)
                 .collect();
             hashes_at_height.sort();
-            hashes_at_height.truncate(MAX_BLOCKS_PER_HEIGHT);
+            if hashes_at_height.len() > MAX_BLOCKS_PER_HEIGHT {
+                hashes_at_height.truncate(MAX_BLOCKS_PER_HEIGHT);
+                if let Ok(confirmed_hash) = self.get_confirmed_at_height(height)
+                    && !hashes_at_height.contains(&confirmed_hash)
+                    && let Some(last) = hashes_at_height.last_mut()
+                {
+                    *last = confirmed_hash;
+                    hashes_at_height.sort();
+                }
+            }
 
             let found_stop = hashes_at_height.contains(stop_blockhash);
             blockhashes.extend(hashes_at_height);
 
-            if found_stop || blockhashes.len() >= limit {
+            // Never split a height across batches, and when advancing past the
+            // locator height always include at least one height above it so the
+            // overlap window alone cannot prevent forward progress.
+            if found_stop || (height > locator_height && blockhashes.len() >= limit) {
                 return Ok(blockhashes);
             }
         }

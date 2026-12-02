@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod header_sync_test;
+#[cfg(test)]
 mod node_swarm_test;
 #[cfg(test)]
 mod organise_pipeline_test;

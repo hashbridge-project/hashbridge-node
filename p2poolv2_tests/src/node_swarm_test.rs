@@ -411,3 +411,291 @@ async fn test_three_nodes_share_sync() {
         .await
         .expect("Failed to shutdown node 3");
 }
+
+/// Three-node PEX discovery test (A <-> B <-> C):
+///
+/// Node B accepts inbound connections. Node C dials B. Node A ONLY dials B
+/// (`pex_enabled = true` on all three). A must discover C from B via PEX,
+/// establish a direct connection to C, remain connected to C after B shuts
+/// down, and persist C's reachable address atomically alongside `node_key_file`.
+#[test_log::test(tokio::test)]
+async fn test_three_nodes_pex_discovery_survives_hub_disconnect() {
+    let temp_dir_a = tempdir().unwrap();
+    let temp_dir_b = tempdir().unwrap();
+    let temp_dir_c = tempdir().unwrap();
+    let key_file_a = temp_dir_a.path().join("node_key");
+    let peers_file_a = temp_dir_a.path().join("node_key.peers.json");
+
+    let config_b = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7902".to_string())
+        .with_store_path("test_pex_b.db".to_string())
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+    let config_c = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7903".to_string())
+        .with_store_path("test_pex_c.db".to_string())
+        .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/7902".to_string()])
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+    let config_a = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7901".to_string())
+        .with_store_path("test_pex_a.db".to_string())
+        .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/7902".to_string()])
+        .with_node_key_file(Some(key_file_a.to_str().unwrap().to_string()))
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+
+    let genesis = ShareBlock::build_genesis_for_network(config_b.stratum.network).unwrap();
+
+    let store_b =
+        Arc::new(Store::new(temp_dir_b.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx_b, write_rx_b) = write_channel();
+    let writer_b = StoreWriter::new(store_b.clone(), write_rx_b);
+    tokio::task::spawn_blocking(move || writer_b.run());
+    let chain_b = ChainStoreHandle::new(
+        StoreHandle::new(store_b, write_tx_b),
+        config_b.stratum.network,
+    );
+    chain_b
+        .init_or_setup_genesis(genesis.clone())
+        .await
+        .unwrap();
+
+    let store_c =
+        Arc::new(Store::new(temp_dir_c.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx_c, write_rx_c) = write_channel();
+    let writer_c = StoreWriter::new(store_c.clone(), write_rx_c);
+    tokio::task::spawn_blocking(move || writer_c.run());
+    let chain_c = ChainStoreHandle::new(
+        StoreHandle::new(store_c, write_tx_c),
+        config_c.stratum.network,
+    );
+    chain_c
+        .init_or_setup_genesis(genesis.clone())
+        .await
+        .unwrap();
+
+    let store_a =
+        Arc::new(Store::new(temp_dir_a.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx_a, write_rx_a) = write_channel();
+    let writer_a = StoreWriter::new(store_a.clone(), write_rx_a);
+    tokio::task::spawn_blocking(move || writer_a.run());
+    let chain_a = ChainStoreHandle::new(
+        StoreHandle::new(store_a, write_tx_a),
+        config_a.stratum.network,
+    );
+    chain_a.init_or_setup_genesis(genesis).await.unwrap();
+
+    let (_tx_a, rx_a) = tokio::sync::mpsc::channel::<Emission>(10);
+    let (_tx_b, rx_b) = tokio::sync::mpsc::channel::<Emission>(10);
+    let (_tx_c, rx_c) = tokio::sync::mpsc::channel::<Emission>(10);
+    let (notify_a, _notify_rx_a) = tokio::sync::mpsc::channel::<NotifyCmd>(10);
+    let (notify_b, _notify_rx_b) = tokio::sync::mpsc::channel::<NotifyCmd>(10);
+    let (notify_c, _notify_rx_c) = tokio::sync::mpsc::channel::<NotifyCmd>(10);
+
+    let (node_b, _stop_b) = NodeHandle::new(
+        config_b,
+        chain_b,
+        rx_b,
+        metrics::start_metrics(),
+        notify_b,
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet))),
+    )
+    .await
+    .expect("Failed to start node B");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (node_c, _stop_c) = NodeHandle::new(
+        config_c,
+        chain_c,
+        rx_c,
+        metrics::start_metrics(),
+        notify_c,
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet))),
+    )
+    .await
+    .expect("Failed to start node C");
+
+    // Wait for B and C to connect and complete identify before starting A.
+    let bc_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < bc_deadline {
+        if !node_b.get_peers().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (node_a, _stop_a) = NodeHandle::new(
+        config_a,
+        chain_a,
+        rx_a,
+        metrics::start_metrics(),
+        notify_a,
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet))),
+    )
+    .await
+    .expect("Failed to start node A");
+
+    // Wait for A to discover C via PEX from B and connect directly to C.
+    let pex_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut discovered_c = false;
+    while tokio::time::Instant::now() < pex_deadline {
+        let peers_a = node_a.get_peers().await.unwrap();
+        let peers_c = node_c.get_peers().await.unwrap();
+        if peers_a.len() == 2 && peers_c.len() == 2 {
+            discovered_c = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        discovered_c,
+        "A should discover and connect directly to C via PEX: peers_a={:?}, peers_c={:?}",
+        node_a.get_peers().await.unwrap(),
+        node_c.get_peers().await.unwrap()
+    );
+
+    // Shut down hub B and verify A and C remain directly connected.
+    node_b.shutdown().await.expect("Failed to shutdown node B");
+
+    let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < disconnect_deadline {
+        let peers_a = node_a.get_peers().await.unwrap();
+        let peers_c = node_c.get_peers().await.unwrap();
+        if peers_a.len() == 1 && peers_c.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        node_a.get_peers().await.unwrap().len(),
+        1,
+        "A should stay directly connected to C after B disconnects"
+    );
+    assert_eq!(
+        node_c.get_peers().await.unwrap().len(),
+        1,
+        "C should stay directly connected to A after B disconnects"
+    );
+
+    node_a.shutdown().await.expect("Failed to shutdown node A");
+    node_c.shutdown().await.expect("Failed to shutdown node C");
+
+    // Verify A persisted C's reachable address atomically on shutdown.
+    assert!(
+        peers_file_a.exists(),
+        "Expected persisted peers file at {}",
+        peers_file_a.display()
+    );
+    let persisted_raw = std::fs::read_to_string(&peers_file_a).unwrap();
+    let persisted: Vec<String> = serde_json::from_str(&persisted_raw).unwrap();
+    assert!(
+        persisted
+            .iter()
+            .any(|addr| addr.starts_with("/ip4/127.0.0.1/tcp/7903")),
+        "Persisted peers file should contain C's reachable address, got: {persisted:?}"
+    );
+}
+
+/// A node with no static `dial_peers` resolves `dns_seeds` via `lookup_host`
+/// and connects to the discovered peer.
+#[test_log::test(tokio::test)]
+async fn test_dns_seed_discovery_connects_to_peer() {
+    let temp_dir_seed = tempdir().unwrap();
+    let temp_dir_client = tempdir().unwrap();
+
+    let config_seed = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7912".to_string())
+        .with_store_path("test_dns_seed.db".to_string())
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(false);
+    let config_client = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7911".to_string())
+        .with_store_path("test_dns_client.db".to_string())
+        .with_dial_peers(vec![])
+        .with_dns_seeds(vec!["127.0.0.1:7912".to_string()])
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(false);
+
+    let genesis = ShareBlock::build_genesis_for_network(config_seed.stratum.network).unwrap();
+
+    let store_seed =
+        Arc::new(Store::new(temp_dir_seed.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx_seed, write_rx_seed) = write_channel();
+    let writer_seed = StoreWriter::new(store_seed.clone(), write_rx_seed);
+    tokio::task::spawn_blocking(move || writer_seed.run());
+    let chain_seed = ChainStoreHandle::new(
+        StoreHandle::new(store_seed, write_tx_seed),
+        config_seed.stratum.network,
+    );
+    chain_seed
+        .init_or_setup_genesis(genesis.clone())
+        .await
+        .unwrap();
+
+    let store_client =
+        Arc::new(Store::new(temp_dir_client.path().to_str().unwrap().to_string(), false).unwrap());
+    let (write_tx_client, write_rx_client) = write_channel();
+    let writer_client = StoreWriter::new(store_client.clone(), write_rx_client);
+    tokio::task::spawn_blocking(move || writer_client.run());
+    let chain_client = ChainStoreHandle::new(
+        StoreHandle::new(store_client, write_tx_client),
+        config_client.stratum.network,
+    );
+    chain_client.init_or_setup_genesis(genesis).await.unwrap();
+
+    let (_tx_seed, rx_seed) = tokio::sync::mpsc::channel::<Emission>(10);
+    let (_tx_client, rx_client) = tokio::sync::mpsc::channel::<Emission>(10);
+    let (notify_seed, _notify_rx_seed) = tokio::sync::mpsc::channel::<NotifyCmd>(10);
+    let (notify_client, _notify_rx_client) = tokio::sync::mpsc::channel::<NotifyCmd>(10);
+
+    let (node_seed, _stop_seed) = NodeHandle::new(
+        config_seed,
+        chain_seed,
+        rx_seed,
+        metrics::start_metrics(),
+        notify_seed,
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet))),
+    )
+    .await
+    .expect("Failed to start seed node");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (node_client, _stop_client) = NodeHandle::new(
+        config_client,
+        chain_client,
+        rx_client,
+        metrics::start_metrics(),
+        notify_client,
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet))),
+    )
+    .await
+    .expect("Failed to start client node");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    while tokio::time::Instant::now() < deadline {
+        if node_client.get_peers().await.unwrap().len() == 1
+            && node_seed.get_peers().await.unwrap().len() == 1
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        connected,
+        "Client node should connect to seed node discovered via dns_seeds"
+    );
+
+    node_client
+        .shutdown()
+        .await
+        .expect("Failed to shutdown client node");
+    node_seed
+        .shutdown()
+        .await
+        .expect("Failed to shutdown seed node");
+}

@@ -15,6 +15,7 @@ use crate::node::SwarmSend;
 use crate::node::messages::Message;
 use crate::node::p2p_message_handlers::handle_response;
 use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverHandle;
+use crate::node::p2p_message_handlers::receivers::share_headers::HeaderSyncRetryTracker;
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
 use crate::node::validation_worker::ValidationSender;
 #[cfg(test)]
@@ -72,6 +73,7 @@ pub struct ResponseWorker {
     validation_tx: ValidationSender,
     block_receiver_handle: BlockReceiverHandle,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
+    header_sync_retry_tracker: HeaderSyncRetryTracker,
 }
 
 impl ResponseWorker {
@@ -93,6 +95,7 @@ impl ResponseWorker {
             validation_tx,
             block_receiver_handle,
             share_validator,
+            header_sync_retry_tracker: HeaderSyncRetryTracker::new(),
         }
     }
 
@@ -108,6 +111,7 @@ impl ResponseWorker {
                 self.validation_tx.clone(),
                 self.block_receiver_handle.clone(),
                 self.share_validator.clone(),
+                &mut self.header_sync_retry_tracker,
             )
             .await
             {

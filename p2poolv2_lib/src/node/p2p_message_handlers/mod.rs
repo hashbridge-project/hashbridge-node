@@ -25,7 +25,7 @@ use receivers::handshake::handle_handshake;
 use receivers::inventory::handle_inventory;
 use receivers::request_missing_blocks::request_headers_for_missing_blocks;
 use receivers::share_blocks::handle_share_block;
-use receivers::share_headers::handle_share_headers;
+use receivers::share_headers::{HeaderSyncRetryTracker, handle_share_headers};
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -133,6 +133,23 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
             )
             .await
         }
+        Message::GetPeerAddresses => {
+            if let Err(err) = ctx
+                .swarm_tx
+                .send(SwarmSend::ReplyPeerAddresses(
+                    ctx.peer,
+                    ctx.response_channel,
+                ))
+                .await
+            {
+                error!(
+                    "Failed to forward GetPeerAddresses from peer {}: {err}",
+                    ctx.peer
+                );
+                return Err(format!("Failed to forward GetPeerAddresses: {err}").into());
+            }
+            Ok(())
+        }
         other => {
             debug!("Unexpected request type {other}");
             Ok(())
@@ -160,6 +177,7 @@ pub async fn handle_response<C: Send + Sync>(
     validation_tx: ValidationSender,
     block_receiver_handle: BlockReceiverHandle,
     share_validator: Arc<dyn ShareValidator + Send + Sync>,
+    header_sync_retry_tracker: &mut HeaderSyncRetryTracker,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     debug!("Received response {} from peer: {}", response, peer);
     match response {
@@ -170,6 +188,7 @@ pub async fn handle_response<C: Send + Sync>(
             swarm_tx,
             block_fetcher_handle,
             share_validator.as_ref(),
+            header_sync_retry_tracker,
         )
         .await
         .map_err(|e| {
@@ -202,6 +221,16 @@ pub async fn handle_response<C: Send + Sync>(
         }
         Message::Ack => {
             debug!("Received Ack response from peer: {}", peer);
+            Ok(())
+        }
+        Message::PeerAddresses(addresses) => {
+            if let Err(err) = swarm_tx
+                .send(SwarmSend::LearnedPeerAddresses(peer, addresses))
+                .await
+            {
+                error!("Failed to forward PeerAddresses from peer {peer}: {err}");
+                return Err(format!("Failed to forward PeerAddresses: {err}").into());
+            }
             Ok(())
         }
         other => {
@@ -750,6 +779,7 @@ mod tests {
         let share_headers = vec![header1, header2];
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
+        let mut retry_tracker = HeaderSyncRetryTracker::new();
         let result = handle_response(
             peer_id,
             Message::ShareHeaders(share_header_batch_with_empty_branches(share_headers)),
@@ -759,6 +789,7 @@ mod tests {
             validation_tx,
             block_receiver_handle,
             Arc::new(mock_validator),
+            &mut retry_tracker,
         )
         .await;
 
@@ -776,6 +807,7 @@ mod tests {
         let (block_receiver_handle, _) = create_block_receiver_channel();
 
         let block_hash = BlockHash::all_zeros();
+        let mut retry_tracker = HeaderSyncRetryTracker::new();
         let result = handle_response(
             peer_id,
             Message::NotFound(GetData::Block(block_hash)),
@@ -785,6 +817,7 @@ mod tests {
             validation_tx,
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
+            &mut retry_tracker,
         )
         .await;
 
@@ -815,6 +848,7 @@ mod tests {
         let inventory = InventoryMessage::BlockHashes(block_hashes);
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
+        let mut retry_tracker = HeaderSyncRetryTracker::new();
         let result = handle_response(
             peer_id,
             Message::Inventory(inventory),
@@ -824,6 +858,7 @@ mod tests {
             validation_tx,
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
+            &mut retry_tracker,
         )
         .await;
 
@@ -837,6 +872,7 @@ mod tests {
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
 
         let (block_fetcher_handle, validation_tx, block_receiver_handle) = test_handles();
+        let mut retry_tracker = HeaderSyncRetryTracker::new();
         let result = handle_response(
             peer_id,
             Message::GetData(GetData::Block(BlockHash::all_zeros())),
@@ -846,6 +882,7 @@ mod tests {
             validation_tx,
             block_receiver_handle,
             Arc::new(MockDefaultShareValidator::default()),
+            &mut retry_tracker,
         )
         .await;
 

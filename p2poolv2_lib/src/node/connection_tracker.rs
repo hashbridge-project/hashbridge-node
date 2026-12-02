@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::node::pex::{
+    derive_reachable_peer_address, extract_endpoint_from_multiaddr, validate_pex_multiaddr,
+};
 use libp2p::core::ConnectedPoint;
 use libp2p::swarm::ConnectionId;
 use libp2p::{Multiaddr, PeerId};
@@ -75,6 +78,9 @@ pub(crate) struct ConnectionTracker {
     /// this lets the reconnector see a dial peer as connected however it is
     /// connected, including over an inbound connection it opened to us.
     dial_peer_ids: HashMap<Multiaddr, PeerId>,
+    /// Reachable listening multiaddr learned for each connected peer (from
+    /// outbound dial address or libp2p identify listen_addrs), used for PEX.
+    reachable_peer_addresses: HashMap<PeerId, Multiaddr>,
     /// IP addresses blocked from connecting
     blocked_ips: HashSet<IpAddr>,
     /// Consecutive reported ping failures per connection; cleared on a
@@ -91,10 +97,11 @@ pub(crate) struct ConnectionTracker {
 impl ConnectionTracker {
     pub(crate) fn new(blocked_ips: HashSet<IpAddr>) -> Self {
         Self {
-            connected_peers: HashMap::new(),
-            dial_peer_ids: HashMap::new(),
+            connected_peers: HashMap::with_capacity(16),
+            dial_peer_ids: HashMap::with_capacity(16),
+            reachable_peer_addresses: HashMap::with_capacity(16),
             blocked_ips,
-            ping_failures: HashMap::new(),
+            ping_failures: HashMap::with_capacity(16),
             connections_total: 0,
             ping_failures_total: 0,
             connections_closed_unresponsive_total: 0,
@@ -132,6 +139,11 @@ impl ConnectionTracker {
 
         if let ConnectedPoint::Dialer { address, .. } = endpoint {
             self.dial_peer_ids.insert(address.clone(), peer_id);
+            if validate_pex_multiaddr(&address.to_string()).is_ok() {
+                self.reachable_peer_addresses
+                    .entry(peer_id)
+                    .or_insert_with(|| address.clone());
+            }
         }
 
         let peer_info = PeerInfo {
@@ -155,7 +167,57 @@ impl ConnectionTracker {
     pub(crate) fn handle_closed(&mut self, peer_id: &PeerId, remaining_connections: u32) {
         if remaining_connections == 0 {
             self.connected_peers.remove(peer_id);
+            self.reachable_peer_addresses.remove(peer_id);
         }
+    }
+
+    /// Record listening addresses reported by libp2p identify for a connected
+    /// peer and derive its dialable address for PEX gossip.
+    pub(crate) fn record_peer_listen_addrs(
+        &mut self,
+        peer_id: &PeerId,
+        listen_addrs: &[Multiaddr],
+    ) -> Option<Multiaddr> {
+        let connected_ip = self.peer_ip(peer_id);
+        let derived = derive_reachable_peer_address(*peer_id, connected_ip, listen_addrs)?;
+        self.reachable_peer_addresses
+            .insert(*peer_id, derived.clone());
+        Some(derived)
+    }
+
+    /// Observed remote IP for a connected peer, if known.
+    pub(crate) fn peer_ip(&self, peer_id: &PeerId) -> Option<IpAddr> {
+        self.connected_peers.get(peer_id).and_then(|info| info.ip)
+    }
+
+    /// Canonical `(ip, port)` listening endpoint learned for a connected peer.
+    pub(crate) fn peer_reachable_endpoint(&self, peer_id: &PeerId) -> Option<(IpAddr, u16)> {
+        self.reachable_peer_addresses
+            .get(peer_id)
+            .and_then(extract_endpoint_from_multiaddr)
+    }
+
+    /// Reachable dialable addresses of all currently connected peers.
+    pub(crate) fn reachable_peer_addresses(&self) -> Vec<Multiaddr> {
+        self.reachable_peer_addresses.values().cloned().collect()
+    }
+
+    /// Currently connected peer IDs.
+    pub(crate) fn connected_peer_ids(&self) -> HashSet<PeerId> {
+        self.connected_peers.keys().copied().collect()
+    }
+
+    /// Count of currently connected peers whose recorded direction is outbound.
+    pub(crate) fn connected_outbound_count(&self) -> u32 {
+        self.connected_peers
+            .values()
+            .filter(|info| matches!(info.direction, ConnectionDirection::Outbound))
+            .count() as u32
+    }
+
+    /// Reference to the blocked IP set for PEX filtering.
+    pub(crate) fn blocked_ips_ref(&self) -> &HashSet<IpAddr> {
+        &self.blocked_ips
     }
 
     /// Dial addresses whose peer is currently connected, in either direction.

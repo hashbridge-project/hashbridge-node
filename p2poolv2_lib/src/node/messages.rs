@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::node::p2p_message_handlers::MAX_HEADERS_IN_RESPONSE;
+use crate::node::pex::{MAX_PEER_ADDRESS_LENGTH, MAX_PEER_ADDRESSES_PER_MESSAGE};
 use crate::shares::coinbase_proof::MAX_COINBASE_MERKLE_BRANCH_LENGTH;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
@@ -45,6 +46,8 @@ mod message_discriminants {
     // 7 was TRANSACTION, a share chain transaction. Reserved.
     pub const HANDSHAKE: u8 = 8;
     pub const ACK: u8 = 9;
+    pub const GET_PEER_ADDRESSES: u8 = 10;
+    pub const PEER_ADDRESSES: u8 = 11;
 }
 
 /// InventoryMessage discriminants to determine the type of inventory message
@@ -80,6 +83,10 @@ pub enum Message {
     /// queues. Ideally we need to build our own stream protocol for
     /// libp2p. Something, we don't want to take on now.
     Ack,
+    /// Request reachable peer multiaddrs for lightweight Peer Exchange (PEX).
+    GetPeerAddresses,
+    /// Response carrying a bounded list of reachable peer multiaddrs.
+    PeerAddresses(Vec<String>),
 }
 
 /// Handshake data exchanged when a connection is established.
@@ -157,6 +164,8 @@ impl Message {
             Message::GetData(_) => "GetData",
             Message::Handshake(_) => "Handshake",
             Message::Ack => "Ack",
+            Message::GetPeerAddresses => "GetPeerAddresses",
+            Message::PeerAddresses(_) => "PeerAddresses",
         }
     }
 }
@@ -396,6 +405,22 @@ impl Encodable for Message {
                 let len = ACK.consensus_encode(w)?;
                 Ok(len)
             }
+            Message::GetPeerAddresses => {
+                let len = GET_PEER_ADDRESSES.consensus_encode(w)?;
+                Ok(len)
+            }
+            Message::PeerAddresses(addresses) => {
+                let bounded = &addresses[..addresses.len().min(MAX_PEER_ADDRESSES_PER_MESSAGE)];
+                let mut len = PEER_ADDRESSES.consensus_encode(w)?;
+                len += VarInt::from(bounded.len()).consensus_encode(w)?;
+                for address in bounded {
+                    let bytes = address.as_bytes();
+                    len += VarInt::from(bytes.len()).consensus_encode(w)?;
+                    w.write_all(bytes)?;
+                    len += bytes.len();
+                }
+                Ok(len)
+            }
         }
     }
 }
@@ -425,6 +450,34 @@ impl Decodable for Message {
                 tip_hash: BlockHash::consensus_decode(r)?,
             })),
             ACK => Ok(Message::Ack),
+            GET_PEER_ADDRESSES => Ok(Message::GetPeerAddresses),
+            PEER_ADDRESSES => {
+                let count = VarInt::consensus_decode(r)?.0 as usize;
+                if count > MAX_PEER_ADDRESSES_PER_MESSAGE {
+                    return Err(encode::Error::ParseFailed(
+                        "PeerAddresses count exceeds maximum",
+                    ));
+                }
+                let mut addresses = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let byte_len = VarInt::consensus_decode(r)?.0 as usize;
+                    if byte_len > MAX_PEER_ADDRESS_LENGTH {
+                        return Err(encode::Error::ParseFailed(
+                            "Peer address exceeds maximum length",
+                        ));
+                    }
+                    let mut bytes = vec![0u8; byte_len];
+                    r.read_exact(&mut bytes)?;
+                    if !bytes.is_ascii() {
+                        return Err(encode::Error::ParseFailed("Peer address must be ASCII"));
+                    }
+                    let address = String::from_utf8(bytes).map_err(|_| {
+                        encode::Error::ParseFailed("Peer address is not valid UTF-8")
+                    })?;
+                    addresses.push(address);
+                }
+                Ok(Message::PeerAddresses(addresses))
+            }
             _ => Err(encode::Error::ParseFailed("Invalid Message discriminant")),
         }
     }
@@ -764,6 +817,8 @@ mod tests {
             GET_DATA,
             HANDSHAKE,
             ACK,
+            GET_PEER_ADDRESSES,
+            PEER_ADDRESSES,
         ];
 
         // Check all discriminants are unique
@@ -1053,5 +1108,75 @@ mod tests {
             decoded_header.bitcoin_header.block_hash(),
             original.bitcoin_header.block_hash()
         );
+    }
+
+    #[test]
+    fn test_message_get_peer_addresses_roundtrip() {
+        let message = Message::GetPeerAddresses;
+        let mut encoded = Vec::new();
+        message.consensus_encode(&mut encoded).unwrap();
+
+        let decoded = Message::consensus_decode(&mut &encoded[..]).unwrap();
+        assert_eq!(decoded, Message::GetPeerAddresses);
+    }
+
+    #[test]
+    fn test_message_peer_addresses_roundtrip() {
+        let addresses = vec![
+            "/ip4/203.0.113.10/tcp/6884".to_string(),
+            "/ip6/2001:db8::1/tcp/6884".to_string(),
+        ];
+        let message = Message::PeerAddresses(addresses.clone());
+        let mut encoded = Vec::new();
+        message.consensus_encode(&mut encoded).unwrap();
+
+        let decoded = Message::consensus_decode(&mut &encoded[..]).unwrap();
+        assert_eq!(decoded, Message::PeerAddresses(addresses));
+    }
+
+    #[test]
+    fn test_message_peer_addresses_rejects_too_many_entries() {
+        let mut encoded = Vec::new();
+        message_discriminants::PEER_ADDRESSES
+            .consensus_encode(&mut encoded)
+            .unwrap();
+        VarInt::from(MAX_PEER_ADDRESSES_PER_MESSAGE + 1)
+            .consensus_encode(&mut encoded)
+            .unwrap();
+
+        let decoded = Message::consensus_decode(&mut &encoded[..]);
+        assert!(decoded.is_err());
+    }
+
+    #[test]
+    fn test_message_peer_addresses_rejects_oversized_entry() {
+        let mut encoded = Vec::new();
+        message_discriminants::PEER_ADDRESSES
+            .consensus_encode(&mut encoded)
+            .unwrap();
+        VarInt::from(1usize).consensus_encode(&mut encoded).unwrap();
+        VarInt::from(MAX_PEER_ADDRESS_LENGTH + 1)
+            .consensus_encode(&mut encoded)
+            .unwrap();
+
+        let decoded = Message::consensus_decode(&mut &encoded[..]);
+        assert!(decoded.is_err());
+    }
+
+    #[test]
+    fn test_message_peer_addresses_rejects_non_ascii_entry() {
+        let non_ascii = [0xc3u8, 0xa9u8];
+        let mut encoded = Vec::new();
+        message_discriminants::PEER_ADDRESSES
+            .consensus_encode(&mut encoded)
+            .unwrap();
+        VarInt::from(1usize).consensus_encode(&mut encoded).unwrap();
+        VarInt::from(non_ascii.len())
+            .consensus_encode(&mut encoded)
+            .unwrap();
+        encoded.extend_from_slice(&non_ascii);
+
+        let decoded = Message::consensus_decode(&mut &encoded[..]);
+        assert!(decoded.is_err());
     }
 }
