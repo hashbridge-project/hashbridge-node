@@ -43,8 +43,9 @@ use libp2p::core::transport::Transport;
 use libp2p::identify;
 use libp2p::ping::Failure;
 use libp2p::request_response::ResponseChannel;
+use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::tcp::Config as TcpConfig;
-use libp2p::{Multiaddr, Swarm, swarm::SwarmEvent};
+use libp2p::{Multiaddr, Swarm};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::net::IpAddr;
@@ -93,9 +94,15 @@ pub enum SwarmSend<C> {
     LearnedPeerAddresses(PeerId, Vec<String>),
     /// Feed resolved DNS seed addresses into the actor's dynamic peer table.
     DiscoveredSeedAddresses(Vec<Multiaddr>),
+    /// Feed asynchronously resolved IPs for an outbound `/dns*` connection back
+    /// into the actor so it can enforce `blocked_ips` and verify `identify`
+    /// `listen_addrs`.
+    ResolvedOutboundDnsPeer(PeerId, ConnectionId, Vec<IpAddr>),
 }
 
-use connection_tracker::{ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
+use connection_tracker::{
+    ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD, ResolvedDnsAction,
+};
 
 /// Steady-state interval between periodic PEX queries to the same peer.
 const PEX_REFRESH_INTERVAL_SECS: u64 = 180;
@@ -479,16 +486,10 @@ impl Node {
         candidates.extend(connected_reachable);
         candidates.extend(dynamic_reachable);
 
-        let requester_scope = pex::effective_peer_scope(
-            self.connection_tracker.peer_ip(requester_peer_id),
-            self.connection_tracker
-                .is_outbound_dns_peer(requester_peer_id),
-            self.allow_private_pex,
-        );
-        let addresses = pex::filter_addresses_for_gossip_with_scope(
+        let addresses = pex::filter_addresses_for_gossip(
             &candidates,
             requester_peer_id,
-            requester_scope,
+            self.connection_tracker.peer_ip(requester_peer_id),
             self.connection_tracker
                 .peer_reachable_endpoint(requester_peer_id),
             self.swarm.local_peer_id(),
@@ -508,15 +509,11 @@ impl Node {
         if !self.pex_enabled {
             return;
         }
-        let sender_scope = pex::effective_peer_scope(
-            self.connection_tracker.peer_ip(&sender_peer),
-            self.connection_tracker.is_outbound_dns_peer(&sender_peer),
-            self.allow_private_pex,
-        );
+        let sender_ip = self.connection_tracker.peer_ip(&sender_peer);
         let local_peer_id = *self.swarm.local_peer_id();
-        let accepted = pex::filter_received_peer_addresses_with_scope(
+        let accepted = pex::filter_received_peer_addresses(
             &raw_addresses,
-            sender_scope,
+            sender_ip,
             &local_peer_id,
             &self.local_listen_endpoints,
             self.connection_tracker.blocked_ips_ref(),
@@ -532,6 +529,87 @@ impl Node {
             debug!("Learned {added} new peer address(es) via PEX from {sender_peer}");
             if self.sync_active_outbound_count() < self.peer_reconnector.target_outbound_peers() {
                 self.attempt_reconnections();
+            }
+        }
+    }
+
+    /// Apply asynchronously resolved IPs for an outbound `/dns*` connection:
+    /// disconnect immediately if any resolved IP is blocked, otherwise backfill
+    /// the verified IP and re-query PEX if `identify` raced ahead of DNS lookup.
+    pub(crate) fn handle_resolved_outbound_dns_peer(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        resolved_ips: Vec<IpAddr>,
+    ) {
+        match self
+            .connection_tracker
+            .record_resolved_dns_ips(&peer_id, connection_id, resolved_ips)
+        {
+            ResolvedDnsAction::Block(blocked_ip) => {
+                warn!(
+                    "Blocking outbound DNS connection {} to {} (resolved blocked IP {}), disconnecting",
+                    connection_id, peer_id, blocked_ip
+                );
+                let _ = self.swarm.disconnect_peer_id(peer_id);
+                self.pex_query_state.remove(&peer_id);
+                self.request_response_handler.remove_peer(&peer_id);
+                self.sync_active_outbound_count();
+            }
+            ResolvedDnsAction::Recorded {
+                resolved_ip,
+                reachable_addr,
+                ip_newly_resolved,
+            } => {
+                if let Some(addr) = reachable_addr {
+                    debug!(
+                        "Recorded DNS-verified reachable listen address {addr} for peer {peer_id}"
+                    );
+                }
+                if ip_newly_resolved
+                    && self.pex_enabled
+                    && self.allow_private_pex
+                    && matches!(
+                        pex::classify_ip(resolved_ip),
+                        pex::IpScope::Private | pex::IpScope::Loopback
+                    )
+                    && let Some(state) = self.pex_query_state.get_mut(&peer_id)
+                {
+                    state.empty_responses = 0;
+                    state.last_queried_at = Instant::now();
+                    self.send_pex_request(peer_id);
+                }
+            }
+            ResolvedDnsAction::Ignored => {}
+        }
+    }
+
+    /// Spawn a bounded async DNS lookup when an outbound dial used `/dns`,
+    /// `/dns4`, or `/dns6` so the peer's IP and `identify` `listen_addrs` can
+    /// be verified against DNS rather than trusted blindly.
+    fn maybe_spawn_outbound_dns_lookup(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        endpoint: &libp2p::core::ConnectedPoint,
+    ) {
+        if let libp2p::core::ConnectedPoint::Dialer { address, .. } = endpoint
+            && let Some(dns_target) = pex::extract_dns_target_from_multiaddr(address)
+        {
+            self.connection_tracker
+                .track_outbound_dns_connection(peer_id, connection_id);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let swarm_tx = self.swarm_tx.clone();
+                runtime.spawn(async move {
+                    let resolved_ips = pex::resolve_outbound_dns_peer_ips(&dns_target).await;
+                    let _ = swarm_tx
+                        .send(SwarmSend::ResolvedOutboundDnsPeer(
+                            peer_id,
+                            connection_id,
+                            resolved_ips,
+                        ))
+                        .await;
+                });
             }
         }
     }
@@ -712,6 +790,7 @@ impl Node {
                     // none of the per-peer setup: re-running add_peer would
                     // replace the peer's request service and drop its queue.
                     ConnectionAction::Accept(ref peer_info) if num_established.get() > 1 => {
+                        self.maybe_spawn_outbound_dns_lookup(peer_id, connection_id, &endpoint);
                         info!(
                             "{:?} connection {} to already connected peer {} ({} open)",
                             peer_info.direction, connection_id, peer_id, num_established
@@ -719,6 +798,7 @@ impl Node {
                         return Ok(());
                     }
                     ConnectionAction::Accept(ref peer_info) => {
+                        self.maybe_spawn_outbound_dns_lookup(peer_id, connection_id, &endpoint);
                         match build_handshake_message(&self.chain_store_handle) {
                             Ok(handshake_message) => {
                                 self.swarm.send_request(&peer_id, handshake_message);
@@ -748,6 +828,8 @@ impl Node {
                 ..
             } => {
                 self.connection_tracker.clear_ping_failures(connection_id);
+                self.connection_tracker
+                    .clear_outbound_dns_connection(connection_id);
                 self.connection_tracker
                     .handle_closed(&peer_id, num_established);
                 self.sync_active_outbound_count();
@@ -802,11 +884,10 @@ impl Node {
                     "Identified Peer {} on connection {} with protocol version {}",
                     peer_id, connection_id, info.protocol_version
                 );
-                if let Some(reachable_addr) = self.connection_tracker.record_peer_listen_addrs(
-                    &peer_id,
-                    &info.listen_addrs,
-                    self.allow_private_pex,
-                ) {
+                if let Some(reachable_addr) = self
+                    .connection_tracker
+                    .record_peer_listen_addrs(&peer_id, &info.listen_addrs)
+                {
                     debug!("Recorded reachable listen address {reachable_addr} for peer {peer_id}");
                 }
                 if self.pex_enabled && !self.pex_query_state.contains_key(&peer_id) {
@@ -901,6 +982,7 @@ mod tests {
     use super::ChainStoreHandle;
     use super::Message;
     use super::P2PoolBehaviourEvent;
+    use super::PexPeerState;
     use crate::config::{
         ApiConfig, Config, LoggingConfig, NetworkConfig, StoreConfig, StratumConfig,
     };
@@ -1255,7 +1337,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_outbound_dns_peer_private_pex_receive_and_gossip() {
+    async fn test_outbound_dns_peer_private_pex_requires_dns_verification_then_resets_retry() {
         let mut config = build_test_config("/ip4/0.0.0.0/tcp/0");
         config.network.pex_allow_private = Some(true);
         let mut node = build_test_node(config);
@@ -1263,6 +1345,7 @@ mod tests {
         let node_a = PeerId::random();
         let node_c = PeerId::random();
         let node_d = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(21);
         let dns_endpoint = ConnectedPoint::Dialer {
             address: "/dns4/node-a/tcp/6884".parse().unwrap(),
             role_override: Endpoint::Dialer,
@@ -1270,17 +1353,45 @@ mod tests {
         };
         node.connection_tracker
             .handle_established(node_a, &dns_endpoint);
-        assert!(node.connection_tracker.is_outbound_dns_peer(&node_a));
+        node.connection_tracker
+            .track_outbound_dns_connection(node_a, connection_id);
+        node.pex_query_state.insert(
+            node_a,
+            PexPeerState {
+                last_queried_at: Instant::now(),
+                empty_responses: 0,
+                fast_queries_sent: 1,
+            },
+        );
 
-        // Before identify completes, fallback scope admits private (non-loopback) PEX.
+        // While DNS lookup is still in flight, private PEX must not be admitted.
         let node_c_addr = format!("/ip4/172.18.0.3/tcp/6884/p2p/{node_c}");
         node.handle_learned_peer_addresses(
             node_a,
             vec![node_c_addr.clone(), "/ip4/127.0.0.1/tcp/6884".to_string()],
         );
+        assert_eq!(node.peer_reconnector.dynamic_peer_count(), 0);
+        assert_eq!(node.pex_query_state[&node_a].empty_responses, 1);
+
+        // Once DNS resolves to 172.18.0.2, empty_responses resets and private
+        // (non-loopback) PEX receive + gossip are admitted.
+        node.handle_resolved_outbound_dns_peer(
+            node_a,
+            connection_id,
+            vec!["172.18.0.2".parse().unwrap()],
+        );
+        assert_eq!(
+            node.connection_tracker.peer_ip(&node_a),
+            Some("172.18.0.2".parse().unwrap())
+        );
+        assert_eq!(node.pex_query_state[&node_a].empty_responses, 0);
+
+        node.handle_learned_peer_addresses(
+            node_a,
+            vec![node_c_addr, "/ip4/127.0.0.1/tcp/6884".to_string()],
+        );
         assert_eq!(node.peer_reconnector.dynamic_peer_count(), 1);
 
-        // Gossip response to an outbound /dns4 peer also includes private reachable peers.
         let node_d_addr: Multiaddr = format!("/ip4/172.18.0.4/tcp/6884/p2p/{node_d}")
             .parse()
             .unwrap();
@@ -1290,5 +1401,35 @@ mod tests {
             response,
             Message::PeerAddresses(vec![format!("/ip4/172.18.0.4/tcp/6884/p2p/{node_d}")])
         );
+    }
+
+    #[tokio::test]
+    async fn test_outbound_dns_peer_resolving_blocked_ip_removes_peer() {
+        let mut config = build_test_config("/ip4/0.0.0.0/tcp/0");
+        config.network.blocked_ips = vec!["172.18.0.99".to_string()];
+        let mut node = build_test_node(config);
+
+        let bad_peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(22);
+        let dns_endpoint = ConnectedPoint::Dialer {
+            address: "/dns4/bad.example/tcp/6884".parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::New,
+        };
+        node.connection_tracker
+            .handle_established(bad_peer, &dns_endpoint);
+        node.connection_tracker
+            .track_outbound_dns_connection(bad_peer, connection_id);
+        node.request_response_handler.add_peer(bad_peer);
+
+        node.handle_resolved_outbound_dns_peer(
+            bad_peer,
+            connection_id,
+            vec!["172.18.0.99".parse().unwrap()],
+        );
+
+        assert_eq!(node.connection_tracker.connected_peer_count(), 0);
+        assert!(!node.request_response_handler.has_peer(&bad_peer));
+        assert!(!node.pex_query_state.contains_key(&bad_peer));
     }
 }

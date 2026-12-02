@@ -371,62 +371,178 @@ pub fn derive_reachable_peer_address(
     fallback_wildcard
 }
 
-/// Determine the effective PEX scope for a connected peer.
-///
-/// When the peer's concrete IP is known, classify it directly. When unknown
-/// (`None`), default to `IpScope::Public` -- except for an operator-dialed
-/// outbound DNS peer when `allow_private_pex` is `true`, which falls back to
-/// `IpScope::Private` so private (non-loopback) PEX addresses remain usable
-/// before `identify` resolves an IP or when the peer only advertises wildcard
-/// binds.
-pub fn effective_peer_scope(
-    peer_ip: Option<IpAddr>,
-    is_outbound_dns_peer: bool,
-    allow_private_pex: bool,
-) -> IpScope {
-    match peer_ip {
-        Some(ip) => classify_ip(ip),
-        None if is_outbound_dns_peer && allow_private_pex => IpScope::Private,
-        None => IpScope::Public,
+/// IP address family constraint implied by a `/dns`, `/dns4`, or `/dns6`
+/// multiaddr protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsFamilyFilter {
+    Any,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DnsFamilyFilter {
+    /// Whether `ip` satisfies this address-family filter.
+    pub fn matches(self, ip: IpAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ipv4Only => ip.is_ipv4(),
+            Self::Ipv6Only => ip.is_ipv6(),
+        }
     }
 }
 
-/// Rank of an IP scope when selecting the best advertised listen address for
-/// an outbound DNS peer whose concrete socket IP is not carried in the dialed
-/// multiaddr.
+/// DNS hostname, TCP port, and IP-family filter extracted from an outbound
+/// `/dns`, `/dns4`, or `/dns6` multiaddr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsPeerTarget {
+    pub host: String,
+    pub port: u16,
+    pub family_filter: DnsFamilyFilter,
+}
+
+/// Extract a `(host, port, family_filter)` target from an outbound `/dns`,
+/// `/dns4`, or `/dns6` multiaddr.
 ///
-/// Higher rank wins: `Public` (3) > `Private` (2, when `allow_private_pex`) >
-/// `Loopback` (1, when `allow_private_pex`). `Invalid` (including `0.0.0.0`
-/// and `::` wildcard binds) is never accepted.
-fn outbound_dns_scope_rank(scope: IpScope, allow_private_pex: bool) -> Option<u8> {
+/// Returns `None` if the multiaddr already carries an `/ip4` or `/ip6`
+/// protocol, lacks a `/dns*` host, or lacks a non-zero `/tcp/<port>`.
+pub fn extract_dns_target_from_multiaddr(address: &Multiaddr) -> Option<DnsPeerTarget> {
+    let mut dns: Option<(String, DnsFamilyFilter)> = None;
+    let mut port: Option<u16> = None;
+
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(_) | Protocol::Ip6(_) => return None,
+            Protocol::Dns(host) => dns = Some((host.into_owned(), DnsFamilyFilter::Any)),
+            Protocol::Dns4(host) => dns = Some((host.into_owned(), DnsFamilyFilter::Ipv4Only)),
+            Protocol::Dns6(host) => dns = Some((host.into_owned(), DnsFamilyFilter::Ipv6Only)),
+            Protocol::Tcp(tcp_port) if tcp_port != 0 => port = Some(tcp_port),
+            _ => {}
+        }
+    }
+
+    match (dns, port) {
+        (Some((host, family_filter)), Some(port)) if !host.is_empty() => Some(DnsPeerTarget {
+            host,
+            port,
+            family_filter,
+        }),
+        _ => None,
+    }
+}
+
+/// Resolve an outbound `/dns`, `/dns4`, or `/dns6` peer target using bounded
+/// `tokio::net::lookup_host` (`DNS_SEED_LOOKUP_TIMEOUT`), filtering by
+/// `target.family_filter` and rejecting `IpScope::Invalid` addresses.
+pub async fn resolve_outbound_dns_peer_ips(target: &DnsPeerTarget) -> Vec<IpAddr> {
+    let lookup_target = (target.host.as_str(), target.port);
+    match tokio::time::timeout(
+        DNS_SEED_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host(lookup_target),
+    )
+    .await
+    {
+        Ok(Ok(addresses)) => {
+            let mut seen: HashSet<IpAddr> = HashSet::with_capacity(8);
+            let mut resolved = Vec::with_capacity(8);
+            for socket_addr in addresses {
+                let ip = socket_addr.ip();
+                if resolved.len() < MAX_DNS_SEED_RESULTS_PER_HOST
+                    && target.family_filter.matches(ip)
+                    && classify_ip(ip) != IpScope::Invalid
+                    && seen.insert(ip)
+                {
+                    resolved.push(ip);
+                }
+            }
+            resolved
+        }
+        Ok(Err(error)) => {
+            warn!(
+                "Failed to resolve outbound DNS peer '{}:{}': {error}",
+                target.host, target.port
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            warn!(
+                "Timed out resolving outbound DNS peer '{}:{}' after {}s",
+                target.host,
+                target.port,
+                DNS_SEED_LOOKUP_TIMEOUT.as_secs()
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Rank of a verified IP scope: `Public` (3) > `Private` (2) > `Loopback` (1).
+/// `IpScope::Invalid` returns `None`.
+fn verified_ip_scope_rank(scope: IpScope) -> Option<u8> {
     match scope {
         IpScope::Public => Some(3),
-        IpScope::Private if allow_private_pex => Some(2),
-        IpScope::Loopback if allow_private_pex => Some(1),
-        IpScope::Invalid | IpScope::Private | IpScope::Loopback => None,
+        IpScope::Private => Some(2),
+        IpScope::Loopback => Some(1),
+        IpScope::Invalid => None,
     }
 }
 
-/// Infer a concrete IP and dialable `/ip4|ip6/.../tcp/.../p2p/<peer_id>`
-/// multiaddr from libp2p identify `listen_addrs` for an outbound peer dialed
-/// via `/dns4`, `/dns6`, or `/dnsaddr` (where `ConnectedPoint::Dialer` does
-/// not carry the resolved socket IP).
+/// Select the highest-ranked valid IP from `resolved_ips`, optionally filtered
+/// to IPv4 (`Some(true)`) or IPv6 (`Some(false)`). Ties break deterministically
+/// on the smaller `IpAddr`.
+fn select_best_resolved_ip_for_family(
+    resolved_ips: &HashSet<IpAddr>,
+    want_ipv4: Option<bool>,
+) -> Option<IpAddr> {
+    let mut best: Option<(u8, IpAddr)> = None;
+
+    for &ip in resolved_ips {
+        let family_matches = match want_ipv4 {
+            Some(true) => ip.is_ipv4(),
+            Some(false) => ip.is_ipv6(),
+            None => true,
+        };
+        if family_matches && let Some(rank) = verified_ip_scope_rank(classify_ip(ip)) {
+            let is_better = match best {
+                Some((best_rank, best_ip)) => {
+                    rank > best_rank || (rank == best_rank && ip < best_ip)
+                }
+                None => true,
+            };
+            if is_better {
+                best = Some((rank, ip));
+            }
+        }
+    }
+
+    best.map(|(_, ip)| ip)
+}
+
+/// Select the highest-ranked valid IP from a DNS-resolved IP set, preferring
+/// `Public` > `Private` > `Loopback`.
+pub fn select_best_resolved_ip(resolved_ips: &HashSet<IpAddr>) -> Option<IpAddr> {
+    select_best_resolved_ip_for_family(resolved_ips, None)
+}
+
+/// Derive a dialable listening address for an outbound `/dns*` peer from its
+/// verified DNS-resolved IP set and the `listen_addrs` reported by libp2p
+/// identify.
 ///
-/// Never call this for inbound connections: an inbound peer's IP must always
-/// come from the observed socket address to prevent reflection attacks.
-///
-/// Candidates are ranked strictly as `Public` > `Private` > `Loopback`, so a
-/// container binding `0.0.0.0` that reports `127.0.0.1` (`lo`) before its
-/// `eth0` private or public interface selects the routable address. Wildcard
-/// (`0.0.0.0`, `::`) and invalid addresses are ignored because there is no
-/// observed socket IP to substitute. `Private` and `Loopback` candidates are
-/// accepted only when `allow_private_pex` is `true`.
-pub fn infer_outbound_dns_peer_address(
+/// Only addresses whose IP is present in `resolved_ips` -- or same-family
+/// wildcard binds (`0.0.0.0` / `::`) substituted with the best-ranked IP of
+/// that family in `resolved_ips` -- are accepted. Third-party victim IPs and
+/// unverified loopback addresses outside `resolved_ips` are ignored.
+pub fn derive_reachable_peer_address_from_resolved(
     peer_id: PeerId,
+    resolved_ips: &HashSet<IpAddr>,
     listen_addrs: &[Multiaddr],
-    allow_private_pex: bool,
-) -> Option<(IpAddr, Multiaddr)> {
-    let mut best: Option<(u8, IpAddr, u16)> = None;
+) -> Option<Multiaddr> {
+    if resolved_ips.is_empty() {
+        return None;
+    }
+
+    let best_ipv4 = select_best_resolved_ip_for_family(resolved_ips, Some(true));
+    let best_ipv6 = select_best_resolved_ip_for_family(resolved_ips, Some(false));
+    let mut best: Option<(u8, bool, IpAddr, u16)> = None;
 
     for candidate in listen_addrs {
         let mut protocols = candidate.iter();
@@ -447,24 +563,35 @@ pub fn infer_outbound_dns_peer_address(
             Some(_) => false,
         };
 
-        if let (Some(ip), Some(port), true) = (first_ip, tcp_port, trailing_valid)
-            && let Some(rank) = outbound_dns_scope_rank(classify_ip(ip), allow_private_pex)
-        {
-            let is_better = match best {
-                Some((best_rank, _, _)) => rank > best_rank,
-                None => true,
+        if let (Some(ip), Some(port), true) = (first_ip, tcp_port, trailing_valid) {
+            let matched: Option<(bool, IpAddr)> = if resolved_ips.contains(&ip) {
+                Some((true, ip))
+            } else if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                best_ipv4.map(|resolved| (false, resolved))
+            } else if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+                best_ipv6.map(|resolved| (false, resolved))
+            } else {
+                None
             };
-            if is_better {
-                best = Some((rank, ip, port));
+
+            if let Some((is_exact, resolved_ip)) = matched
+                && let Some(rank) = verified_ip_scope_rank(classify_ip(resolved_ip))
+            {
+                let is_better = match best {
+                    Some((best_rank, best_exact, _, _)) => {
+                        (rank, is_exact) > (best_rank, best_exact)
+                    }
+                    None => true,
+                };
+                if is_better {
+                    best = Some((rank, is_exact, resolved_ip, port));
+                }
             }
         }
     }
 
-    best.map(|(_, ip, port)| {
-        (
-            ip,
-            with_peer_id(socket_addr_to_multiaddr(SocketAddr::new(ip, port)), peer_id),
-        )
+    best.map(|(_, _, ip, port)| {
+        with_peer_id(socket_addr_to_multiaddr(SocketAddr::new(ip, port)), peer_id)
     })
 }
 
@@ -488,32 +615,6 @@ pub fn filter_addresses_for_gossip(
     allow_private_pex: bool,
 ) -> Vec<String> {
     let requester_scope = requester_ip.map(classify_ip).unwrap_or(IpScope::Public);
-    filter_addresses_for_gossip_with_scope(
-        candidates,
-        requester_peer_id,
-        requester_scope,
-        requester_listen_endpoint,
-        local_peer_id,
-        local_listen_endpoints,
-        blocked_ips,
-        allow_private_pex,
-    )
-}
-
-/// Build the bounded list of peer addresses to gossip in response to
-/// `GetPeerAddresses` from `requester_peer_id` using a precomputed
-/// `requester_scope`.
-#[allow(clippy::too_many_arguments)]
-pub fn filter_addresses_for_gossip_with_scope(
-    candidates: &[Multiaddr],
-    requester_peer_id: &PeerId,
-    requester_scope: IpScope,
-    requester_listen_endpoint: Option<(IpAddr, u16)>,
-    local_peer_id: &PeerId,
-    local_listen_endpoints: &HashSet<(IpAddr, u16)>,
-    blocked_ips: &HashSet<IpAddr>,
-    allow_private_pex: bool,
-) -> Vec<String> {
     let mut seen_endpoints: HashSet<(IpAddr, u16)> =
         HashSet::with_capacity(MAX_PEER_ADDRESSES_PER_MESSAGE);
     let mut selected = Vec::with_capacity(MAX_PEER_ADDRESSES_PER_MESSAGE);
@@ -557,26 +658,6 @@ pub fn filter_received_peer_addresses(
     allow_private_pex: bool,
 ) -> Vec<Multiaddr> {
     let sender_scope = sender_ip.map(classify_ip).unwrap_or(IpScope::Public);
-    filter_received_peer_addresses_with_scope(
-        raw_addresses,
-        sender_scope,
-        local_peer_id,
-        local_listen_endpoints,
-        blocked_ips,
-        allow_private_pex,
-    )
-}
-
-/// Validate and filter a `PeerAddresses` payload received from a peer using a
-/// precomputed `sender_scope`.
-pub fn filter_received_peer_addresses_with_scope(
-    raw_addresses: &[String],
-    sender_scope: IpScope,
-    local_peer_id: &PeerId,
-    local_listen_endpoints: &HashSet<(IpAddr, u16)>,
-    blocked_ips: &HashSet<IpAddr>,
-    allow_private_pex: bool,
-) -> Vec<Multiaddr> {
     let bounded = &raw_addresses[..raw_addresses.len().min(MAX_PEER_ADDRESSES_PER_MESSAGE)];
     let mut seen_endpoints: HashSet<(IpAddr, u16)> = HashSet::with_capacity(bounded.len());
     let mut accepted = Vec::with_capacity(bounded.len());
@@ -1048,173 +1129,184 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_outbound_dns_peer_address_prefers_private_over_loopback() {
-        let peer_id = PeerId::random();
-        let listen_addrs: Vec<Multiaddr> = vec![
-            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
-            "/ip4/172.18.0.2/tcp/6884".parse().unwrap(),
-        ];
-
-        let inferred = infer_outbound_dns_peer_address(peer_id, &listen_addrs, true).unwrap();
-        assert_eq!(inferred.0, "172.18.0.2".parse::<IpAddr>().unwrap());
+    fn test_extract_dns_target_from_multiaddr_handles_dns_dns4_dns6_and_skips_ip() {
+        let dns4: Multiaddr = "/dns4/node-a/tcp/6884".parse().unwrap();
         assert_eq!(
-            inferred.1.to_string(),
+            extract_dns_target_from_multiaddr(&dns4),
+            Some(DnsPeerTarget {
+                host: "node-a".to_string(),
+                port: 6884,
+                family_filter: DnsFamilyFilter::Ipv4Only,
+            })
+        );
+
+        let dns6: Multiaddr = "/dns6/node-a/tcp/6884".parse().unwrap();
+        assert_eq!(
+            extract_dns_target_from_multiaddr(&dns6),
+            Some(DnsPeerTarget {
+                host: "node-a".to_string(),
+                port: 6884,
+                family_filter: DnsFamilyFilter::Ipv6Only,
+            })
+        );
+
+        let dns_any: Multiaddr = "/dns/seed.example/tcp/46884".parse().unwrap();
+        assert_eq!(
+            extract_dns_target_from_multiaddr(&dns_any),
+            Some(DnsPeerTarget {
+                host: "seed.example".to_string(),
+                port: 46884,
+                family_filter: DnsFamilyFilter::Any,
+            })
+        );
+
+        let ip_addr: Multiaddr = "/ip4/172.18.0.2/tcp/6884".parse().unwrap();
+        assert_eq!(extract_dns_target_from_multiaddr(&ip_addr), None);
+
+        let zero_port: Multiaddr = "/dns4/node-a/tcp/0".parse().unwrap();
+        assert_eq!(extract_dns_target_from_multiaddr(&zero_port), None);
+    }
+
+    #[test]
+    fn test_select_best_resolved_ip_prefers_public_over_private_over_loopback() {
+        let all_three: HashSet<IpAddr> = HashSet::from([
+            "127.0.0.1".parse().unwrap(),
+            "172.18.0.2".parse().unwrap(),
+            "203.0.114.5".parse().unwrap(),
+        ]);
+        assert_eq!(
+            select_best_resolved_ip(&all_three),
+            Some("203.0.114.5".parse().unwrap())
+        );
+
+        let private_and_loopback: HashSet<IpAddr> =
+            HashSet::from(["127.0.0.1".parse().unwrap(), "172.18.0.2".parse().unwrap()]);
+        assert_eq!(
+            select_best_resolved_ip(&private_and_loopback),
+            Some("172.18.0.2".parse().unwrap())
+        );
+
+        let loopback_only: HashSet<IpAddr> = HashSet::from(["127.0.0.1".parse().unwrap()]);
+        assert_eq!(
+            select_best_resolved_ip(&loopback_only),
+            Some("127.0.0.1".parse().unwrap())
+        );
+
+        let invalid_only: HashSet<IpAddr> =
+            HashSet::from(["0.0.0.0".parse().unwrap(), "198.51.100.9".parse().unwrap()]);
+        assert_eq!(select_best_resolved_ip(&invalid_only), None);
+    }
+
+    #[test]
+    fn test_derive_reachable_peer_address_from_resolved_ignores_victim_ip_and_substitutes_wildcard()
+    {
+        let peer_id = PeerId::random();
+        let resolved_ips: HashSet<IpAddr> = HashSet::from(["203.0.114.5".parse().unwrap()]);
+
+        let victim_only: Vec<Multiaddr> = vec![
+            "/ip4/198.51.100.9/tcp/6884".parse().unwrap(),
+            "/ip4/1.1.1.1/tcp/6884".parse().unwrap(),
+        ];
+        assert!(
+            derive_reachable_peer_address_from_resolved(peer_id, &resolved_ips, &victim_only)
+                .is_none()
+        );
+
+        let victim_and_wildcard: Vec<Multiaddr> = vec![
+            "/ip4/1.1.1.1/tcp/6884".parse().unwrap(),
+            "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
+        ];
+        let derived = derive_reachable_peer_address_from_resolved(
+            peer_id,
+            &resolved_ips,
+            &victim_and_wildcard,
+        )
+        .unwrap();
+        assert_eq!(
+            derived.to_string(),
+            format!("/ip4/203.0.114.5/tcp/6884/p2p/{peer_id}")
+        );
+    }
+
+    #[test]
+    fn test_derive_reachable_peer_address_from_resolved_rejects_unverified_loopback() {
+        let peer_id = PeerId::random();
+        let resolved_ips: HashSet<IpAddr> = HashSet::from(["172.18.0.2".parse().unwrap()]);
+
+        let loopback_only: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/tcp/6884".parse().unwrap()];
+        assert!(
+            derive_reachable_peer_address_from_resolved(peer_id, &resolved_ips, &loopback_only)
+                .is_none()
+        );
+
+        let loopback_and_wildcard: Vec<Multiaddr> = vec![
+            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
+            "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
+        ];
+        let derived = derive_reachable_peer_address_from_resolved(
+            peer_id,
+            &resolved_ips,
+            &loopback_and_wildcard,
+        )
+        .unwrap();
+        assert_eq!(
+            derived.to_string(),
             format!("/ip4/172.18.0.2/tcp/6884/p2p/{peer_id}")
         );
     }
 
     #[test]
-    fn test_infer_outbound_dns_peer_address_prefers_public_over_private() {
+    fn test_derive_reachable_peer_address_from_resolved_accepts_verified_loopback_and_ipv6() {
         let peer_id = PeerId::random();
-        let listen_addrs: Vec<Multiaddr> = vec![
-            "/ip4/172.18.0.2/tcp/6884".parse().unwrap(),
-            "/ip4/203.0.114.9/tcp/6884".parse().unwrap(),
-        ];
-
-        let inferred_private_allowed =
-            infer_outbound_dns_peer_address(peer_id, &listen_addrs, true).unwrap();
+        let loopback_resolved: HashSet<IpAddr> = HashSet::from(["127.0.0.1".parse().unwrap()]);
+        let loopback_listen: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/tcp/6884".parse().unwrap()];
+        let derived_loopback = derive_reachable_peer_address_from_resolved(
+            peer_id,
+            &loopback_resolved,
+            &loopback_listen,
+        )
+        .unwrap();
         assert_eq!(
-            inferred_private_allowed.0,
-            "203.0.114.9".parse::<IpAddr>().unwrap()
-        );
-        assert_eq!(
-            inferred_private_allowed.1.to_string(),
-            format!("/ip4/203.0.114.9/tcp/6884/p2p/{peer_id}")
-        );
-
-        let inferred_public_only =
-            infer_outbound_dns_peer_address(peer_id, &listen_addrs, false).unwrap();
-        assert_eq!(
-            inferred_public_only.0,
-            "203.0.114.9".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[test]
-    fn test_infer_outbound_dns_peer_address_rejects_private_when_disallowed() {
-        let peer_id = PeerId::random();
-        let listen_addrs: Vec<Multiaddr> = vec![
-            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
-            "/ip4/172.18.0.2/tcp/6884".parse().unwrap(),
-        ];
-
-        assert!(infer_outbound_dns_peer_address(peer_id, &listen_addrs, false).is_none());
-    }
-
-    #[test]
-    fn test_infer_outbound_dns_peer_address_falls_back_to_loopback_only_when_allowed() {
-        let peer_id = PeerId::random();
-        let listen_addrs: Vec<Multiaddr> = vec![
-            "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
-            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
-        ];
-
-        let inferred = infer_outbound_dns_peer_address(peer_id, &listen_addrs, true).unwrap();
-        assert_eq!(inferred.0, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(
-            inferred.1.to_string(),
+            derived_loopback.to_string(),
             format!("/ip4/127.0.0.1/tcp/6884/p2p/{peer_id}")
         );
 
-        assert!(infer_outbound_dns_peer_address(peer_id, &listen_addrs, false).is_none());
-    }
-
-    #[test]
-    fn test_infer_outbound_dns_peer_address_rejects_wildcard_zero_port_and_non_tcp() {
-        let peer_id = PeerId::random();
-        let other_peer = PeerId::random();
-        let listen_addrs: Vec<Multiaddr> = vec![
+        let ipv6_resolved: HashSet<IpAddr> =
+            HashSet::from(["2606:4700:4700::1111".parse().unwrap()]);
+        let ipv6_wildcard: Vec<Multiaddr> = vec![
             "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
             "/ip6/::/tcp/6884".parse().unwrap(),
-            "/ip4/172.18.0.2/tcp/0".parse().unwrap(),
-            "/dns4/node-a/tcp/6884".parse().unwrap(),
-            "/ip4/172.18.0.2/udp/6884/quic-v1".parse().unwrap(),
-            format!("/ip4/172.18.0.2/tcp/6884/p2p/{other_peer}")
-                .parse()
-                .unwrap(),
         ];
-
-        assert!(infer_outbound_dns_peer_address(peer_id, &listen_addrs, true).is_none());
+        let derived_ipv6 =
+            derive_reachable_peer_address_from_resolved(peer_id, &ipv6_resolved, &ipv6_wildcard)
+                .unwrap();
+        assert_eq!(
+            derived_ipv6.to_string(),
+            format!("/ip6/2606:4700:4700::1111/tcp/6884/p2p/{peer_id}")
+        );
     }
 
-    #[test]
-    fn test_effective_peer_scope_outbound_dns_fallback_admits_private_not_loopback() {
-        let local_peer = PeerId::random();
-        let requester_peer = PeerId::random();
-        let node_c = PeerId::random();
-        let private_addr = format!("/ip4/172.18.0.3/tcp/6884/p2p/{node_c}");
-        let public_addr = "/ip4/203.0.114.9/tcp/6884".to_string();
-        let loopback_addr = "/ip4/127.0.0.1/tcp/6884".to_string();
-
-        assert_eq!(effective_peer_scope(None, true, true), IpScope::Private);
-        assert_eq!(effective_peer_scope(None, true, false), IpScope::Public);
-        assert_eq!(effective_peer_scope(None, false, true), IpScope::Public);
+    #[tokio::test]
+    async fn test_resolve_outbound_dns_peer_ips_filters_by_family() {
+        let ipv4_target = DnsPeerTarget {
+            host: "127.0.0.1".to_string(),
+            port: 6884,
+            family_filter: DnsFamilyFilter::Ipv4Only,
+        };
         assert_eq!(
-            effective_peer_scope(Some("203.0.114.9".parse().unwrap()), true, true),
-            IpScope::Public
+            resolve_outbound_dns_peer_ips(&ipv4_target).await,
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
         );
 
-        let received = filter_received_peer_addresses_with_scope(
-            &[
-                private_addr.clone(),
-                public_addr.clone(),
-                loopback_addr.clone(),
-            ],
-            effective_peer_scope(None, true, true),
-            &local_peer,
-            &HashSet::new(),
-            &HashSet::new(),
-            true,
+        let ipv6_mismatch_target = DnsPeerTarget {
+            host: "127.0.0.1".to_string(),
+            port: 6884,
+            family_filter: DnsFamilyFilter::Ipv6Only,
+        };
+        assert!(
+            resolve_outbound_dns_peer_ips(&ipv6_mismatch_target)
+                .await
+                .is_empty()
         );
-        assert_eq!(
-            received,
-            vec![
-                private_addr.parse::<Multiaddr>().unwrap(),
-                public_addr.parse::<Multiaddr>().unwrap(),
-            ]
-        );
-
-        let received_inbound_unknown = filter_received_peer_addresses_with_scope(
-            &[private_addr.clone(), public_addr.clone()],
-            effective_peer_scope(None, false, true),
-            &local_peer,
-            &HashSet::new(),
-            &HashSet::new(),
-            true,
-        );
-        assert_eq!(
-            received_inbound_unknown,
-            vec![public_addr.parse::<Multiaddr>().unwrap()]
-        );
-
-        let received_private_disabled = filter_received_peer_addresses_with_scope(
-            &[private_addr.clone(), public_addr.clone()],
-            effective_peer_scope(None, true, false),
-            &local_peer,
-            &HashSet::new(),
-            &HashSet::new(),
-            false,
-        );
-        assert_eq!(
-            received_private_disabled,
-            vec![public_addr.parse::<Multiaddr>().unwrap()]
-        );
-
-        let candidates: Vec<Multiaddr> = vec![
-            private_addr.parse().unwrap(),
-            public_addr.parse().unwrap(),
-            loopback_addr.parse().unwrap(),
-        ];
-        let gossiped = filter_addresses_for_gossip_with_scope(
-            &candidates,
-            &requester_peer,
-            effective_peer_scope(None, true, true),
-            None,
-            &local_peer,
-            &HashSet::new(),
-            &HashSet::new(),
-            true,
-        );
-        assert_eq!(gossiped, vec![private_addr, public_addr]);
     }
 }

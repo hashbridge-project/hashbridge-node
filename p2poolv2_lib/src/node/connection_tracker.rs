@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::node::pex::{
-    derive_reachable_peer_address, extract_endpoint_from_multiaddr,
-    infer_outbound_dns_peer_address, validate_pex_multiaddr,
+    IpScope, classify_ip, derive_reachable_peer_address,
+    derive_reachable_peer_address_from_resolved, extract_endpoint_from_multiaddr,
+    select_best_resolved_ip, validate_pex_multiaddr,
 };
 use libp2p::core::ConnectedPoint;
 use libp2p::swarm::ConnectionId;
@@ -14,6 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Instant;
 use tracing::warn;
+
+/// Maximum identify `listen_addrs` cached per connected peer so a peer cannot
+/// consume unbounded memory before or after DNS verification.
+const MAX_CACHED_LISTEN_ADDRS_PER_PEER: usize = 64;
 
 /// Ping failures, as reported by libp2p, after which a connection is treated as
 /// unresponsive and closed.
@@ -57,6 +62,25 @@ pub(crate) enum ConnectionAction {
     Block,
 }
 
+/// Result of applying asynchronous DNS resolution results for an outbound
+/// `/dns`, `/dns4`, or `/dns6` peer connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedDnsAction {
+    /// One or more resolved IPs are in `blocked_ips`: disconnect the peer
+    /// immediately.
+    Block(IpAddr),
+    /// Verified IP recorded for the outbound DNS peer, plus a newly derived
+    /// reachable address if identify `listen_addrs` were already cached.
+    Recorded {
+        resolved_ip: IpAddr,
+        reachable_addr: Option<Multiaddr>,
+        ip_newly_resolved: bool,
+    },
+    /// Lookup is stale, peer is not an outbound DNS peer, or DNS yielded no
+    /// valid IPs.
+    Ignored,
+}
+
 /// Extract the IP address from a Multiaddr.
 fn extract_ip_from_multiaddr(address: &Multiaddr) -> Option<IpAddr> {
     for protocol in address.iter() {
@@ -82,6 +106,16 @@ pub(crate) struct ConnectionTracker {
     /// Reachable listening multiaddr learned for each connected peer (from
     /// outbound dial address or libp2p identify listen_addrs), used for PEX.
     reachable_peer_addresses: HashMap<PeerId, Multiaddr>,
+    /// Open outbound `/dns*` connection IDs mapped to their peer, used to
+    /// discard stale async DNS completions after a connection closes.
+    outbound_dns_connections: HashMap<ConnectionId, PeerId>,
+    /// Verified DNS-resolved IP set for each outbound `/dns*` peer; cleared
+    /// when the peer's last connection closes.
+    resolved_dns_ips: HashMap<PeerId, HashSet<IpAddr>>,
+    /// Latest bounded `listen_addrs` received via libp2p identify for each
+    /// connected peer so reachable addresses can be derived regardless of
+    /// whether identify or async DNS resolution finishes first.
+    peer_listen_addrs: HashMap<PeerId, Vec<Multiaddr>>,
     /// IP addresses blocked from connecting
     blocked_ips: HashSet<IpAddr>,
     /// Consecutive reported ping failures per connection; cleared on a
@@ -101,6 +135,9 @@ impl ConnectionTracker {
             connected_peers: HashMap::with_capacity(16),
             dial_peer_ids: HashMap::with_capacity(16),
             reachable_peer_addresses: HashMap::with_capacity(16),
+            outbound_dns_connections: HashMap::with_capacity(16),
+            resolved_dns_ips: HashMap::with_capacity(16),
+            peer_listen_addrs: HashMap::with_capacity(16),
             blocked_ips,
             ping_failures: HashMap::with_capacity(16),
             connections_total: 0,
@@ -169,6 +206,113 @@ impl ConnectionTracker {
         if remaining_connections == 0 {
             self.connected_peers.remove(peer_id);
             self.reachable_peer_addresses.remove(peer_id);
+            self.resolved_dns_ips.remove(peer_id);
+            self.peer_listen_addrs.remove(peer_id);
+            self.outbound_dns_connections
+                .retain(|_, tracked_peer| tracked_peer != peer_id);
+        }
+    }
+
+    /// Track an open outbound `/dns*` connection so async DNS lookup results
+    /// can be validated against the live connection.
+    pub(crate) fn track_outbound_dns_connection(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+    ) {
+        self.outbound_dns_connections.insert(connection_id, peer_id);
+    }
+
+    /// Stop tracking a closed outbound `/dns*` connection ID.
+    pub(crate) fn clear_outbound_dns_connection(&mut self, connection_id: ConnectionId) {
+        self.outbound_dns_connections.remove(&connection_id);
+    }
+
+    /// Apply asynchronous DNS resolution results for an outbound `/dns*`
+    /// connection.
+    ///
+    /// If any resolved IP is in `blocked_ips`, clears tracker state for
+    /// `peer_id` and returns `ResolvedDnsAction::Block` so the node disconnects
+    /// immediately. Otherwise, records the verified IP set, backfills
+    /// `PeerInfo.ip` for outbound DNS peers using the highest-ranked resolved
+    /// IP (`Public` > `Private` > `Loopback`), and derives
+    /// `reachable_peer_addresses` from any already-cached identify
+    /// `listen_addrs`.
+    pub(crate) fn record_resolved_dns_ips(
+        &mut self,
+        peer_id: &PeerId,
+        connection_id: ConnectionId,
+        resolved_ips: Vec<IpAddr>,
+    ) -> ResolvedDnsAction {
+        if self.outbound_dns_connections.get(&connection_id) != Some(peer_id) {
+            return ResolvedDnsAction::Ignored;
+        }
+        if !self.connected_peers.contains_key(peer_id) {
+            self.outbound_dns_connections.remove(&connection_id);
+            return ResolvedDnsAction::Ignored;
+        }
+
+        if let Some(blocked_ip) = resolved_ips
+            .iter()
+            .copied()
+            .find(|ip| self.blocked_ips.contains(ip))
+        {
+            self.connected_peers.remove(peer_id);
+            self.reachable_peer_addresses.remove(peer_id);
+            self.resolved_dns_ips.remove(peer_id);
+            self.peer_listen_addrs.remove(peer_id);
+            self.outbound_dns_connections
+                .retain(|_, tracked_peer| tracked_peer != peer_id);
+            return ResolvedDnsAction::Block(blocked_ip);
+        }
+
+        let Some(info) = self.connected_peers.get(peer_id) else {
+            return ResolvedDnsAction::Ignored;
+        };
+        let is_outbound_dns_peer = matches!(info.direction, ConnectionDirection::Outbound)
+            && (info.ip.is_none() || self.resolved_dns_ips.contains_key(peer_id));
+        if !is_outbound_dns_peer {
+            return ResolvedDnsAction::Ignored;
+        }
+
+        let mut valid_ips: HashSet<IpAddr> = HashSet::with_capacity(resolved_ips.len());
+        for ip in resolved_ips {
+            if classify_ip(ip) != IpScope::Invalid {
+                valid_ips.insert(ip);
+            }
+        }
+        if valid_ips.is_empty() {
+            return ResolvedDnsAction::Ignored;
+        }
+
+        let resolved_set = self
+            .resolved_dns_ips
+            .entry(*peer_id)
+            .or_insert_with(|| HashSet::with_capacity(valid_ips.len()));
+        resolved_set.extend(valid_ips);
+
+        let Some(best_ip) = select_best_resolved_ip(resolved_set) else {
+            return ResolvedDnsAction::Ignored;
+        };
+
+        let mut ip_newly_resolved = false;
+        if let Some(info_mut) = self.connected_peers.get_mut(peer_id) {
+            ip_newly_resolved = info_mut.ip.is_none();
+            info_mut.ip = Some(best_ip);
+        }
+
+        let reachable_addr = self.peer_listen_addrs.get(peer_id).and_then(|cached| {
+            derive_reachable_peer_address_from_resolved(*peer_id, resolved_set, cached)
+        });
+        if let Some(ref derived) = reachable_addr {
+            self.reachable_peer_addresses
+                .insert(*peer_id, derived.clone());
+        }
+
+        ResolvedDnsAction::Recorded {
+            resolved_ip: best_ip,
+            reachable_addr,
+            ip_newly_resolved,
         }
     }
 
@@ -177,61 +321,41 @@ impl ConnectionTracker {
     ///
     /// For peers with an observed socket IP (all inbound connections and
     /// IP-dialed outbound connections), only addresses matching that IP or a
-    /// same-family wildcard bind are accepted so inbound peers cannot spoof
-    /// third-party victim IPs. For outbound connections whose dialed multiaddr
-    /// lacked a concrete IP (e.g. `/dns4`, `/dns6`, `/dnsaddr`), infer the
-    /// concrete IP and reachable address from `listen_addrs` and backfill
-    /// `PeerInfo.ip`.
+    /// same-family wildcard bind are accepted so peers cannot spoof third-party
+    /// victim IPs. For outbound `/dns*` peers, addresses are matched strictly
+    /// against DNS-verified `resolved_dns_ips` (or re-derived once async DNS
+    /// resolution completes).
     pub(crate) fn record_peer_listen_addrs(
         &mut self,
         peer_id: &PeerId,
         listen_addrs: &[Multiaddr],
-        allow_private_pex: bool,
     ) -> Option<Multiaddr> {
         let info = self.connected_peers.get(peer_id)?;
         let connected_ip = info.ip;
         let is_outbound = matches!(info.direction, ConnectionDirection::Outbound);
 
-        if let Some(observed_ip) = connected_ip {
-            let derived = derive_reachable_peer_address(*peer_id, Some(observed_ip), listen_addrs)?;
+        let cached_len = listen_addrs.len().min(MAX_CACHED_LISTEN_ADDRS_PER_PEER);
+        self.peer_listen_addrs
+            .insert(*peer_id, listen_addrs[..cached_len].to_vec());
+
+        if is_outbound && let Some(resolved_set) = self.resolved_dns_ips.get(peer_id) {
+            let derived =
+                derive_reachable_peer_address_from_resolved(*peer_id, resolved_set, listen_addrs)?;
             self.reachable_peer_addresses
                 .insert(*peer_id, derived.clone());
             return Some(derived);
         }
 
-        if is_outbound {
-            let (inferred_ip, derived) =
-                infer_outbound_dns_peer_address(*peer_id, listen_addrs, allow_private_pex)?;
-            if self.blocked_ips.contains(&inferred_ip) {
-                warn!(
-                    "Ignoring inferred listen address {} for outbound DNS peer {}: IP is blocked",
-                    derived, peer_id
-                );
-                return None;
-            }
-            if let Some(info) = self.connected_peers.get_mut(peer_id) {
-                info.ip = Some(inferred_ip);
-            }
-            self.reachable_peer_addresses
-                .insert(*peer_id, derived.clone());
-            return Some(derived);
-        }
-
-        None
+        let observed_ip = connected_ip?;
+        let derived = derive_reachable_peer_address(*peer_id, Some(observed_ip), listen_addrs)?;
+        self.reachable_peer_addresses
+            .insert(*peer_id, derived.clone());
+        Some(derived)
     }
 
     /// Observed remote IP for a connected peer, if known.
     pub(crate) fn peer_ip(&self, peer_id: &PeerId) -> Option<IpAddr> {
         self.connected_peers.get(peer_id).and_then(|info| info.ip)
-    }
-
-    /// Whether `peer_id` is connected via an outbound dial whose multiaddr
-    /// lacked a concrete IP (e.g. `/dns4`, `/dns6`, `/dnsaddr`) and whose IP
-    /// has not yet been inferred from identify.
-    pub(crate) fn is_outbound_dns_peer(&self, peer_id: &PeerId) -> bool {
-        self.connected_peers.get(peer_id).is_some_and(|info| {
-            matches!(info.direction, ConnectionDirection::Outbound) && info.ip.is_none()
-        })
     }
 
     /// Canonical `(ip, port)` listening endpoint learned for a connected peer.
@@ -353,10 +477,7 @@ impl ConnectionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::pex::{
-        IpScope, effective_peer_scope, filter_received_peer_addresses,
-        filter_received_peer_addresses_with_scope,
-    };
+    use crate::node::pex::{filter_addresses_for_gossip, filter_received_peer_addresses};
     use libp2p::core::transport::PortUse;
     use libp2p::core::{ConnectedPoint, Endpoint};
 
@@ -659,87 +780,247 @@ mod tests {
     }
 
     #[test]
-    fn test_outbound_dns_peer_identify_infers_private_ip_and_admits_private_pex() {
+    fn test_outbound_dns_peer_blocks_victim_ip_reflection_and_substitutes_wildcard() {
+        let mut tracker = ConnectionTracker::new(HashSet::new());
+        let local_peer = PeerId::random();
+        let requester_peer = PeerId::random();
+        let evil_peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(10);
+
+        tracker.handle_established(
+            evil_peer,
+            &make_dialer_endpoint("/dns4/evil.example/tcp/6884"),
+        );
+        tracker.track_outbound_dns_connection(evil_peer, connection_id);
+
+        let resolved = tracker.record_resolved_dns_ips(
+            &evil_peer,
+            connection_id,
+            vec!["203.0.114.5".parse().unwrap()],
+        );
+        assert_eq!(
+            resolved,
+            ResolvedDnsAction::Recorded {
+                resolved_ip: "203.0.114.5".parse().unwrap(),
+                reachable_addr: None,
+                ip_newly_resolved: true,
+            }
+        );
+
+        let victim_addrs: Vec<Multiaddr> = vec![
+            "/ip4/198.51.100.9/tcp/6884".parse().unwrap(),
+            "/ip4/1.1.1.1/tcp/6884".parse().unwrap(),
+        ];
+        assert!(
+            tracker
+                .record_peer_listen_addrs(&evil_peer, &victim_addrs)
+                .is_none()
+        );
+        assert!(tracker.reachable_peer_addresses().is_empty());
+
+        let wildcard_addrs: Vec<Multiaddr> = vec![
+            "/ip4/1.1.1.1/tcp/6884".parse().unwrap(),
+            "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
+        ];
+        let derived = tracker
+            .record_peer_listen_addrs(&evil_peer, &wildcard_addrs)
+            .expect("wildcard bind should substitute verified DNS IP");
+        assert_eq!(
+            derived.to_string(),
+            format!("/ip4/203.0.114.5/tcp/6884/p2p/{evil_peer}")
+        );
+
+        let gossiped = filter_addresses_for_gossip(
+            &tracker.reachable_peer_addresses(),
+            &requester_peer,
+            Some("8.8.4.10".parse().unwrap()),
+            None,
+            &local_peer,
+            &HashSet::new(),
+            tracker.blocked_ips_ref(),
+            true,
+        );
+        assert_eq!(
+            gossiped,
+            vec![format!("/ip4/203.0.114.5/tcp/6884/p2p/{evil_peer}")]
+        );
+    }
+
+    #[test]
+    fn test_outbound_dns_peer_advertising_loopback_never_escalates_to_loopback_scope() {
         let mut tracker = ConnectionTracker::new(HashSet::new());
         let local_peer = PeerId::random();
         let node_a = PeerId::random();
+        let node_b = PeerId::random();
         let node_c = PeerId::random();
+        let connection_a = ConnectionId::new_unchecked(11);
+        let connection_b = ConnectionId::new_unchecked(12);
 
-        let action =
-            tracker.handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
-        assert!(matches!(action, ConnectionAction::Accept(_)));
-        assert_eq!(tracker.peer_ip(&node_a), None);
-        assert!(tracker.is_outbound_dns_peer(&node_a));
-        assert!(tracker.reachable_peer_addresses().is_empty());
-
-        let listen_addrs: Vec<Multiaddr> = vec![
-            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
-            "/ip4/172.18.0.2/tcp/6884".parse().unwrap(),
-        ];
-        let derived = tracker
-            .record_peer_listen_addrs(&node_a, &listen_addrs, true)
-            .expect("should infer private IP for outbound /dns4 peer");
+        // Case 1: peer advertises loopback alongside 0.0.0.0 wildcard.
+        tracker.handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
+        tracker.track_outbound_dns_connection(node_a, connection_a);
+        let resolved_a = tracker.record_resolved_dns_ips(
+            &node_a,
+            connection_a,
+            vec!["172.18.0.2".parse().unwrap()],
+        );
         assert_eq!(
-            derived.to_string(),
+            resolved_a,
+            ResolvedDnsAction::Recorded {
+                resolved_ip: "172.18.0.2".parse().unwrap(),
+                reachable_addr: None,
+                ip_newly_resolved: true,
+            }
+        );
+        let derived_a = tracker
+            .record_peer_listen_addrs(
+                &node_a,
+                &[
+                    "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
+                    "/ip4/0.0.0.0/tcp/6884".parse().unwrap(),
+                ],
+            )
+            .expect("wildcard should substitute 172.18.0.2");
+        assert_eq!(
+            derived_a.to_string(),
             format!("/ip4/172.18.0.2/tcp/6884/p2p/{node_a}")
         );
         assert_eq!(
             tracker.peer_ip(&node_a),
             Some("172.18.0.2".parse().unwrap())
         );
-        assert!(!tracker.is_outbound_dns_peer(&node_a));
-        assert_eq!(tracker.reachable_peer_addresses(), vec![derived]);
 
         let node_c_addr = format!("/ip4/172.18.0.3/tcp/6884/p2p/{node_c}");
-        let accepted = filter_received_peer_addresses(
-            std::slice::from_ref(&node_c_addr),
+        let accepted_a = filter_received_peer_addresses(
+            &[node_c_addr.clone(), "/ip4/127.0.0.1/tcp/6884".to_string()],
             tracker.peer_ip(&node_a),
             &local_peer,
             &HashSet::new(),
             tracker.blocked_ips_ref(),
             true,
         );
-        assert_eq!(accepted, vec![node_c_addr.parse::<Multiaddr>().unwrap()]);
-    }
+        assert_eq!(accepted_a, vec![node_c_addr.parse::<Multiaddr>().unwrap()]);
 
-    #[test]
-    fn test_outbound_dns_peer_with_only_wildcard_uses_private_fallback_scope() {
-        let mut tracker = ConnectionTracker::new(HashSet::new());
-        let local_peer = PeerId::random();
-        let node_a = PeerId::random();
-        let node_c = PeerId::random();
-
-        tracker.handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
-        let listen_addrs: Vec<Multiaddr> = vec!["/ip4/0.0.0.0/tcp/6884".parse().unwrap()];
+        // Case 2: peer advertises ONLY 127.0.0.1 (no wildcard, no 172.18.0.2).
+        tracker.handle_established(node_b, &make_dialer_endpoint("/dns4/node-b/tcp/6884"));
+        tracker.track_outbound_dns_connection(node_b, connection_b);
+        tracker.record_resolved_dns_ips(&node_b, connection_b, vec!["172.18.0.2".parse().unwrap()]);
         assert!(
             tracker
-                .record_peer_listen_addrs(&node_a, &listen_addrs, true)
+                .record_peer_listen_addrs(&node_b, &["/ip4/127.0.0.1/tcp/6884".parse().unwrap()])
                 .is_none()
         );
-        assert_eq!(tracker.peer_ip(&node_a), None);
-        assert!(tracker.is_outbound_dns_peer(&node_a));
-
-        let scope = effective_peer_scope(
-            tracker.peer_ip(&node_a),
-            tracker.is_outbound_dns_peer(&node_a),
-            true,
+        assert_eq!(
+            tracker.peer_ip(&node_b),
+            Some("172.18.0.2".parse().unwrap())
         );
-        assert_eq!(scope, IpScope::Private);
 
-        let node_c_addr = format!("/ip4/172.18.0.3/tcp/6884/p2p/{node_c}");
-        let accepted = filter_received_peer_addresses_with_scope(
+        let accepted_b = filter_received_peer_addresses(
             &[node_c_addr.clone(), "/ip4/127.0.0.1/tcp/6884".to_string()],
-            scope,
+            tracker.peer_ip(&node_b),
             &local_peer,
             &HashSet::new(),
             tracker.blocked_ips_ref(),
             true,
         );
-        assert_eq!(accepted, vec![node_c_addr.parse::<Multiaddr>().unwrap()]);
+        assert_eq!(accepted_b, vec![node_c_addr.parse::<Multiaddr>().unwrap()]);
     }
 
     #[test]
-    fn test_inbound_peer_never_infers_ip_from_listen_addrs() {
+    fn test_outbound_dns_peer_resolving_to_blocked_ip_triggers_block() {
+        let blocked_ip: IpAddr = "172.18.0.99".parse().unwrap();
+        let mut tracker = ConnectionTracker::new(HashSet::from([blocked_ip]));
+        let bad_peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(13);
+
+        tracker.handle_established(
+            bad_peer,
+            &make_dialer_endpoint("/dns4/bad.example/tcp/6884"),
+        );
+        tracker.track_outbound_dns_connection(bad_peer, connection_id);
+
+        let action = tracker.record_resolved_dns_ips(
+            &bad_peer,
+            connection_id,
+            vec!["172.18.0.2".parse().unwrap(), blocked_ip],
+        );
+        assert_eq!(action, ResolvedDnsAction::Block(blocked_ip));
+        assert_eq!(tracker.peer_ip(&bad_peer), None);
+        assert_eq!(tracker.connected_peer_count(), 0);
+        assert!(tracker.reachable_peer_addresses().is_empty());
+    }
+
+    #[test]
+    fn test_outbound_dns_resolution_and_identify_are_order_independent() {
+        let listen_addrs: Vec<Multiaddr> = vec![
+            "/ip4/127.0.0.1/tcp/6884".parse().unwrap(),
+            "/ip4/172.18.0.2/tcp/6884".parse().unwrap(),
+        ];
+        let resolved_ips: Vec<IpAddr> = vec!["172.18.0.2".parse().unwrap()];
+        let node_a = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(14);
+        let expected_addr: Multiaddr = format!("/ip4/172.18.0.2/tcp/6884/p2p/{node_a}")
+            .parse()
+            .unwrap();
+
+        // Order A: identify arrives before async DNS resolution completes.
+        let mut tracker_identify_first = ConnectionTracker::new(HashSet::new());
+        tracker_identify_first
+            .handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
+        tracker_identify_first.track_outbound_dns_connection(node_a, connection_id);
+        assert!(
+            tracker_identify_first
+                .record_peer_listen_addrs(&node_a, &listen_addrs)
+                .is_none()
+        );
+        assert_eq!(tracker_identify_first.peer_ip(&node_a), None);
+
+        let action_a = tracker_identify_first.record_resolved_dns_ips(
+            &node_a,
+            connection_id,
+            resolved_ips.clone(),
+        );
+        assert_eq!(
+            action_a,
+            ResolvedDnsAction::Recorded {
+                resolved_ip: "172.18.0.2".parse().unwrap(),
+                reachable_addr: Some(expected_addr.clone()),
+                ip_newly_resolved: true,
+            }
+        );
+
+        // Order B: async DNS resolution completes before identify arrives.
+        let mut tracker_dns_first = ConnectionTracker::new(HashSet::new());
+        tracker_dns_first
+            .handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
+        tracker_dns_first.track_outbound_dns_connection(node_a, connection_id);
+        let action_b =
+            tracker_dns_first.record_resolved_dns_ips(&node_a, connection_id, resolved_ips);
+        assert_eq!(
+            action_b,
+            ResolvedDnsAction::Recorded {
+                resolved_ip: "172.18.0.2".parse().unwrap(),
+                reachable_addr: None,
+                ip_newly_resolved: true,
+            }
+        );
+        let derived_b = tracker_dns_first
+            .record_peer_listen_addrs(&node_a, &listen_addrs)
+            .expect("identify should derive reachable address from verified DNS IP");
+        assert_eq!(derived_b, expected_addr);
+
+        assert_eq!(
+            tracker_identify_first.peer_ip(&node_a),
+            tracker_dns_first.peer_ip(&node_a)
+        );
+        assert_eq!(
+            tracker_identify_first.reachable_peer_addresses(),
+            tracker_dns_first.reachable_peer_addresses()
+        );
+    }
+
+    #[test]
+    fn test_inbound_peer_never_uses_unverified_listen_addrs() {
         let mut tracker = ConnectionTracker::new(HashSet::new());
         let inbound_ip_peer = PeerId::random();
         let inbound_dns_peer = PeerId::random();
@@ -751,14 +1032,13 @@ mod tests {
         let spoofed_addrs: Vec<Multiaddr> = vec!["/ip4/203.0.114.9/tcp/6884".parse().unwrap()];
         assert!(
             tracker
-                .record_peer_listen_addrs(&inbound_ip_peer, &spoofed_addrs, true)
+                .record_peer_listen_addrs(&inbound_ip_peer, &spoofed_addrs)
                 .is_none()
         );
         assert_eq!(
             tracker.peer_ip(&inbound_ip_peer),
             Some("192.168.1.50".parse().unwrap())
         );
-        assert!(!tracker.is_outbound_dns_peer(&inbound_ip_peer));
 
         tracker.handle_established(
             inbound_dns_peer,
@@ -767,28 +1047,10 @@ mod tests {
         let advertised_private: Vec<Multiaddr> = vec!["/ip4/172.18.0.2/tcp/6884".parse().unwrap()];
         assert!(
             tracker
-                .record_peer_listen_addrs(&inbound_dns_peer, &advertised_private, true)
+                .record_peer_listen_addrs(&inbound_dns_peer, &advertised_private)
                 .is_none()
         );
         assert_eq!(tracker.peer_ip(&inbound_dns_peer), None);
-        assert!(!tracker.is_outbound_dns_peer(&inbound_dns_peer));
-        assert!(tracker.reachable_peer_addresses().is_empty());
-    }
-
-    #[test]
-    fn test_outbound_dns_peer_ignores_blocked_inferred_ip() {
-        let blocked: HashSet<IpAddr> = HashSet::from(["172.18.0.99".parse().unwrap()]);
-        let mut tracker = ConnectionTracker::new(blocked);
-        let node_a = PeerId::random();
-
-        tracker.handle_established(node_a, &make_dialer_endpoint("/dns4/node-a/tcp/6884"));
-        let listen_addrs: Vec<Multiaddr> = vec!["/ip4/172.18.0.99/tcp/6884".parse().unwrap()];
-        assert!(
-            tracker
-                .record_peer_listen_addrs(&node_a, &listen_addrs, true)
-                .is_none()
-        );
-        assert_eq!(tracker.peer_ip(&node_a), None);
         assert!(tracker.reachable_peer_addresses().is_empty());
     }
 }
