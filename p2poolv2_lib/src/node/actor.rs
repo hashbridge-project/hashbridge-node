@@ -705,6 +705,10 @@ impl NodeActor {
             SwarmSend::DiscoveredSeedAddresses(addresses) => {
                 self.node.handle_discovered_seed_addresses(addresses);
             }
+            SwarmSend::ResolvedOutboundDnsPeer(peer_id, connection_id, resolved_ips) => {
+                self.node
+                    .handle_resolved_outbound_dns_peer(peer_id, connection_id, resolved_ips);
+            }
         }
     }
 
