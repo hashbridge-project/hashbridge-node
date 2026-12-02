@@ -2,7 +2,7 @@
 # The builder and runner stages must stay on the same Debian release. A builder
 # on a newer release links the binaries against a newer glibc than the runner
 # provides, and they fail to start with "GLIBC_2.xx not found".
-FROM rust:1.99-slim-trixie AS builder
+FROM rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS builder
 
 # Install required build dependencies
 RUN apt-get update && \
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo install --locked --offline --path ./p2poolv2_node
 
 # Must match the builder's Debian release. See the note above.
-FROM debian:trixie-slim AS runner
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runner
 
 # ca-certificates is required, not optional: reqwest builds its HTTPS client
 # through rustls-platform-verifier, which loads the platform trust store when
