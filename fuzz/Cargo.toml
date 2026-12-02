@@ -1,0 +1,30 @@
+[package]
+name = "p2poolv2-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+bitcoin = { version = "0.32.5", features = ["serde"] }
+hex = "0.4.3"
+libfuzzer-sys = "0.4"
+p2poolv2_lib = { path = "../p2poolv2_lib" }
+
+[[bin]]
+name = "fuzz_hub_ipc"
+path = "fuzz_targets/fuzz_hub_ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_payee_and_share"
+path = "fuzz_targets/fuzz_payee_and_share.rs"
+test = false
+doc = false
+bench = false

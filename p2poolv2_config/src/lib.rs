@@ -6,6 +6,7 @@ use bitcoin::address::NetworkChecked;
 use bitcoin::{Address, Network};
 use bitcoindrpc::BitcoinRpcConfig;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
 
@@ -54,10 +55,11 @@ pub struct Parsed;
 
 /// The `[stratum]` section: the mining pipeline that builds the work hubs
 /// mine on. The node no longer runs a stratum server; the section keeps its
-/// name so existing configs load. Keys of the removed server (`hostname`,
-/// `port`, the difficulties, `max_connections`, `mode`, ...) are ignored.
+/// name for the remaining mining pipeline settings. Unknown or removed server
+/// keys (`hostname`, `port`, the difficulties, `max_connections`, `mode`, ...)
+/// are rejected.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(bound(deserialize = "State: Default"))]
+#[serde(deny_unknown_fields, bound(deserialize = "State: Default"))]
 pub struct StratumConfig<State = Raw> {
     /// The ZMQ publisher address for block hashes
     pub zmqpubhashblock: String,
@@ -192,6 +194,7 @@ where
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     pub listen_address: String,
     /// Peers to dial at startup and reconnect to with backoff. The node has
@@ -251,11 +254,13 @@ impl Default for NetworkConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct StoreConfig {
     pub path: String,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     /// Log to file if specified
     pub file: Option<String>,
@@ -276,6 +281,7 @@ fn default_log_level() -> String {
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     /// The hostname for the API server
     pub hostname: String,
@@ -314,19 +320,20 @@ impl std::fmt::Debug for ApiConfig {
 /// files without error.
 /// See docs/simulation/load-test-plan.md.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SimConfig {
     /// Master switch for this node's sim emitter / statistical block-find.
     #[serde(default)]
     pub enabled: bool,
     /// This node's payout identity (bitcoin address); should be distinct per node.
     pub miner_address: String,
-    /// Modeled hashrate Hᵢ in hashes/sec; sets the emission rate.
+    /// Modeled hashrate H_i in hashes/sec; sets the emission rate.
     pub hashrate: f64,
     /// Expected number of shares per bitcoin block (global; same on all nodes).
     pub block_to_share_ratio: u64,
     /// Per-node RNG seed for reproducible emission/block-find. Should differ per
     /// node so timelines decorrelate; omit for a nondeterministic seed. A cheap
-    /// RNG is fine — this is a simulation, not entropy that guards funds.
+    /// RNG is fine -- this is a simulation, not entropy that guards funds.
     #[serde(default)]
     pub seed: Option<u64>,
     /// Artificial delay (milliseconds) applied to this node's outbound share
@@ -346,7 +353,7 @@ pub struct SimConfig {
     #[serde(default)]
     pub asert_anchor_time: Option<u64>,
     /// Total network hashrate (hashes/sec) = sum over all nodes. Used to anchor
-    /// the genesis difficulty at the steady-state value (`hashrate · 10s / 2^32`)
+    /// the genesis difficulty at the steady-state value (`hashrate * 10s / 2^32`)
     /// so the chain starts regulated instead of climbing from the easy clamp for
     /// ~15-20 min. MUST be identical across nodes (it sets the genesis target,
     /// hence the genesis hash). Omit to keep the fixed genesis target.
@@ -361,11 +368,10 @@ pub struct SimConfig {
 
 /// Config for p2poolv2 nodes
 ///
-/// The network config switches to defaults if not provided. Keys this
-/// version does not know are ignored, so a config written for an earlier
-/// version, with the keys of the removed stratum server, Hydrapool accounting
-/// and dashboard, still loads.
+/// The network config switches to defaults if not provided. Unknown sections
+/// and unknown keys in any section are rejected.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct Config {
     #[serde(default)]
@@ -383,6 +389,7 @@ pub struct Config {
 
 /// Where hubs connect and the token they must present.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct HubIpcConfig {
     /// `tcp://host:port`, or `unix:///path` on unix. Hub and node run side by
     /// side: never expose this beyond the host or a private network.
@@ -403,6 +410,21 @@ fn default_wait_for_chain_sync() -> bool {
     true
 }
 
+/// Build the `P2POOL_*` environment source, keeping only keys that use the
+/// `__` section separator (such as `P2POOL_API__PORT`). Single-underscore
+/// variables such as `P2POOL_CONFIG` (for `--config`) or legacy
+/// `P2POOL_API_PORT` are ignored rather than treated as unknown top-level
+/// fields.
+pub fn p2pool_env_source() -> config::Environment {
+    let env_vars: HashMap<String, String> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("P2POOL_") && key["P2POOL_".len()..].contains("__"))
+        .collect();
+    config::Environment::with_prefix("P2POOL")
+        .prefix_separator("_")
+        .separator("__")
+        .source(Some(env_vars))
+}
+
 #[allow(dead_code)]
 impl Config {
     pub fn load(path: &str) -> Result<Self, config::ConfigError> {
@@ -412,11 +434,7 @@ impl Config {
             // With a single-underscore separator, P2POOL_NETWORK_DIAL_TIMEOUT_SECS
             // addresses network.dial.timeout.secs, which does not exist, and the
             // override is silently discarded. See the env_override tests.
-            .add_source(
-                config::Environment::with_prefix("P2POOL")
-                    .prefix_separator("_")
-                    .separator("__"),
-            )
+            .add_source(p2pool_env_source())
             .build()?
             .try_deserialize()
     }
@@ -577,55 +595,184 @@ mod tests {
         assert_eq!(config.api.auth_token, Some("secret_token".to_string()));
     }
 
-    /// A config written for a node that ran the stratum server, Hydrapool
-    /// accounting, the dashboard, DNS seeds and an advertised external address
-    /// still loads: their keys are ignored, and the keys the node still reads
-    /// keep their values.
     #[test]
-    fn a_config_with_the_removed_keys_still_loads() {
-        let directory =
-            std::env::temp_dir().join(format!("p2poolv2-config-test-{}", std::process::id()));
+    fn unknown_key_in_stratum_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-stratum-port-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("old-config.toml");
-        let old_config = std::fs::read_to_string("../config.sample.toml")
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
             .unwrap()
-            .replace(
-                "[network]\n",
-                "[network]\ndns_seed = true\nexternal_address = \"/ip4/203.0.113.1/tcp/6884\"\n",
-            )
-            .replace("[store]\n", "[store]\npplns_ttl_days = 7\n")
-            .replace(
-                "[stratum]\n",
-                concat!(
-                    "[stratum]\n",
-                    "hostname = \"0.0.0.0\"\n",
-                    "port = 3333\n",
-                    "start_difficulty = 10000\n",
-                    "minimum_difficulty = 100\n",
-                    "maximum_difficulty = 1000000\n",
-                    "solo_address = \"tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk\"\n",
-                    "bootstrap_address = \"tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk\"\n",
-                    "ignore_difficulty = false\n",
-                    "max_connections = 1000\n",
-                    "wait_for_chain_sync = false\n",
-                    "mode = \"hydrapool\"\n",
-                ),
-            )
-            .replace("[logging]\n", "[logging]\nstats_dir = \"./logs/stats\"\n");
-        assert!(old_config.contains("mode = \"hydrapool\""));
-        assert!(old_config.contains("dns_seed = true"));
-        assert!(old_config.contains("external_address = "));
-        std::fs::write(&path, old_config).unwrap();
+            .replace("[stratum]\n", "[stratum]\nport = 3333\n");
+        std::fs::write(&path, bad_config).unwrap();
 
-        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let result = Config::load(path.to_str().unwrap());
         std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
 
-        assert_eq!(config.network.listen_address, "/ip4/127.0.0.1/tcp/6884");
-        assert_eq!(config.store.path, "./store.db");
-        assert_eq!(config.stratum.network, bitcoin::Network::Signet);
-        assert_eq!(config.stratum.zmqpubhashblock, "tcp://127.0.0.1:28332");
-        assert_eq!(config.logging.level, "info");
-        assert!(config.stratum.parse().is_ok());
+    #[test]
+    fn removed_stratum_mode_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-stratum-mode-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[stratum]\n", "[stratum]\nmode = \"hydrapool\"\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn removed_stratum_hostname_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-stratum-host-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[stratum]\n", "[stratum]\nhostname = \"0.0.0.0\"\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_key_in_network_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-network-dns-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[network]\n", "[network]\ndns_seed = false\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_key_in_store_is_rejected() {
+        let directory =
+            std::env::temp_dir().join(format!("p2poolv2-config-store-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[store]\n", "[store]\npplns_ttl_days = 7\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_key_in_logging_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-logging-stats-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[logging]\n", "[logging]\nstats_dir = \"./logs/stats\"\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_key_in_api_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-api-unknown-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[api]\n", "[api]\nunknown_flag = true\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_key_in_hub_ipc_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-hub-unknown-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let mut bad_config = std::fs::read_to_string("../config.sample.toml").unwrap();
+        bad_config.push_str(
+            "\n[hub_ipc]\nlisten = \"tcp://127.0.0.1:7070\"\ntoken = \"secret\"\nextra = 1\n",
+        );
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn unknown_top_level_section_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-top-unknown-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let mut bad_config = std::fs::read_to_string("../config.sample.toml").unwrap();
+        bad_config.push_str("\n[hydrapool]\nenabled = true\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn sample_configs_load_cleanly() {
+        assert!(Config::load("../config.sample.toml").is_ok());
+        assert!(Config::load("../config-docker.sample.toml").is_ok());
+    }
+
+    #[test]
+    fn p2pool_config_env_var_does_not_fail_strict_deserialization() {
+        with_var("P2POOL_CONFIG", Some("/etc/p2poolv2/config.toml"), || {
+            assert!(Config::load("../config.sample.toml").is_ok());
+        });
+    }
+
+    #[test]
+    fn unknown_key_via_env_override_is_rejected() {
+        with_var("P2POOL_STRATUM__PORT", Some("3333"), || {
+            assert_err!(Config::load("../config.sample.toml"));
+        });
     }
 
     /// Load `config.sample.toml` with `hub_ipc` as its `[hub_ipc]` section,

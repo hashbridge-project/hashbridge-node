@@ -29,10 +29,10 @@ path = "./store.db"
 [stratum]
 # The mining pipeline that builds the work hubs mine on. The node runs no
 # stratum server: hubs connect over [hub_ipc]. The section keeps its old
-# name, and the keys of the removed server (hostname, port, the
-# difficulties, max_connections, mode, solo_address, bootstrap_address,
-# wait_for_chain_sync) are ignored if a config still has them. The wait
-# for share chain sync is now [hub_ipc] wait_for_chain_sync.
+# name, and unknown keys or keys from the removed stratum server (hostname,
+# port, difficulties, max_connections, mode, solo_address,
+# bootstrap_address, wait_for_chain_sync) are rejected. The wait for share
+# chain sync is now [hub_ipc] wait_for_chain_sync.
 
 # Any donation amount for developers to be sent to donation address. Default no donation.
 # donation_address = "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk"
