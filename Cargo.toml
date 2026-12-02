@@ -23,7 +23,7 @@ repository = "https://github.com/p2poolv2/p2poolv2"
 keywords = ["bitcoin", "mining", "pool", "p2p"]
 categories = ["cryptography::cryptocurrencies"]
 exclude=["tests"]
-rust-version = "1.88"
+rust-version = "1.99"
 publish = false
 
 [profile.release]
@@ -31,6 +31,7 @@ codegen-units = 1
 lto = "fat"
 strip = "symbols"
 panic = "abort"
+overflow-checks = true
 
 [profile.bench]
 debug = true

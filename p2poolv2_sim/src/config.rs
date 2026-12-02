@@ -7,7 +7,7 @@
 //! Uses `#[serde(flatten)]` to deserialize both the regular node config and
 //! the sim-specific `[sim]` section from a single TOML file.
 
-use p2poolv2_config::{Config, SimConfig};
+use p2poolv2_config::{Config, SimConfig, p2pool_env_source};
 use serde::Deserialize;
 
 /// Combined config that loads the regular node config plus the `[sim]` section.
@@ -27,11 +27,7 @@ impl SimNodeConfig {
             // With a single-underscore separator, P2POOL_NETWORK_DIAL_TIMEOUT_SECS
             // addresses network.dial.timeout.secs, which does not exist, and the
             // override is silently discarded. See the env_override tests.
-            .add_source(
-                config::Environment::with_prefix("P2POOL")
-                    .prefix_separator("_")
-                    .separator("__"),
-            )
+            .add_source(p2pool_env_source())
             .build()?
             .try_deserialize()
     }

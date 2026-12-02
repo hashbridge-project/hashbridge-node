@@ -1,5 +1,6 @@
 target/
 docs/
 docker/
+fuzz/
 store.db/
 data/
