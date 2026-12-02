@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to dry-run (defaults to v<workspace_version>-rc1)"
+        description: "Release tag to dry-run (e.g. v0.2.0-rc1)"
         required: false
         type: string
 
@@ -20,13 +20,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check.outputs.tag }}
-      version: ${{ steps.check.outputs.version }}
+      cargo_version: ${{ steps.check.outputs.cargo_version }}
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
       is_tag_push: ${{ steps.check.outputs.is_tag_push }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate tag against Cargo.toml workspace version
+      - name: Validate lockstep semver tag and report upstream Cargo.toml version
         id: check
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -39,17 +39,14 @@ jobs:
           if [[ "${EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             IS_TAG_PUSH="true"
-            if [[ "$TAG" != "v${CARGO_VERSION}" && "$TAG" != "v${CARGO_VERSION}-rc"* ]]; then
-              echo "Tag '${TAG}' does not match Cargo.toml workspace version '${CARGO_VERSION}' (expected v${CARGO_VERSION} or v${CARGO_VERSION}-rc*)" >&2
-              exit 1
-            fi
           else
-            TAG="${INPUT_TAG:-v${CARGO_VERSION}-rc1}"
+            TAG="${INPUT_TAG:-v0.2.0-rc1}"
             IS_TAG_PUSH="false"
-            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-              echo "Invalid release tag format: ${TAG}" >&2
-              exit 1
-            fi
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "Invalid release tag format: '${TAG}' (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rcN)" >&2
+            exit 1
           fi
 
           if [[ "$TAG" == *-* ]]; then
@@ -58,11 +55,13 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
-          echo "Validated tag=${TAG} workspace_version=${CARGO_VERSION} (prerelease=${IS_PRERELEASE}, tag_push=${IS_TAG_PUSH})"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "is_tag_push=${IS_TAG_PUSH}" >> "$GITHUB_OUTPUT"
+          echo "Validated lockstep tag=${TAG} (upstream Cargo.toml version=${CARGO_VERSION}, prerelease=${IS_PRERELEASE}, tag_push=${IS_TAG_PUSH})"
+          {
+            echo "tag=${TAG}"
+            echo "cargo_version=${CARGO_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_tag_push=${IS_TAG_PUSH}"
+          } >> "$GITHUB_OUTPUT"
 
   build-tarballs:
     name: Build Linux tarball (${{ matrix.target }})
@@ -75,9 +74,9 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ${{ vars.AMD64_RUNNER || 'ubuntu-latest' }}
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ${{ vars.ARM64_RUNNER || 'ubuntu-24.04-arm' }}
     steps:
       - name: Install native build dependencies (Debian Trixie glibc 2.41 baseline)
         run: |
@@ -171,6 +170,7 @@ jobs:
       attestations: write
     env:
       REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+      HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -213,12 +213,12 @@ jobs:
           cache-to: type=gha,scope=node-container,mode=max
 
       - name: Install cosign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign container image digest (key-based or GitHub OIDC keyless)
         id: sign
-        if: needs.verify-tag.outputs.is_tag_push == 'true' && (secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com')
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         env:
           IMAGE_NAME: ${{ fromJson(steps.meta.outputs.json).tags[0] }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
@@ -251,6 +251,8 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    env:
+      HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -265,11 +267,11 @@ jobs:
           cat SHA256SUMS
 
       - name: Install cosign
-        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign SHA256SUMS with cosign (key-based or GitHub OIDC keyless)
-        if: secrets.COSIGN_PRIVATE_KEY != '' || github.server_url == 'https://github.com'
+        if: needs.verify-tag.outputs.is_tag_push == 'true' && (env.HAS_COSIGN_KEY == 'true' || github.server_url == 'https://github.com')
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
