@@ -20,6 +20,10 @@ RUN apt-get update && \
 
 RUN rustup component add rustfmt clippy
 
-RUN curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/cargo/bin
+RUN case "$(uname -m)" in \
+      aarch64|arm64) NEXTEST_URL="https://get.nexte.st/latest/linux-arm" ;; \
+      *) NEXTEST_URL="https://get.nexte.st/latest/linux" ;; \
+    esac && \
+    curl -LsSf "$NEXTEST_URL" | tar zxf - -C /usr/local/cargo/bin
 
 WORKDIR /src

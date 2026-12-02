@@ -10,6 +10,7 @@ use p2poolv2_lib::shares::share_block::{ShareBlock, ShareHeader};
 use p2poolv2_lib::stratum::work::coinbase::{
     extract_commitment_hash_from_coinbase, extract_outputs_from_coinbase2, split_coinbase,
 };
+use std::str;
 
 fuzz_target!(|data: &[u8]| {
     let mut payee_cursor = data;
@@ -17,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = check_payees(&payees);
         let _ = payee_root(&payees);
 
-        let mut encoded = Vec::new();
+        let mut encoded = Vec::with_capacity(data.len());
         encode_payees(&payees, &mut encoded).expect("writing payees to Vec cannot fail");
         let decoded =
             decode_payees(&mut encoded.as_slice()).expect("re-encoded payees must decode");
@@ -30,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = CoinbaseProof::from_coinbase(&coinbase, payee_root(&[]));
     }
 
-    if let Ok(coinbase2_hex) = std::str::from_utf8(data) {
+    if let Ok(coinbase2_hex) = str::from_utf8(data) {
         let _ = extract_outputs_from_coinbase2(coinbase2_hex, 36);
     }
 

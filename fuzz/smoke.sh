@@ -14,7 +14,7 @@ docker run --rm \
   -v "$SRC":/src -w / \
   -v p2p-cargo:/usr/local/cargo/registry \
   -v p2p-fuzz-tools:/opt/fuzz-tools \
-  -v hbn-fuzz-target:"$TARGET_DIR" \
+  -v hbn-fuzz-target:/fuzz-target \
   -e CARGO_TARGET_DIR="$TARGET_DIR" \
   -e CARGO_TERM_COLOR=never \
   -e DEBIAN_FRONTEND=noninteractive \

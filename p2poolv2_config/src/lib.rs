@@ -315,9 +315,9 @@ impl std::fmt::Debug for ApiConfig {
 
 /// Configuration for the no-PoW load-test simulation.
 ///
-/// Only acted upon when a binary is built with the `sim` cargo feature; the
-/// field is always present in `Config` so non-sim builds parse the same config
-/// files without error.
+/// Used by `p2poolv2_sim::config::SimNodeConfig` for the `[sim]` section when
+/// running simulation binaries built with the `sim` cargo feature; non-sim
+/// `Config` rejects unknown sections including `[sim]`.
 /// See docs/simulation/load-test-plan.md.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -772,6 +772,32 @@ mod tests {
     fn unknown_key_via_env_override_is_rejected() {
         with_var("P2POOL_STRATUM__PORT", Some("3333"), || {
             assert_err!(Config::load("../config.sample.toml"));
+        });
+    }
+
+    #[test]
+    fn unknown_key_in_bitcoinrpc_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-bitcoinrpc-unknown-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let bad_config = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[bitcoinrpc]\n", "[bitcoinrpc]\nextra_rpc_key = true\n");
+        std::fs::write(&path, bad_config).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_err!(result);
+    }
+
+    #[test]
+    fn p2pool_logging_console_env_is_accepted() {
+        with_var("P2POOL_LOGGING__CONSOLE", Some("1"), || {
+            let config = Config::load("../config.sample.toml").unwrap();
+            assert_eq!(config.logging.console, Some(true));
         });
     }
 

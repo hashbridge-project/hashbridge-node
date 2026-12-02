@@ -95,7 +95,8 @@ LABEL org.opencontainers.image.source=https://github.com/p2poolv2/p2poolv2
 LABEL org.opencontainers.image.description="P2Poolv2 is a peer-to-peer Bitcoin mining pool where miners coordinate directly and verify their rewards without centralized operators."
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
-RUN useradd -r -u 10001 -m p2poolv2 \
+RUN groupadd -r -g 10001 p2poolv2 \
+    && useradd -r -u 10001 -g p2poolv2 -s /usr/sbin/nologin -d /p2poolv2 p2poolv2 \
     && chown -R p2poolv2:p2poolv2 /p2poolv2 \
     && chmod 0644 /etc/p2poolv2/config.toml
 
