@@ -479,10 +479,16 @@ impl Node {
         candidates.extend(connected_reachable);
         candidates.extend(dynamic_reachable);
 
-        let addresses = pex::filter_addresses_for_gossip(
+        let requester_scope = pex::effective_peer_scope(
+            self.connection_tracker.peer_ip(requester_peer_id),
+            self.connection_tracker
+                .is_outbound_dns_peer(requester_peer_id),
+            self.allow_private_pex,
+        );
+        let addresses = pex::filter_addresses_for_gossip_with_scope(
             &candidates,
             requester_peer_id,
-            self.connection_tracker.peer_ip(requester_peer_id),
+            requester_scope,
             self.connection_tracker
                 .peer_reachable_endpoint(requester_peer_id),
             self.swarm.local_peer_id(),
@@ -502,11 +508,15 @@ impl Node {
         if !self.pex_enabled {
             return;
         }
-        let sender_ip = self.connection_tracker.peer_ip(&sender_peer);
+        let sender_scope = pex::effective_peer_scope(
+            self.connection_tracker.peer_ip(&sender_peer),
+            self.connection_tracker.is_outbound_dns_peer(&sender_peer),
+            self.allow_private_pex,
+        );
         let local_peer_id = *self.swarm.local_peer_id();
-        let accepted = pex::filter_received_peer_addresses(
+        let accepted = pex::filter_received_peer_addresses_with_scope(
             &raw_addresses,
-            sender_ip,
+            sender_scope,
             &local_peer_id,
             &self.local_listen_endpoints,
             self.connection_tracker.blocked_ips_ref(),
@@ -792,10 +802,11 @@ impl Node {
                     "Identified Peer {} on connection {} with protocol version {}",
                     peer_id, connection_id, info.protocol_version
                 );
-                if let Some(reachable_addr) = self
-                    .connection_tracker
-                    .record_peer_listen_addrs(&peer_id, &info.listen_addrs)
-                {
+                if let Some(reachable_addr) = self.connection_tracker.record_peer_listen_addrs(
+                    &peer_id,
+                    &info.listen_addrs,
+                    self.allow_private_pex,
+                ) {
                     debug!("Recorded reachable listen address {reachable_addr} for peer {peer_id}");
                 }
                 if self.pex_enabled && !self.pex_query_state.contains_key(&peer_id) {
@@ -888,6 +899,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::ChainStoreHandle;
+    use super::Message;
     use super::P2PoolBehaviourEvent;
     use crate::config::{
         ApiConfig, Config, LoggingConfig, NetworkConfig, StoreConfig, StratumConfig,
@@ -899,9 +911,11 @@ mod tests {
     use crate::node::validation_worker::create_validation_channel;
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
-    use libp2p::PeerId;
+    use libp2p::core::transport::PortUse;
+    use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
     use libp2p::swarm::{ConnectionId, SwarmEvent};
+    use libp2p::{Multiaddr, PeerId};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1238,5 +1252,43 @@ mod tests {
         node.handle_swarm_event(connection_closed(peer, 2, 0))
             .unwrap();
         assert!(!node.request_response_handler.has_peer(&peer));
+    }
+
+    #[tokio::test]
+    async fn test_outbound_dns_peer_private_pex_receive_and_gossip() {
+        let mut config = build_test_config("/ip4/0.0.0.0/tcp/0");
+        config.network.pex_allow_private = Some(true);
+        let mut node = build_test_node(config);
+
+        let node_a = PeerId::random();
+        let node_c = PeerId::random();
+        let node_d = PeerId::random();
+        let dns_endpoint = ConnectedPoint::Dialer {
+            address: "/dns4/node-a/tcp/6884".parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::New,
+        };
+        node.connection_tracker
+            .handle_established(node_a, &dns_endpoint);
+        assert!(node.connection_tracker.is_outbound_dns_peer(&node_a));
+
+        // Before identify completes, fallback scope admits private (non-loopback) PEX.
+        let node_c_addr = format!("/ip4/172.18.0.3/tcp/6884/p2p/{node_c}");
+        node.handle_learned_peer_addresses(
+            node_a,
+            vec![node_c_addr.clone(), "/ip4/127.0.0.1/tcp/6884".to_string()],
+        );
+        assert_eq!(node.peer_reconnector.dynamic_peer_count(), 1);
+
+        // Gossip response to an outbound /dns4 peer also includes private reachable peers.
+        let node_d_addr: Multiaddr = format!("/ip4/172.18.0.4/tcp/6884/p2p/{node_d}")
+            .parse()
+            .unwrap();
+        node.peer_reconnector.add_dynamic_peer(node_d_addr, true);
+        let response = node.build_peer_addresses_response(&node_a);
+        assert_eq!(
+            response,
+            Message::PeerAddresses(vec![format!("/ip4/172.18.0.4/tcp/6884/p2p/{node_d}")])
+        );
     }
 }
