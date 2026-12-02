@@ -26,13 +26,16 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::validation::ShareValidator;
 use crate::utils::time_provider::SystemTimeProvider;
 use libp2p::PeerId;
-use libp2p::request_response::ResponseChannel;
+use libp2p::request_response::{OutboundRequestId, ResponseChannel};
 use libp2p::swarm::ConnectionId;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
+
+/// Upper bound on tracked in-flight `GetPeerAddresses` outbound requests.
+const MAX_PENDING_PEX_REQUESTS: usize = 256;
 
 /// Handles request-response events from the libp2p network.
 ///
@@ -68,6 +71,9 @@ pub struct RequestResponseHandler<C: Send + Sync> {
     inbound_failures_total: u64,
     /// Responses dropped on a full or closed worker queue, for P2P health metrics.
     responses_dropped_total: u64,
+    /// In-flight outbound `GetPeerAddresses` requests mapped to their target peer
+    /// so `Message::PeerAddresses` responses are accepted only when solicited.
+    pending_pex_requests: HashMap<OutboundRequestId, PeerId>,
 }
 
 /// Implementation of ResponseChannel<Message>, used in production.
@@ -100,6 +106,7 @@ impl RequestResponseHandler<ResponseChannel<Message>> {
             outbound_failures_total: 0,
             inbound_failures_total: 0,
             responses_dropped_total: 0,
+            pending_pex_requests: HashMap::with_capacity(16),
         }
     }
 
@@ -140,7 +147,7 @@ impl RequestResponseHandler<ResponseChannel<Message>> {
                     "Received response {} for request {} from peer {} on connection {}",
                     response, request_id, peer, connection_id
                 );
-                self.dispatch_response(peer, connection_id, response)
+                self.dispatch_response_with_id(peer, connection_id, Some(request_id), response)
             }
             RequestResponseEvent::OutboundFailure {
                 peer,
@@ -149,10 +156,17 @@ impl RequestResponseHandler<ResponseChannel<Message>> {
                 error: failure_error,
             } => {
                 self.outbound_failures_total += 1;
-                warn!(
-                    "Outbound failure from peer {} on connection {}, request_id: {}, error: {:?}",
-                    peer, connection_id, request_id, failure_error
-                );
+                if self.pending_pex_requests.remove(&request_id).is_some() {
+                    debug!(
+                        "Outbound GetPeerAddresses request {} to peer {} on connection {} failed (peer may not support PEX): {:?}",
+                        request_id, peer, connection_id, failure_error
+                    );
+                } else {
+                    warn!(
+                        "Outbound failure from peer {} on connection {}, request_id: {}, error: {:?}",
+                        peer, connection_id, request_id, failure_error
+                    );
+                }
                 Ok(())
             }
             RequestResponseEvent::InboundFailure {
@@ -236,15 +250,41 @@ impl<C: Send + Sync + 'static> RequestResponseHandler<C> {
         self.peer_handles.contains_key(peer_id)
     }
 
+    /// Record an outbound `GetPeerAddresses` request so its matching
+    /// `PeerAddresses` response is recognized as solicited.
+    pub fn record_outbound_pex_request(&mut self, request_id: OutboundRequestId, peer_id: PeerId) {
+        if self.pending_pex_requests.len() >= MAX_PENDING_PEX_REQUESTS
+            && let Some(evicted) = self.pending_pex_requests.keys().next().copied()
+        {
+            self.pending_pex_requests.remove(&evicted);
+        }
+        self.pending_pex_requests.insert(request_id, peer_id);
+    }
+
+    /// Consume a pending `GetPeerAddresses` entry if it matches `(request_id, peer_id)`.
+    fn consume_pending_pex_request(
+        &mut self,
+        request_id: OutboundRequestId,
+        peer_id: PeerId,
+    ) -> bool {
+        if self.pending_pex_requests.get(&request_id) == Some(&peer_id) {
+            self.pending_pex_requests.remove(&request_id);
+            return true;
+        }
+        false
+    }
+
     /// Remove all state for a disconnected peer.
     ///
     /// Drops the peer handle, which closes the channel and causes
     /// the peer's service task to exit. Also removes peer block
-    /// knowledge and notifies the block fetcher so it stops sending
-    /// requests to this peer.
+    /// knowledge, clears pending PEX requests, and notifies the block
+    /// fetcher so it stops sending requests to this peer.
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         self.peer_handles.remove(peer_id);
         self.peer_block_knowledge.remove_peer(peer_id);
+        self.pending_pex_requests
+            .retain(|_, pending_peer| pending_peer != peer_id);
         // try_send, not an awaited send: this runs on the node's event loop, so
         // it must not block. A full or closed fetcher channel is tolerable --
         // its in-flight requests to the peer time out and are retried, and the
@@ -354,12 +394,47 @@ impl<C: Send + Sync + 'static> RequestResponseHandler<C> {
     ///
     /// `connection_id` identifies the libp2p connection the response arrived
     /// on and is logged on the error path.
+    #[cfg(test)]
     fn dispatch_response(
         &mut self,
         peer: PeerId,
         connection_id: ConnectionId,
         response: Message,
     ) -> Result<(), Box<dyn Error>> {
+        self.dispatch_response_with_id(peer, connection_id, None, response)
+    }
+
+    /// Dispatch a response with its `OutboundRequestId` so `PeerAddresses`
+    /// payloads are only forwarded when solicited by an outstanding
+    /// `GetPeerAddresses` request to the same peer.
+    fn dispatch_response_with_id(
+        &mut self,
+        peer: PeerId,
+        connection_id: ConnectionId,
+        request_id: Option<OutboundRequestId>,
+        response: Message,
+    ) -> Result<(), Box<dyn Error>> {
+        if matches!(response, Message::PeerAddresses(_)) {
+            let solicited = request_id.is_some_and(|id| self.consume_pending_pex_request(id, peer));
+            if !solicited {
+                warn!(
+                    "Dropping unexpected PeerAddresses response from peer {} on connection {}: no matching GetPeerAddresses request",
+                    peer, connection_id
+                );
+                return Ok(());
+            }
+        } else if let Some(id) = request_id
+            && self.pending_pex_requests.remove(&id).is_some()
+        {
+            debug!(
+                "Peer {} answered GetPeerAddresses request {} with {} on connection {}",
+                peer,
+                id,
+                response.message_type(),
+                connection_id
+            );
+        }
+
         self.record_peer_knowledge(&peer, &response);
 
         // Hand the response to the response worker rather than processing it
@@ -475,6 +550,7 @@ mod tests {
             outbound_failures_total: 0,
             inbound_failures_total: 0,
             responses_dropped_total: 0,
+            pending_pex_requests: HashMap::with_capacity(16),
         };
         (handler, response_worker_rx)
     }
@@ -1026,5 +1102,30 @@ mod tests {
                 .peer_knows_block(&peer_id, &block_hash)
         );
         assert!(!handler.peer_handles.contains_key(&peer_id));
+    }
+
+    #[tokio::test]
+    async fn test_unsolicited_peer_addresses_response_is_dropped() {
+        let (swarm_tx, _swarm_rx) = mpsc::channel(32);
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_clone()
+            .returning(ChainStoreHandle::default);
+        let (mut handler, mut response_worker_rx) = build_test_handler_parts(
+            chain_store_handle,
+            swarm_tx,
+            Arc::new(crate::shares::validation::MockDefaultShareValidator::default()),
+        );
+
+        let peer_id = PeerId::random();
+        let response = Message::PeerAddresses(vec!["/ip4/1.1.1.10/tcp/6884".to_string()]);
+        handler
+            .dispatch_response(peer_id, ConnectionId::new_unchecked(1), response)
+            .unwrap();
+
+        assert!(
+            response_worker_rx.try_recv().is_err(),
+            "Unsolicited PeerAddresses response must be dropped"
+        );
     }
 }

@@ -404,22 +404,24 @@ impl Store {
     /// following each uncle's own uncles until no new missing bodies
     /// are found.
     fn collect_missing_uncle_blocks(&self, blockhashes: &[BlockHash]) -> Vec<BlockHash> {
-        let mut missing_uncles: Vec<BlockHash> = Vec::new();
+        let scanned_set: HashSet<BlockHash> = blockhashes.iter().copied().collect();
+        let mut seen_missing: HashSet<BlockHash> = HashSet::with_capacity(64);
+        let mut missing_uncles: Vec<BlockHash> = Vec::with_capacity(64);
 
         // First pass: scan uncles of all provided blockhashes
         for blockhash in blockhashes {
-            let Ok(Some(header)) = self.get_share_header(blockhash) else {
-                continue;
-            };
-            for uncle_hash in &header.uncles {
-                if !self.share_block_exists(uncle_hash)
-                    && !missing_uncles.contains(uncle_hash)
-                    && !blockhashes.contains(uncle_hash)
-                {
-                    debug!(
-                        "collect_missing_uncle_blocks: uncle {uncle_hash} missing body (referenced by {blockhash})"
-                    );
-                    missing_uncles.push(*uncle_hash);
+            if let Ok(Some(header)) = self.get_share_header(blockhash) {
+                for uncle_hash in &header.uncles {
+                    if !scanned_set.contains(uncle_hash)
+                        && !seen_missing.contains(uncle_hash)
+                        && !self.share_block_exists(uncle_hash)
+                    {
+                        debug!(
+                            "collect_missing_uncle_blocks: uncle {uncle_hash} missing body (referenced by {blockhash})"
+                        );
+                        seen_missing.insert(*uncle_hash);
+                        missing_uncles.push(*uncle_hash);
+                    }
                 }
             }
         }
@@ -427,34 +429,29 @@ impl Store {
         // Recursive passes: each newly discovered missing uncle may
         // itself reference further uncles whose bodies are also missing.
         let mut scan_start = 0;
-        loop {
+        while scan_start < missing_uncles.len() {
             let scan_end = missing_uncles.len();
-            if scan_start >= scan_end {
-                return missing_uncles;
-            }
-
-            let mut new_uncles: Vec<BlockHash> = Vec::new();
             for index in scan_start..scan_end {
                 let uncle_hash = missing_uncles[index];
-                let Ok(Some(header)) = self.get_share_header(&uncle_hash) else {
-                    continue;
-                };
-                for nested_uncle in &header.uncles {
-                    if !self.share_block_exists(nested_uncle)
-                        && !missing_uncles.contains(nested_uncle)
-                        && !blockhashes.contains(nested_uncle)
-                        && !new_uncles.contains(nested_uncle)
-                    {
-                        debug!(
-                            "collect_missing_uncle_blocks: nested uncle {nested_uncle} missing body (referenced by {uncle_hash})"
-                        );
-                        new_uncles.push(*nested_uncle);
+                if let Ok(Some(header)) = self.get_share_header(&uncle_hash) {
+                    for nested_uncle in &header.uncles {
+                        if !scanned_set.contains(nested_uncle)
+                            && !seen_missing.contains(nested_uncle)
+                            && !self.share_block_exists(nested_uncle)
+                        {
+                            debug!(
+                                "collect_missing_uncle_blocks: nested uncle {nested_uncle} missing body (referenced by {uncle_hash})"
+                            );
+                            seen_missing.insert(*nested_uncle);
+                            missing_uncles.push(*nested_uncle);
+                        }
                     }
                 }
             }
             scan_start = scan_end;
-            missing_uncles.extend(new_uncles);
         }
+
+        missing_uncles
     }
 
     /// Check if a blockhash is both on the candidate chain and BlockValid.

@@ -2,16 +2,23 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-/// Manages reconnection attempts to configured dial_peers with exponential backoff.
-///
-/// When a peer disconnects or a dial fails, the reconnector schedules a retry
-/// with increasing delays (capped at RECONNECT_MAX_DELAY_SECS). A dial fails
-/// either at once or, once started, with an outgoing connection error. On
-/// successful connection, the backoff resets for that peer.
-use std::time::Duration;
+//! Manages reconnection attempts to static `dial_peers` and dynamic peers
+//! learned from PEX, DNS seeds, and persisted peer storage.
+//!
+//! Static `dial_peers` stay pinned permanently and are always dialed with
+//! exponential backoff (capped at `RECONNECT_MAX_DELAY_SECS`). Dynamic peers
+//! are bounded by `max_known_peers`, dialed only while active outbound
+//! connections are below `target_outbound_peers`, and evicted after
+//! `MAX_DYNAMIC_DIAL_FAILURES` consecutive failures.
 
-use libp2p::Multiaddr;
+use crate::node::pex::{
+    IpScope, classify_ip, extract_endpoint_from_multiaddr, extract_peer_id_from_multiaddr,
+};
 use libp2p::swarm::DialError;
+use libp2p::{Multiaddr, PeerId};
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -24,7 +31,55 @@ const RECONNECT_MAX_DELAY_SECS: u64 = 300;
 /// How often the reconnect check runs
 const RECONNECT_CHECK_INTERVAL_SECS: u64 = 5;
 
-/// Backoff state for a single dial_peer address
+/// Default target outbound peer count when constructed via `PeerReconnector::new`.
+const DEFAULT_TARGET_OUTBOUND_PEERS: u32 = 8;
+
+/// Default maximum dynamic peer table size when constructed via `PeerReconnector::new`.
+const DEFAULT_MAX_KNOWN_PEERS: usize = 256;
+
+/// Consecutive dial failures after which a dynamic peer is evicted from the
+/// peer table to make room for fresh peers.
+pub const MAX_DYNAMIC_DIAL_FAILURES: u32 = 6;
+
+/// Maximum dynamic peers allowed from a single public subnet (IPv4 /16 or
+/// IPv6 /32) to prevent a single hosting prefix from eclipsing the peer table.
+/// Loopback and private addresses are exempt so local multi-node tests and LAN
+/// deployments are unaffected.
+pub const MAX_DYNAMIC_PEERS_PER_SUBNET: usize = 4;
+
+/// Public subnet bucket used to cap dynamic peers from the same IPv4 /16 or
+/// IPv6 /32 prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicSubnetBucket {
+    Ipv4Slash16(u8, u8),
+    Ipv6Slash32(u16, u16),
+}
+
+/// Extract the public subnet bucket for `address`, or `None` for loopback,
+/// private, or non-IP multiaddrs (which are not subject to the public cap).
+fn public_subnet_bucket(address: &Multiaddr) -> Option<PublicSubnetBucket> {
+    let (ip, _) = extract_endpoint_from_multiaddr(address)?;
+    if classify_ip(ip) != IpScope::Public {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(ipv4) => {
+            let octets = ipv4.octets();
+            Some(PublicSubnetBucket::Ipv4Slash16(octets[0], octets[1]))
+        }
+        IpAddr::V6(ipv6) => {
+            if let Some(mapped_v4) = ipv6.to_ipv4_mapped() {
+                let octets = mapped_v4.octets();
+                Some(PublicSubnetBucket::Ipv4Slash16(octets[0], octets[1]))
+            } else {
+                let segments = ipv6.segments();
+                Some(PublicSubnetBucket::Ipv6Slash32(segments[0], segments[1]))
+            }
+        }
+    }
+}
+
+/// Backoff state for a single dial address.
 struct PeerBackoff {
     address: Multiaddr,
     current_delay: Duration,
@@ -72,16 +127,95 @@ impl PeerBackoff {
     }
 }
 
-/// Tracks dial_peers and manages reconnection with exponential backoff.
+/// Entry in the bounded dynamic peer table learned via PEX, DNS seeds, or
+/// persisted storage.
+struct DynamicPeerEntry {
+    backoff: PeerBackoff,
+    consecutive_failures: u32,
+    /// True once this address has succeeded in an outbound connection or been
+    /// loaded from a persisted reachable-peers file.
+    reachable: bool,
+}
+
+impl DynamicPeerEntry {
+    fn new(address: Multiaddr, reachable: bool) -> Self {
+        Self {
+            backoff: PeerBackoff::new(address),
+            consecutive_failures: 0,
+            reachable,
+        }
+    }
+}
+
+/// Whether two multiaddrs refer to the same peer endpoint (exact match or
+/// identical `(ip, tcp_port)`).
+fn same_peer_address(left: &Multiaddr, right: &Multiaddr) -> bool {
+    if left == right {
+        return true;
+    }
+    match (
+        extract_endpoint_from_multiaddr(left),
+        extract_endpoint_from_multiaddr(right),
+    ) {
+        (Some(left_endpoint), Some(right_endpoint)) => left_endpoint == right_endpoint,
+        _ => false,
+    }
+}
+
+/// Whether `address` is already represented in the connected addresses,
+/// connected endpoints, or connected peer IDs.
+fn is_address_connected(
+    address: &Multiaddr,
+    connected_addresses: &[Multiaddr],
+    connected_endpoints: &HashSet<(IpAddr, u16)>,
+    connected_peer_ids: &HashSet<PeerId>,
+) -> bool {
+    if connected_addresses.contains(address) {
+        return true;
+    }
+    if let Some(endpoint) = extract_endpoint_from_multiaddr(address)
+        && connected_endpoints.contains(&endpoint)
+    {
+        return true;
+    }
+    if let Some(peer_id) = extract_peer_id_from_multiaddr(address)
+        && connected_peer_ids.contains(&peer_id)
+    {
+        return true;
+    }
+    false
+}
+
+/// Tracks static `dial_peers` and dynamic peers and manages reconnection with
+/// exponential backoff.
 pub struct PeerReconnector {
-    peers: Vec<PeerBackoff>,
+    static_peers: Vec<PeerBackoff>,
+    dynamic_peers: Vec<DynamicPeerEntry>,
+    target_outbound_peers: u32,
+    max_known_peers: usize,
+    dirty: bool,
 }
 
 impl PeerReconnector {
-    /// Create a reconnector from the configured dial_peer address strings.
-    /// Invalid multiaddrs are logged and skipped.
+    /// Create a reconnector from the configured `dial_peers` address strings
+    /// using default dynamic peer limits. Invalid multiaddrs are logged and
+    /// skipped.
     pub fn new(dial_peers: &[String]) -> Self {
-        let peers = dial_peers
+        Self::with_limits(
+            dial_peers,
+            DEFAULT_TARGET_OUTBOUND_PEERS,
+            DEFAULT_MAX_KNOWN_PEERS,
+        )
+    }
+
+    /// Create a reconnector with explicit `target_outbound_peers` and
+    /// `max_known_peers` bounds for dynamic peers.
+    pub fn with_limits(
+        dial_peers: &[String],
+        target_outbound_peers: u32,
+        max_known_peers: usize,
+    ) -> Self {
+        let static_peers = dial_peers
             .iter()
             .filter_map(|addr_str| match addr_str.parse::<Multiaddr>() {
                 Ok(addr) => Some(PeerBackoff::new(addr)),
@@ -95,7 +229,13 @@ impl PeerReconnector {
                 }
             })
             .collect();
-        Self { peers }
+        Self {
+            static_peers,
+            dynamic_peers: Vec::with_capacity(max_known_peers.min(32)),
+            target_outbound_peers,
+            max_known_peers,
+            dirty: false,
+        }
     }
 
     /// Returns the check interval for the reconnect timer.
@@ -103,40 +243,287 @@ impl PeerReconnector {
         Duration::from_secs(RECONNECT_CHECK_INTERVAL_SECS)
     }
 
-    /// Returns true if there are dial_peers configured for reconnection.
+    /// Returns true if there are any static or dynamic peers to manage.
     pub fn has_peers(&self) -> bool {
-        !self.peers.is_empty()
+        !self.static_peers.is_empty() || !self.dynamic_peers.is_empty()
+    }
+
+    /// Number of dynamic peers currently in the bounded table.
+    pub fn dynamic_peer_count(&self) -> usize {
+        self.dynamic_peers.len()
+    }
+
+    /// Configured target number of outbound peer connections.
+    pub fn target_outbound_peers(&self) -> u32 {
+        self.target_outbound_peers
+    }
+
+    /// Insert a dynamic peer address into the bounded table if it is not
+    /// already present as a static or dynamic peer.
+    ///
+    /// When the table is at `max_known_peers`, unproven entries with the most
+    /// failures are evicted first; proven reachable peers are never evicted
+    /// solely to admit newly gossiped unproven addresses.
+    pub fn add_dynamic_peer(&mut self, address: Multiaddr, mark_reachable: bool) -> bool {
+        if self.max_known_peers == 0 {
+            return false;
+        }
+        if self
+            .static_peers
+            .iter()
+            .any(|peer| same_peer_address(&peer.address, &address))
+        {
+            return false;
+        }
+        if let Some(existing) = self
+            .dynamic_peers
+            .iter_mut()
+            .find(|entry| same_peer_address(&entry.backoff.address, &address))
+        {
+            if mark_reachable && !existing.reachable {
+                existing.reachable = true;
+                self.dirty = true;
+            }
+            return false;
+        }
+
+        if let Some(bucket) = public_subnet_bucket(&address) {
+            let same_subnet_count = self
+                .dynamic_peers
+                .iter()
+                .filter(|entry| public_subnet_bucket(&entry.backoff.address) == Some(bucket))
+                .count();
+            if same_subnet_count >= MAX_DYNAMIC_PEERS_PER_SUBNET {
+                if !mark_reachable {
+                    return false;
+                }
+                let replaceable = self
+                    .dynamic_peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        !entry.reachable
+                            && public_subnet_bucket(&entry.backoff.address) == Some(bucket)
+                    })
+                    .max_by_key(|(_, entry)| entry.consecutive_failures)
+                    .map(|(index, _)| index);
+                match replaceable {
+                    Some(index) => {
+                        self.dynamic_peers.swap_remove(index);
+                    }
+                    None => return false,
+                }
+            }
+        }
+
+        if self.dynamic_peers.len() >= self.max_known_peers {
+            let eviction_index = self.select_eviction_index(mark_reachable);
+            match eviction_index {
+                Some(index) => {
+                    let removed = self.dynamic_peers.swap_remove(index);
+                    if removed.reachable {
+                        self.dirty = true;
+                    }
+                }
+                None => return false,
+            }
+        }
+
+        if mark_reachable {
+            self.dirty = true;
+        }
+        self.dynamic_peers
+            .push(DynamicPeerEntry::new(address, mark_reachable));
+        true
+    }
+
+    /// Insert multiple dynamic peer addresses, returning how many new entries
+    /// were added.
+    pub fn add_dynamic_peers(
+        &mut self,
+        addresses: impl IntoIterator<Item = Multiaddr>,
+        mark_reachable: bool,
+    ) -> usize {
+        let mut added = 0;
+        for address in addresses {
+            if self.add_dynamic_peer(address, mark_reachable) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Pick an index in `dynamic_peers` to evict when at capacity.
+    fn select_eviction_index(&self, incoming_reachable: bool) -> Option<usize> {
+        let worst_unproven = self
+            .dynamic_peers
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.reachable)
+            .max_by_key(|(_, entry)| entry.consecutive_failures)
+            .map(|(index, _)| index);
+        if worst_unproven.is_some() {
+            return worst_unproven;
+        }
+        if incoming_reachable {
+            return self
+                .dynamic_peers
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.consecutive_failures)
+                .map(|(index, _)| index);
+        }
+        self.dynamic_peers
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.consecutive_failures > 0)
+            .max_by_key(|(_, entry)| entry.consecutive_failures)
+            .map(|(index, _)| index)
+    }
+
+    /// Return reachable dynamic peer addresses suitable for persistence or PEX
+    /// gossip fallback.
+    pub fn reachable_dynamic_addresses(&self) -> Vec<Multiaddr> {
+        let mut result = Vec::with_capacity(self.dynamic_peers.len());
+        for entry in &self.dynamic_peers {
+            if entry.reachable {
+                result.push(entry.backoff.address.clone());
+            }
+        }
+        result
+    }
+
+    /// Returns true when reachable dynamic peers have changed since the last save.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Return whether reachable dynamic peer state changed since the last save,
+    /// clearing the dirty flag.
+    pub fn take_dirty(&mut self) -> bool {
+        let was_dirty = self.dirty;
+        self.dirty = false;
+        was_dirty
+    }
+
+    /// Returns static and dynamic addresses ready for a dial attempt.
+    ///
+    /// Static `dial_peers` are always dialed when ready and unconnected.
+    /// Dynamic peers are dialed only while `active_outbound_count` is below
+    /// `target_outbound_peers`.
+    pub fn addresses_to_dial(
+        &mut self,
+        connected_addresses: &[Multiaddr],
+        connected_peer_ids: &HashSet<PeerId>,
+        active_outbound_count: u32,
+    ) -> Vec<Multiaddr> {
+        let connected_endpoints: HashSet<(IpAddr, u16)> = connected_addresses
+            .iter()
+            .filter_map(extract_endpoint_from_multiaddr)
+            .collect();
+
+        let mut result =
+            Vec::with_capacity(self.static_peers.len() + self.target_outbound_peers as usize);
+        for peer_backoff in &mut self.static_peers {
+            if peer_backoff.is_ready()
+                && !is_address_connected(
+                    &peer_backoff.address,
+                    connected_addresses,
+                    &connected_endpoints,
+                    connected_peer_ids,
+                )
+            {
+                result.push(peer_backoff.address.clone());
+                peer_backoff.schedule_next_attempt();
+            }
+        }
+
+        let mut remaining_dynamic_slots =
+            self.target_outbound_peers
+                .saturating_sub(active_outbound_count) as usize;
+        for entry in &mut self.dynamic_peers {
+            if remaining_dynamic_slots > 0
+                && entry.backoff.is_ready()
+                && !is_address_connected(
+                    &entry.backoff.address,
+                    connected_addresses,
+                    &connected_endpoints,
+                    connected_peer_ids,
+                )
+            {
+                result.push(entry.backoff.address.clone());
+                entry.backoff.schedule_next_attempt();
+                remaining_dynamic_slots -= 1;
+            }
+        }
+
+        result
     }
 
     /// Returns addresses that are ready for a reconnect attempt and are not
     /// currently connected. Each returned address has its next attempt scheduled
     /// so it will not be returned again until the backoff expires.
     pub fn addresses_to_reconnect(&mut self, connected_addresses: &[Multiaddr]) -> Vec<Multiaddr> {
-        let mut result = Vec::new();
-        for peer_backoff in &mut self.peers {
-            if peer_backoff.is_ready() && !connected_addresses.contains(&peer_backoff.address) {
-                result.push(peer_backoff.address.clone());
-                peer_backoff.schedule_next_attempt();
-            }
-        }
-        result
+        self.addresses_to_dial(connected_addresses, &HashSet::new(), 0)
     }
 
     /// Record a failed dial attempt for the given address.
+    ///
+    /// Static peers back off exponentially and are never evicted. Dynamic peers
+    /// back off and are evicted once they hit `MAX_DYNAMIC_DIAL_FAILURES`
+    /// consecutive failures.
     pub fn record_dial_failure(&mut self, address: &Multiaddr) {
         if let Some(peer_backoff) = self
-            .peers
+            .static_peers
             .iter_mut()
-            .find(|peer_backoff| peer_backoff.address == *address)
+            .find(|peer_backoff| same_peer_address(&peer_backoff.address, address))
         {
             peer_backoff.record_failure();
+            return;
+        }
+
+        if let Some(index) = self
+            .dynamic_peers
+            .iter()
+            .position(|entry| same_peer_address(&entry.backoff.address, address))
+        {
+            let entry = &mut self.dynamic_peers[index];
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.backoff.record_failure();
+            if entry.consecutive_failures >= MAX_DYNAMIC_DIAL_FAILURES {
+                let evicted = self.dynamic_peers.swap_remove(index);
+                warn!(
+                    address = %evicted.backoff.address,
+                    failures = evicted.consecutive_failures,
+                    "Evicting dynamic peer after repeated dial failures"
+                );
+                if evicted.reachable {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Immediately evict a dynamic peer address (for example when a dial hits
+    /// our own local peer ID). Static peers are never evicted.
+    fn evict_dynamic_peer(&mut self, address: &Multiaddr) {
+        if let Some(index) = self
+            .dynamic_peers
+            .iter()
+            .position(|entry| same_peer_address(&entry.backoff.address, address))
+        {
+            let evicted = self.dynamic_peers.swap_remove(index);
+            if evicted.reachable {
+                self.dirty = true;
+            }
         }
     }
 
     /// Record a dial that started but did not connect, as reported by an
-    /// outgoing connection error. Each configured address the error names
-    /// backs off as after a failed dial; other addresses are ignored, as are
-    /// errors that name none (a dial denied by a connection limit or aborted).
+    /// outgoing connection error. Each configured or dynamic address the error
+    /// names backs off as after a failed dial; other addresses are ignored, as
+    /// are errors that name none (a dial denied by a connection limit or
+    /// aborted).
     pub fn record_connection_error(&mut self, error: &DialError) {
         match error {
             DialError::Transport(attempts) => {
@@ -144,7 +531,11 @@ impl PeerReconnector {
                     self.record_dial_failure(address);
                 }
             }
-            DialError::WrongPeerId { address, .. } | DialError::LocalPeerId { address } => {
+            DialError::WrongPeerId { address, .. } => {
+                self.record_dial_failure(address);
+            }
+            DialError::LocalPeerId { address } => {
+                self.evict_dynamic_peer(address);
                 self.record_dial_failure(address);
             }
             _ => {}
@@ -154,11 +545,24 @@ impl PeerReconnector {
     /// Reset backoff for the given address after a successful connection.
     pub fn record_dial_success(&mut self, address: &Multiaddr) {
         if let Some(peer_backoff) = self
-            .peers
+            .static_peers
             .iter_mut()
-            .find(|peer_backoff| peer_backoff.address == *address)
+            .find(|peer_backoff| same_peer_address(&peer_backoff.address, address))
         {
             peer_backoff.reset_backoff();
+            return;
+        }
+        if let Some(entry) = self
+            .dynamic_peers
+            .iter_mut()
+            .find(|entry| same_peer_address(&entry.backoff.address, address))
+        {
+            entry.backoff.reset_backoff();
+            entry.consecutive_failures = 0;
+            if !entry.reachable {
+                entry.reachable = true;
+                self.dirty = true;
+            }
         }
     }
 }
@@ -367,5 +771,128 @@ mod tests {
     async fn empty_dial_peers_has_no_peers() {
         let reconnector = PeerReconnector::new(&[]);
         assert!(!reconnector.has_peers());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_peers_respect_target_outbound_limit() {
+        let mut reconnector =
+            PeerReconnector::with_limits(&["/ip4/127.0.0.1/tcp/6884".to_string()], 2, 16);
+        let dyn1: Multiaddr = "/ip4/127.0.0.1/tcp/6885".parse().unwrap();
+        let dyn2: Multiaddr = "/ip4/127.0.0.1/tcp/6886".parse().unwrap();
+        let dyn3: Multiaddr = "/ip4/127.0.0.1/tcp/6887".parse().unwrap();
+        assert!(reconnector.add_dynamic_peer(dyn1.clone(), false));
+        assert!(reconnector.add_dynamic_peer(dyn2.clone(), false));
+        assert!(reconnector.add_dynamic_peer(dyn3, false));
+
+        // With 1 outbound already active and target=2, static peer is dialed
+        // plus at most 1 dynamic peer.
+        let dialed = reconnector.addresses_to_dial(&[], &HashSet::new(), 1);
+        assert_eq!(dialed.len(), 2);
+        assert_eq!(
+            dialed[0],
+            "/ip4/127.0.0.1/tcp/6884".parse::<Multiaddr>().unwrap()
+        );
+        assert_eq!(dialed[1], dyn1);
+
+        // At or above target (2), dynamic peers are not dialed.
+        let static_connected: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+        let dialed_at_target =
+            reconnector.addresses_to_dial(&[static_connected, dyn1], &HashSet::new(), 2);
+        assert!(dialed_at_target.is_empty());
+
+        // Dropping below target (1) dials the next ready dynamic peer.
+        let dialed_next = reconnector.addresses_to_dial(
+            &["/ip4/127.0.0.1/tcp/6884".parse().unwrap()],
+            &HashSet::new(),
+            1,
+        );
+        assert_eq!(dialed_next, vec![dyn2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_peer_evicted_after_max_consecutive_failures() {
+        let static_addr: Multiaddr = "/ip4/127.0.0.1/tcp/6884".parse().unwrap();
+        let dynamic_addr: Multiaddr = "/ip4/127.0.0.1/tcp/6885".parse().unwrap();
+        let mut reconnector = PeerReconnector::with_limits(&[static_addr.to_string()], 8, 16);
+        assert!(reconnector.add_dynamic_peer(dynamic_addr.clone(), false));
+        assert_eq!(reconnector.dynamic_peer_count(), 1);
+
+        // Static peer survives MAX_DYNAMIC_DIAL_FAILURES failures.
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        reconnector.record_dial_failure(&static_addr);
+        assert!(reconnector.has_peers());
+
+        // Dynamic peer is evicted on its 6th consecutive failure.
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        reconnector.record_dial_failure(&dynamic_addr);
+        assert_eq!(reconnector.dynamic_peer_count(), 1);
+
+        reconnector.record_dial_failure(&dynamic_addr);
+        assert_eq!(reconnector.dynamic_peer_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_peer_table_bounded_and_protects_reachable_peers() {
+        let mut reconnector = PeerReconnector::with_limits(&[], 8, 2);
+        let reachable_a: Multiaddr = "/ip4/1.1.1.1/tcp/6884".parse().unwrap();
+        let reachable_b: Multiaddr = "/ip4/1.1.1.2/tcp/6884".parse().unwrap();
+        let unproven_c: Multiaddr = "/ip4/8.8.4.3/tcp/6884".parse().unwrap();
+
+        assert!(reconnector.add_dynamic_peer(reachable_a.clone(), true));
+        assert!(reconnector.add_dynamic_peer(reachable_b.clone(), true));
+        assert_eq!(reconnector.dynamic_peer_count(), 2);
+
+        // Table is full of healthy reachable peers: unproven peer must not evict them.
+        assert!(!reconnector.add_dynamic_peer(unproven_c, false));
+        assert_eq!(reconnector.dynamic_peer_count(), 2);
+        let reachable = reconnector.reachable_dynamic_addresses();
+        assert!(reachable.contains(&reachable_a));
+        assert!(reachable.contains(&reachable_b));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_peer_table_enforces_public_subnet_cap_without_capping_loopback() {
+        let mut reconnector = PeerReconnector::with_limits(&[], 8, 32);
+
+        // First 4 public peers in the same /16 are admitted; the 5th is rejected.
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.1.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.2.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.3.1/tcp/6884".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/1.1.4.1/tcp/6884".parse().unwrap(), false));
+        assert!(!reconnector.add_dynamic_peer("/ip4/1.1.5.1/tcp/6884".parse().unwrap(), false));
+
+        // A peer in a different public /16 is still admitted.
+        assert!(reconnector.add_dynamic_peer("/ip4/8.8.1.1/tcp/6884".parse().unwrap(), false));
+
+        // Loopback addresses are exempt so local multi-node tests can exceed 4 peers.
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7001".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7002".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7003".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7004".parse().unwrap(), false));
+        assert!(reconnector.add_dynamic_peer("/ip4/127.0.0.1/tcp/7005".parse().unwrap(), false));
+        assert_eq!(reconnector.dynamic_peer_count(), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_peer_success_marks_reachable_and_dirty() {
+        let mut reconnector = PeerReconnector::with_limits(&[], 8, 8);
+        let dynamic_addr: Multiaddr = "/ip4/1.1.1.10/tcp/6884".parse().unwrap();
+        assert!(reconnector.add_dynamic_peer(dynamic_addr.clone(), false));
+        assert!(reconnector.reachable_dynamic_addresses().is_empty());
+        assert!(!reconnector.take_dirty());
+
+        reconnector.record_dial_success(&dynamic_addr);
+        assert!(reconnector.take_dirty());
+        assert_eq!(
+            reconnector.reachable_dynamic_addresses(),
+            vec![dynamic_addr]
+        );
     }
 }

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod header_sync;
+pub mod swarm;
+
 use bitcoindrpc::BitcoinRpcConfig;
 use p2poolv2_lib::config::{
     ApiConfig, Config, LoggingConfig, NetworkConfig, StoreConfig, StratumConfig,
@@ -30,6 +33,11 @@ pub fn default_test_config() -> Config {
             dial_timeout_secs: 30,
             blocked_ips: vec![],
             node_key_file: None,
+            pex_enabled: true,
+            pex_allow_private: None,
+            dns_seeds: vec![],
+            target_outbound_peers: 8,
+            max_known_peers: 256,
         },
         bitcoinrpc: BitcoinRpcConfig {
             url: "http://localhost:8332".to_string(),

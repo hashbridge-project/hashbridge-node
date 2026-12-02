@@ -411,3 +411,160 @@ async fn test_three_nodes_share_sync() {
         .await
         .expect("Failed to shutdown node 3");
 }
+
+/// Three-node PEX discovery test (A <-> B <-> C):
+///
+/// Node B accepts inbound connections. Node C dials B. Node A ONLY dials B
+/// (`pex_enabled = true` on all three). A must discover C from B via PEX,
+/// establish a direct connection to C, remain connected to C after B shuts
+/// down, and persist C's reachable address atomically alongside `node_key_file`.
+#[test_log::test(tokio::test)]
+async fn test_three_nodes_pex_discovery_survives_hub_disconnect() {
+    let temp_dir_a = tempdir().unwrap();
+    let key_file_a = temp_dir_a.path().join("node_key");
+    let peers_file_a = temp_dir_a.path().join("node_key.peers.json");
+
+    let config_b = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7902".to_string())
+        .with_store_path("test_pex_b.db".to_string())
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+    let config_c = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7903".to_string())
+        .with_store_path("test_pex_c.db".to_string())
+        .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/7902".to_string()])
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+    let config_a = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7901".to_string())
+        .with_store_path("test_pex_a.db".to_string())
+        .with_dial_peers(vec!["/ip4/127.0.0.1/tcp/7902".to_string()])
+        .with_node_key_file(Some(key_file_a.to_str().unwrap().to_string()))
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(true);
+
+    let genesis = ShareBlock::build_genesis_for_network(config_b.stratum.network).unwrap();
+
+    let node_b = common::swarm::spawn_test_node(config_b, genesis.clone()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let node_c = common::swarm::spawn_test_node(config_c, genesis.clone()).await;
+    assert!(
+        common::swarm::wait_for_min_peers(&node_b.handle, 1, Duration::from_secs(5)).await,
+        "Node B should accept connection from C"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let node_a = common::swarm::spawn_test_node_in_dir(temp_dir_a, config_a, genesis).await;
+
+    // Wait for A to discover C via PEX from B and connect directly to C.
+    let discovered_c = common::swarm::wait_for_pair_peer_counts(
+        &node_a.handle,
+        2,
+        &node_c.handle,
+        2,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        discovered_c,
+        "A should discover and connect directly to C via PEX: peers_a={:?}, peers_c={:?}",
+        node_a.handle.get_peers().await.unwrap(),
+        node_c.handle.get_peers().await.unwrap()
+    );
+
+    // Shut down hub B and verify A and C remain directly connected.
+    node_b
+        .handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown node B");
+
+    let stayed_connected = common::swarm::wait_for_pair_peer_counts(
+        &node_a.handle,
+        1,
+        &node_c.handle,
+        1,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        stayed_connected,
+        "A and C should remain directly connected after B disconnects"
+    );
+
+    node_a
+        .handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown node A");
+    node_c
+        .handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown node C");
+
+    // Verify A persisted C's reachable address atomically on shutdown.
+    assert!(
+        peers_file_a.exists(),
+        "Expected persisted peers file at {}",
+        peers_file_a.display()
+    );
+    let persisted_raw = std::fs::read_to_string(&peers_file_a).unwrap();
+    let persisted: Vec<String> = serde_json::from_str(&persisted_raw).unwrap();
+    assert!(
+        persisted
+            .iter()
+            .any(|addr| addr.starts_with("/ip4/127.0.0.1/tcp/7903")),
+        "Persisted peers file should contain C's reachable address, got: {persisted:?}"
+    );
+}
+
+/// A node with no static `dial_peers` resolves `dns_seeds` via `lookup_host`
+/// and connects to the discovered peer.
+#[test_log::test(tokio::test)]
+async fn test_dns_seed_discovery_connects_to_peer() {
+    let config_seed = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7912".to_string())
+        .with_store_path("test_dns_seed.db".to_string())
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(false);
+    let config_client = common::default_test_config()
+        .with_listen_address("/ip4/127.0.0.1/tcp/7911".to_string())
+        .with_store_path("test_dns_client.db".to_string())
+        .with_dial_peers(vec![])
+        .with_dns_seeds(vec!["127.0.0.1:7912".to_string()])
+        .with_max_requests_per_second(100)
+        .with_pex_enabled(false);
+
+    let genesis = ShareBlock::build_genesis_for_network(config_seed.stratum.network).unwrap();
+
+    let node_seed = common::swarm::spawn_test_node(config_seed, genesis.clone()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let node_client = common::swarm::spawn_test_node(config_client, genesis).await;
+
+    let connected = common::swarm::wait_for_pair_peer_counts(
+        &node_client.handle,
+        1,
+        &node_seed.handle,
+        1,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        connected,
+        "Client node should connect to seed node discovered via dns_seeds"
+    );
+
+    node_client
+        .handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown client node");
+    node_seed
+        .handle
+        .shutdown()
+        .await
+        .expect("Failed to shutdown seed node");
+}

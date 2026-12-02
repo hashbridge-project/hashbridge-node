@@ -1,10 +1,16 @@
 [network]
 listen_address = "/ip4/127.0.0.1/tcp/6884"
-# Peers to dial at startup and keep reconnecting to, by IP or DNS name.
-# There is no peer discovery: a node talks only to these and to the
-# nodes that dial it. Optional: leave it out to only accept inbound
-# connections.
+# Static peers to dial at startup and keep reconnecting to, by IP or DNS name.
+# Optional: leave it out to rely on inbound connections, DNS seeds, and PEX.
 # dial_peers = ["/ip4/203.0.113.1/tcp/6884", "/dns4/node.example.org/tcp/6884"]
+# Lightweight Peer Exchange (PEX) discovers peers from connected peers.
+pex_enabled = true
+# Optional DNS seed endpoints ("host:port") resolved when outbound peers are low.
+dns_seeds = []
+# Target outbound peer count maintained with dynamic peers from PEX and DNS seeds.
+target_outbound_peers = 8
+# Maximum number of dynamic peer addresses kept in memory and persisted on disk.
+max_known_peers = 256
 # Keeps the peer ID across restarts; created on first start.
 node_key_file = "./node_key"
 max_pending_incoming = 10

@@ -19,8 +19,12 @@ use crate::node::p2p_health::P2pHealth;
 use crate::node::p2p_message_handlers::receivers::block_receiver::{
     BlockReceiver, create_block_receiver_channel,
 };
+use crate::node::p2p_message_handlers::receivers::share_headers::{
+    PeerSyncFrontiers, prepend_peer_frontier_if_valid,
+};
 use crate::node::p2p_message_handlers::senders::build_getheaders_message;
 use crate::node::p2p_message_handlers::senders::send_share_block_broadcast;
+use crate::node::pex::{resolve_dns_seeds, save_persisted_peers};
 use crate::node::request_response_handler::block_fetcher::{
     BlockFetcher, create_block_fetcher_channel,
 };
@@ -46,11 +50,12 @@ use libp2p::request_response::ResponseChannel;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// NodeHandle provides an interface to interact with a Node running in a separate task
 #[derive(Clone)]
@@ -301,6 +306,9 @@ struct NodeActor {
     /// Confirmed tip seen at the last sync-retry tick (seeded when the loop
     /// starts). The retry is skipped while the confirmed tip keeps moving.
     last_retry_confirmed_tip: Option<BlockHash>,
+    /// Shared per-peer side-fork header frontiers maintained by `ResponseWorker`
+    /// so interrupted multi-page side-fork sync resumes from the frontier.
+    peer_sync_frontiers: PeerSyncFrontiers,
 }
 
 impl NodeActor {
@@ -422,6 +430,8 @@ impl NodeActor {
             .id();
         worker_names.insert(block_receiver_id, "Block receiver");
 
+        let peer_sync_frontiers = PeerSyncFrontiers::new();
+
         // Spawn response worker
         let response_worker = ResponseWorker::new(
             response_worker_rx,
@@ -431,6 +441,7 @@ impl NodeActor {
             validation_tx_for_response,
             block_receiver_tx_for_response,
             share_validator.clone(),
+            peer_sync_frontiers.clone(),
         );
         let response_id = workers
             .spawn(async move {
@@ -456,6 +467,39 @@ impl NodeActor {
             .id();
         worker_names.insert(emission_worker_id, "Emission worker");
 
+        if !node.dns_seeds.is_empty() {
+            let dns_seeds = node.dns_seeds.clone();
+            let max_known_peers = node.max_known_peers;
+            let target_outbound_peers = node.peer_reconnector.target_outbound_peers();
+            let active_outbound_peers = Arc::clone(&node.active_outbound_peers);
+            let swarm_tx_for_seeds = node.swarm_tx.clone();
+            let dns_seed_worker_id = workers
+                .spawn(async move {
+                    const DNS_SEED_REFRESH_INTERVAL_SECS: u64 = 900;
+                    let mut refresh_interval = tokio::time::interval(
+                        std::time::Duration::from_secs(DNS_SEED_REFRESH_INTERVAL_SECS),
+                    );
+                    refresh_interval
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        refresh_interval.tick().await;
+                        if active_outbound_peers.load(Ordering::Relaxed) < target_outbound_peers {
+                            let discovered = resolve_dns_seeds(&dns_seeds, max_known_peers).await;
+                            if !discovered.is_empty()
+                                && swarm_tx_for_seeds
+                                    .send(SwarmSend::DiscoveredSeedAddresses(discovered))
+                                    .await
+                                    .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                })
+                .id();
+            worker_names.insert(dns_seed_worker_id, "DNS seed resolver");
+        }
+
         let (stopping_tx, stopping_rx) = oneshot::channel();
         Ok((
             Self {
@@ -467,6 +511,7 @@ impl NodeActor {
                 workers,
                 worker_names,
                 last_retry_confirmed_tip: None,
+                peer_sync_frontiers,
             },
             stopping_rx,
         ))
@@ -485,6 +530,12 @@ impl NodeActor {
         sync_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sync_retry_interval.tick().await;
         self.last_retry_confirmed_tip = self.chain_store_handle.get_chain_tip().ok();
+
+        let mut pex_interval = tokio::time::interval(std::time::Duration::from_secs(
+            crate::node::PEX_TICK_INTERVAL_SECS,
+        ));
+        pex_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        pex_interval.tick().await;
 
         let stop_reason = loop {
             tokio::select! {
@@ -530,6 +581,9 @@ impl NodeActor {
                 _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers() => {
                     self.node.attempt_reconnections();
                 }
+                _ = pex_interval.tick() => {
+                    self.node.on_pex_tick();
+                }
                 _ = sync_retry_interval.tick(), if !self.chain_store_handle.is_current() => {
                     self.on_sync_retry_tick();
                 }
@@ -548,6 +602,18 @@ impl NodeActor {
     /// written, and in-memory state is rebuilt on the next start.
     async fn shut_down(mut self, reason: StopReason) {
         self.workers.shutdown().await;
+        if let Some((path, reachable)) = self.node.prepare_shutdown_peer_save() {
+            match tokio::task::spawn_blocking(move || save_persisted_peers(&path, &reachable)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!("Failed to persist peers on shutdown: {error}");
+                }
+                Err(join_error) => {
+                    warn!("Shutdown peer persistence task failed: {join_error}");
+                }
+            }
+        }
         match reason {
             StopReason::Requested(reply) => {
                 if reply.send(()).is_err() {
@@ -566,7 +632,20 @@ impl NodeActor {
     /// enqueues; the driver owns the swarm, so nothing here blocks.
     fn on_swarm_send(&mut self, msg: SwarmSend<ResponseChannel<Message>>) {
         match msg {
-            SwarmSend::Request(peer_id, msg) => {
+            SwarmSend::Request(peer_id, mut msg) => {
+                if let Message::GetShareHeaders(ref mut locator, _) = msg
+                    && self.peer_sync_frontiers.get(&peer_id).is_some()
+                    && let Ok(candidate_tip) = self.chain_store_handle.get_candidate_tip_header()
+                    && locator.first() == Some(&candidate_tip.block_hash())
+                {
+                    prepend_peer_frontier_if_valid(
+                        &self.peer_sync_frontiers,
+                        &peer_id,
+                        &self.chain_store_handle,
+                        locator,
+                    );
+                }
+                let is_pex_request = matches!(msg, Message::GetPeerAddresses);
                 let msg_type = msg.message_type();
                 let request_id = self
                     .node
@@ -574,6 +653,11 @@ impl NodeActor {
                     .behaviour_mut()
                     .request_response
                     .send_request(&peer_id, msg);
+                if is_pex_request {
+                    self.node
+                        .request_response_handler
+                        .record_outbound_pex_request(request_id, peer_id);
+                }
                 debug!("Sent {msg_type} to peer: {peer_id}, request_id: {request_id}");
             }
             SwarmSend::Response(response_channel, msg) => {
@@ -604,6 +688,22 @@ impl NodeActor {
                 } else {
                     debug!("Disconnected peer: {peer_id}");
                 }
+            }
+            SwarmSend::ReplyPeerAddresses(peer_id, response_channel) => {
+                let response = self.node.build_peer_addresses_response(&peer_id);
+                let result = self
+                    .node
+                    .swarm
+                    .behaviour_mut()
+                    .request_response
+                    .send_response(response_channel, response);
+                debug!("Sent PeerAddresses response to {peer_id}: {result:?}");
+            }
+            SwarmSend::LearnedPeerAddresses(peer_id, addresses) => {
+                self.node.handle_learned_peer_addresses(peer_id, addresses);
+            }
+            SwarmSend::DiscoveredSeedAddresses(addresses) => {
+                self.node.handle_discovered_seed_addresses(addresses);
             }
         }
     }
@@ -732,7 +832,15 @@ impl NodeActor {
             let peer_id = peers[now_secs % peers.len()];
             info!("Chain tip stale, sending getheaders to peer {peer_id}");
             match build_getheaders_message(&self.chain_store_handle, 0) {
-                Ok(getheaders_request) => {
+                Ok(mut getheaders_request) => {
+                    if let Message::GetShareHeaders(ref mut locator, _) = getheaders_request {
+                        prepend_peer_frontier_if_valid(
+                            &self.peer_sync_frontiers,
+                            &peer_id,
+                            &self.chain_store_handle,
+                            locator,
+                        );
+                    }
                     self.node.swarm.send_request(&peer_id, getheaders_request);
                 }
                 Err(error) => error!("Sync retry: failed to build getheaders: {error}"),

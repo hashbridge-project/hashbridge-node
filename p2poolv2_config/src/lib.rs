@@ -193,13 +193,24 @@ where
     i32::from_str_radix(&hex_string, 16).map_err(serde::de::Error::custom)
 }
 
+fn default_pex_enabled() -> bool {
+    true
+}
+
+fn default_target_outbound_peers() -> u32 {
+    8
+}
+
+fn default_max_known_peers() -> usize {
+    256
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     pub listen_address: String,
-    /// Peers to dial at startup and reconnect to with backoff. The node has
-    /// no peer discovery: these and the peers that dial it are all it talks
-    /// to. Optional; without it the node only accepts inbound connections.
+    /// Static peers to dial at startup and reconnect to with backoff. These
+    /// stay pinned permanently regardless of `target_outbound_peers`.
     #[serde(default)]
     pub dial_peers: Vec<String>,
     pub max_pending_incoming: u32,
@@ -223,6 +234,29 @@ pub struct NetworkConfig {
     /// it the node makes a new key, and so a new peer ID, every start.
     #[serde(default)]
     pub node_key_file: Option<String>,
+    /// Enable lightweight peer exchange (PEX) to discover additional peers from
+    /// connected peers. Defaults to true.
+    #[serde(default = "default_pex_enabled")]
+    pub pex_enabled: bool,
+    /// Allow exchanging private (RFC1918/ULA/link-local) and loopback addresses
+    /// over PEX. When omitted (`None`), private/loopback PEX is enabled only
+    /// when `listen_address` is loopback or at least one static `dial_peers`
+    /// entry uses a private/loopback IP; public nodes default to `false` so
+    /// Docker or NAT gateways cannot leak or inject LAN addresses.
+    #[serde(default)]
+    pub pex_allow_private: Option<bool>,
+    /// DNS seed endpoints as `host:port` strings resolved via `lookup_host`
+    /// when outbound peer count is below `target_outbound_peers`.
+    #[serde(default)]
+    pub dns_seeds: Vec<String>,
+    /// Desired number of outbound peer connections maintained using dynamic
+    /// peers learned from PEX and `dns_seeds`. Defaults to 8.
+    #[serde(default = "default_target_outbound_peers")]
+    pub target_outbound_peers: u32,
+    /// Maximum number of dynamic peer addresses retained in memory and on disk.
+    /// Defaults to 256.
+    #[serde(default = "default_max_known_peers")]
+    pub max_known_peers: usize,
 }
 
 impl Default for NetworkConfig {
@@ -249,6 +283,11 @@ impl Default for NetworkConfig {
             dial_timeout_secs: 30,
             blocked_ips: vec![],
             node_key_file: None,
+            pex_enabled: default_pex_enabled(),
+            pex_allow_private: None,
+            dns_seeds: vec![],
+            target_outbound_peers: default_target_outbound_peers(),
+            max_known_peers: default_max_known_peers(),
         }
     }
 }
@@ -531,6 +570,36 @@ impl Config {
 
     pub fn with_max_requests_per_second(mut self, max_requests_per_second: u64) -> Self {
         self.network.max_requests_per_second = max_requests_per_second;
+        self
+    }
+
+    pub fn with_node_key_file(mut self, node_key_file: Option<String>) -> Self {
+        self.network.node_key_file = node_key_file;
+        self
+    }
+
+    pub fn with_pex_enabled(mut self, pex_enabled: bool) -> Self {
+        self.network.pex_enabled = pex_enabled;
+        self
+    }
+
+    pub fn with_pex_allow_private(mut self, pex_allow_private: Option<bool>) -> Self {
+        self.network.pex_allow_private = pex_allow_private;
+        self
+    }
+
+    pub fn with_dns_seeds(mut self, dns_seeds: Vec<String>) -> Self {
+        self.network.dns_seeds = dns_seeds;
+        self
+    }
+
+    pub fn with_target_outbound_peers(mut self, target_outbound_peers: u32) -> Self {
+        self.network.target_outbound_peers = target_outbound_peers;
+        self
+    }
+
+    pub fn with_max_known_peers(mut self, max_known_peers: usize) -> Self {
+        self.network.max_known_peers = max_known_peers;
         self
     }
 }
@@ -1141,5 +1210,70 @@ mod tests {
         let parsed = config.parse().unwrap();
         assert!(parsed.donation_address_parsed.is_none());
         assert!(parsed.fee_address_parsed.is_none());
+    }
+
+    #[test]
+    fn test_network_pex_and_dns_seed_defaults_when_omitted() {
+        let directory =
+            std::env::temp_dir().join(format!("p2poolv2-pex-defaults-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("minimal.toml");
+        let raw = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                !line.starts_with("pex_enabled")
+                    && !line.starts_with("dns_seeds")
+                    && !line.starts_with("target_outbound_peers")
+                    && !line.starts_with("max_known_peers")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, raw).unwrap();
+
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert!(config.network.pex_enabled);
+        assert_eq!(config.network.pex_allow_private, None);
+        assert!(config.network.dns_seeds.is_empty());
+        assert_eq!(config.network.target_outbound_peers, 8);
+        assert_eq!(config.network.max_known_peers, 256);
+    }
+
+    #[test]
+    fn test_network_pex_and_dns_seed_custom_values() {
+        let directory =
+            std::env::temp_dir().join(format!("p2poolv2-pex-custom-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("custom.toml");
+        let raw = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace(
+                "pex_enabled = true",
+                "pex_enabled = false\npex_allow_private = false",
+            )
+            .replace(
+                "dns_seeds = []",
+                "dns_seeds = [\"seed1.example.org:6884\", \"seed2.example.org:6884\"]",
+            )
+            .replace("target_outbound_peers = 8", "target_outbound_peers = 12")
+            .replace("max_known_peers = 256", "max_known_peers = 128");
+        std::fs::write(&path, raw).unwrap();
+
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert!(!config.network.pex_enabled);
+        assert_eq!(config.network.pex_allow_private, Some(false));
+        assert_eq!(
+            config.network.dns_seeds,
+            vec![
+                "seed1.example.org:6884".to_string(),
+                "seed2.example.org:6884".to_string()
+            ]
+        );
+        assert_eq!(config.network.target_outbound_peers, 12);
+        assert_eq!(config.network.max_known_peers, 128);
     }
 }

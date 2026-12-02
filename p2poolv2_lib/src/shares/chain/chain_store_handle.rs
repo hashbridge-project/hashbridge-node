@@ -11,7 +11,7 @@
 use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_INTERVAL;
 use crate::shares::payee::Payee;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
-use crate::store::block_tx_metadata::{BlockMetadata, Status};
+use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
 use crate::store::dag_store::{BlockValidSearch, ShareDag};
 use crate::store::found_block::FoundBlock;
 use crate::store::prune_blocks::{PruneStats, get_range_to_prune};
@@ -596,15 +596,29 @@ impl ChainStoreHandle {
     /// (e.g. missing headers).
     pub fn find_fork_point_height(&self, blockhash: &BlockHash) -> Result<Option<u32>, StoreError> {
         let store = self.store_handle.store();
-        let branch = store.get_branch_to_chain(blockhash, |hash| store.is_confirmed(hash))?;
-        let Some(branch) = branch else {
+        let metadata = match store.get_block_metadata(blockhash) {
+            Ok(metadata) => metadata,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if metadata.chain == ChainMembership::Confirmed {
+            return Ok(metadata.expected_height);
+        }
+        // Fast path during initial sync when only genesis (height 0) is confirmed:
+        // any organised block with an expected height descends from genesis.
+        if let Ok(confirmed_height) = store.get_top_confirmed_height()
+            && confirmed_height == 0
+            && metadata.expected_height.is_some()
+        {
+            return Ok(Some(0));
+        }
+        let Some(confirmed_ancestor) =
+            store.find_ancestor_on_chain(blockhash, usize::MAX, |hash| store.is_confirmed(hash))?
+        else {
             return Ok(None);
         };
-        let Some(confirmed_ancestor) = branch.front() else {
-            return Ok(None);
-        };
-        let metadata = store.get_block_metadata(confirmed_ancestor)?;
-        Ok(metadata.expected_height)
+        let ancestor_metadata = store.get_block_metadata(&confirmed_ancestor)?;
+        Ok(ancestor_metadata.expected_height)
     }
 
     /// Returns blockhashes on the candidate chain that do not yet have

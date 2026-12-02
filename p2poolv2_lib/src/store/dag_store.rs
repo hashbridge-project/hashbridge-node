@@ -4,6 +4,7 @@
 
 use super::block_tx_metadata::{BlockMetadata, Status};
 use super::{ColumnFamily, Store, writer::StoreError};
+use crate::node::p2p_message_handlers::MAX_HEADERS_IN_RESPONSE;
 use crate::shares::chain::chain_store_handle::{COMMON_ANCESTOR_DEPTH, ConfirmedHeaderResult};
 use crate::shares::share_block::{ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::shares::validation::MAX_UNCLES;
@@ -42,6 +43,12 @@ pub(crate) enum BlockValidSearch {
 /// network partitions, each side extends its own chain at different
 /// heights. Exceeding this cap indicates either a bug or an attack.
 pub const MAX_BLOCKS_PER_HEIGHT: usize = 20;
+
+/// Maximum parent-walk steps spent resolving unconfirmed locator entries to a
+/// confirmed fork point in a single `get_blockhashes_for_locator` call.
+/// Bounds RocksDB reads against a malicious locator naming a deep unconfirmed
+/// side branch.
+const MAX_LOCATOR_FORK_WALK_STEPS: usize = 4 * MAX_HEADERS_IN_RESPONSE;
 
 /// Single confirmed share and its uncles.
 #[derive(Clone, Debug, Serialize)]
@@ -193,7 +200,24 @@ impl Store {
         stop_blockhash: &BlockHash,
         limit: usize,
     ) -> Result<Vec<BlockHash>, StoreError> {
-        let start_blockhash = self.first_known_for_locator(locator)?;
+        self.get_blockhashes_for_locator_with_walk_cap(
+            locator,
+            stop_blockhash,
+            limit,
+            MAX_LOCATOR_FORK_WALK_STEPS,
+        )
+    }
+
+    /// Resolve a locator with an explicit cap on parent-walk steps when mapping
+    /// unconfirmed locator entries back to the confirmed chain.
+    pub(crate) fn get_blockhashes_for_locator_with_walk_cap(
+        &self,
+        locator: &[BlockHash],
+        stop_blockhash: &BlockHash,
+        limit: usize,
+        max_fork_walk_steps: usize,
+    ) -> Result<Vec<BlockHash>, StoreError> {
+        let start_blockhash = self.resolve_locator_start_block(locator, max_fork_walk_steps)?;
         // If no blockhash found, return vector with genesis block
         let start_blockhash = match start_blockhash {
             Some(hash) => hash,
@@ -204,6 +228,74 @@ impl Store {
         };
 
         self.get_descendant_blockhashes(&start_blockhash, stop_blockhash, limit)
+    }
+
+    /// Resolve the first locator entry that is either confirmed or reaches a
+    /// confirmed ancestor within `max_fork_walk_steps` total parent hops.
+    ///
+    /// If a locator entry names a side branch deeper than the remaining walk
+    /// budget, resolution falls through to subsequent locator entries so an
+    /// exponential locator still matches an older confirmed ancestor (and a
+    /// malicious deep side-branch locator cannot cause unbounded RocksDB reads).
+    fn resolve_locator_start_block(
+        &self,
+        locator: &[BlockHash],
+        max_fork_walk_steps: usize,
+    ) -> Result<Option<BlockHash>, StoreError> {
+        let metadata_results: HashMap<BlockHash, BlockMetadata> = self
+            .get_block_metadata_batch(locator)?
+            .into_iter()
+            .collect();
+        let mut remaining_walk_steps = max_fork_walk_steps;
+        let mut saw_known_valid = false;
+
+        for blockhash in locator {
+            if let Some(metadata) = metadata_results.get(blockhash)
+                && metadata.status != Status::Pending
+                && metadata.status != Status::Invalid
+            {
+                saw_known_valid = true;
+                if self.is_confirmed(blockhash) {
+                    return Ok(Some(*blockhash));
+                }
+                if remaining_walk_steps > 0
+                    && let Some(fork_point) =
+                        self.walk_to_confirmed_with_budget(blockhash, &mut remaining_walk_steps)?
+                {
+                    return Ok(Some(fork_point));
+                }
+                debug!(
+                    "Locator block {blockhash} did not reach confirmed chain within remaining walk budget ({remaining_walk_steps}); falling through to next locator entry"
+                );
+            }
+        }
+
+        if saw_known_valid {
+            return Ok(self.get_genesis_blockhash());
+        }
+        Ok(None)
+    }
+
+    /// Walk parent links from `blockhash` toward the confirmed chain, deducting
+    /// each parent hop from `remaining_steps`. Returns `Ok(None)` if the budget
+    /// runs out or a parent header is missing.
+    fn walk_to_confirmed_with_budget(
+        &self,
+        blockhash: &BlockHash,
+        remaining_steps: &mut usize,
+    ) -> Result<Option<BlockHash>, StoreError> {
+        let mut current = *blockhash;
+        while *remaining_steps > 0 {
+            let Some(share_header) = self.get_share_header(&current)? else {
+                return Ok(None);
+            };
+            *remaining_steps -= 1;
+            current = share_header.prev_share_blockhash;
+            if self.is_confirmed(&current) {
+                return Ok(Some(current));
+            }
+        }
+        Ok(None)
     }
 
     /// Find the first locator hash that we know about.
@@ -217,6 +309,7 @@ impl Store {
     /// blocks at each height regardless of status, so matching any
     /// valid block is correct. The locator is ordered newest-first, so
     /// the first match gives the highest known height.
+    #[cfg(test)]
     fn first_known_for_locator(
         &self,
         locator: &[BlockHash],
@@ -844,7 +937,7 @@ pub struct DagEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::TestShareBlockBuilder;
+    use crate::test_utils::{TestShareBlockBuilder, populate_store_siblings};
     use bitcoin::hashes::Hash;
     use tempfile::tempdir;
 
@@ -4397,5 +4490,392 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].blockhash, share.block_hash());
         assert!(!entries[0].has_block_data);
+    }
+
+    #[test]
+    fn test_get_blockhashes_for_locator_resolves_side_branch_to_confirmed_fork_point() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        // Confirmed main chain: genesis -> M1..M8
+        let mut main_chain = Vec::with_capacity(8);
+        let mut prev_main = genesis.block_hash();
+        for index in 1..=8u32 {
+            let block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .work(2)
+                .nonce(100 + index)
+                .build();
+            store.push_to_confirmed_chain(&block).unwrap();
+            prev_main = block.block_hash();
+            main_chain.push(block);
+        }
+
+        // Side branch from M2 (height 2): M2 -> F3 -> F4 -> F5 -> F6 -> F7
+        let mut prev_fork = main_chain[1].block_hash();
+        let mut fork_tip = prev_fork;
+        for index in 3..=7u32 {
+            let fork_block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_fork.to_string())
+                .nonce(500 + index)
+                .build();
+            store.store_with_valid_metadata(&fork_block);
+            prev_fork = fork_block.block_hash();
+            fork_tip = prev_fork;
+        }
+
+        // Locator matches F7 on the side branch; fork-point resolution walks
+        // back to M2 (h:2) so M3 and M4 are not skipped.
+        let result = store
+            .get_blockhashes_for_locator(&[fork_tip], &BlockHash::all_zeros(), 100)
+            .unwrap();
+
+        assert!(result.contains(&main_chain[2].block_hash()), "M3 missing");
+        assert!(result.contains(&main_chain[3].block_hash()), "M4 missing");
+        assert!(result.contains(&main_chain[7].block_hash()), "M8 missing");
+    }
+
+    #[test]
+    fn test_get_descendant_blockhashes_never_splits_height_across_limit() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let mut prev_main = genesis.block_hash();
+        let mut height2_hashes = Vec::with_capacity(3);
+        for height in 1..=4u32 {
+            let main_block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .work(2)
+                .nonce(height * 10 + 1)
+                .build();
+            store.push_to_confirmed_chain(&main_block).unwrap();
+
+            let sibling_a = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .nonce(height * 10 + 2)
+                .build();
+            store.store_with_valid_metadata(&sibling_a);
+
+            let sibling_b = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .nonce(height * 10 + 3)
+                .build();
+            store.store_with_valid_metadata(&sibling_b);
+
+            if height == 2 {
+                height2_hashes.push(main_block.block_hash());
+                height2_hashes.push(sibling_a.block_hash());
+                height2_hashes.push(sibling_b.block_hash());
+            }
+            prev_main = main_block.block_hash();
+        }
+
+        // Limit 5 lands mid-way through height 2 (3 blocks at h:1 + 3 at h:2 = 6).
+        // Height 2 must be returned completely so no sibling/uncle is dropped.
+        let result = store
+            .get_descendant_blockhashes(&genesis.block_hash(), &BlockHash::all_zeros(), 5)
+            .unwrap();
+        assert_eq!(result.len(), 6);
+        assert!(result.contains(&height2_hashes[0]));
+        assert!(result.contains(&height2_hashes[1]));
+        assert!(result.contains(&height2_hashes[2]));
+    }
+
+    #[test]
+    fn test_get_descendant_blockhashes_includes_invalid_uncle_referenced_by_nephew() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let main1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .work(2)
+            .nonce(10)
+            .build();
+        store.push_to_confirmed_chain(&main1).unwrap();
+
+        let referenced_invalid_uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(11)
+            .build();
+        store.store_with_valid_metadata(&referenced_invalid_uncle);
+
+        let unreferenced_invalid_sibling = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(12)
+            .build();
+        store.store_with_valid_metadata(&unreferenced_invalid_sibling);
+
+        // Confirmed nephew references the first uncle.
+        let main2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main1.block_hash().to_string())
+            .uncles(vec![referenced_invalid_uncle.block_hash()])
+            .work(2)
+            .nonce(20)
+            .build();
+        store.push_to_confirmed_chain(&main2).unwrap();
+
+        // Mark both off-chain blocks Invalid (simulating body validation failure).
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&referenced_invalid_uncle.block_hash(), None, &mut batch)
+            .unwrap();
+        store
+            .mark_invalid(&unreferenced_invalid_sibling.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let result = store
+            .get_descendant_blockhashes(&genesis.block_hash(), &BlockHash::all_zeros(), 100)
+            .unwrap();
+        assert!(result.contains(&referenced_invalid_uncle.block_hash()));
+        assert!(!result.contains(&unreferenced_invalid_sibling.block_hash()));
+        assert!(result.contains(&main2.block_hash()));
+    }
+
+    #[test]
+    fn test_get_descendant_blockhashes_advances_past_locator_when_overlap_meets_limit() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let mut prev_main = genesis.block_hash();
+        let mut main_chain = Vec::with_capacity(8);
+        for height in 1..=8u32 {
+            let main_block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .work(2)
+                .nonce(height * 10 + 1)
+                .build();
+            store.push_to_confirmed_chain(&main_block).unwrap();
+
+            let sibling = TestShareBlockBuilder::new()
+                .prev_share_blockhash(prev_main.to_string())
+                .nonce(height * 10 + 2)
+                .build();
+            store.store_with_valid_metadata(&sibling);
+
+            prev_main = main_block.block_hash();
+            main_chain.push(main_block);
+        }
+
+        // Locator at height 5 with limit 4: overlap heights 3, 4, 5 already
+        // contain 6 blocks (>= 4), yet height 6 must still be returned.
+        let result = store
+            .get_descendant_blockhashes(&main_chain[4].block_hash(), &BlockHash::all_zeros(), 4)
+            .unwrap();
+        assert!(result.contains(&main_chain[5].block_hash()));
+    }
+
+    #[test]
+    fn test_get_blockhashes_for_locator_walk_cap_falls_through_to_next_locator_entry() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let main1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .work(2)
+            .nonce(101)
+            .build();
+        store.push_to_confirmed_chain(&main1).unwrap();
+        let main2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main1.block_hash().to_string())
+            .work(2)
+            .nonce(102)
+            .build();
+        store.push_to_confirmed_chain(&main2).unwrap();
+        let main3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main2.block_hash().to_string())
+            .work(2)
+            .nonce(103)
+            .build();
+        store.push_to_confirmed_chain(&main3).unwrap();
+        let main4 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main3.block_hash().to_string())
+            .work(2)
+            .nonce(104)
+            .build();
+        store.push_to_confirmed_chain(&main4).unwrap();
+        let main5 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main4.block_hash().to_string())
+            .work(2)
+            .nonce(105)
+            .build();
+        store.push_to_confirmed_chain(&main5).unwrap();
+
+        // Deep unconfirmed side branch descending from genesis (5 hops to genesis).
+        let fork1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(501)
+            .build();
+        store.store_with_valid_metadata(&fork1);
+        let fork2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork1.block_hash().to_string())
+            .nonce(502)
+            .build();
+        store.store_with_valid_metadata(&fork2);
+        let fork3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork2.block_hash().to_string())
+            .nonce(503)
+            .build();
+        store.store_with_valid_metadata(&fork3);
+        let fork4 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork3.block_hash().to_string())
+            .nonce(504)
+            .build();
+        store.store_with_valid_metadata(&fork4);
+        let fork5 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork4.block_hash().to_string())
+            .nonce(505)
+            .build();
+        store.store_with_valid_metadata(&fork5);
+
+        // With walk cap = 2, fork5 cannot reach genesis within 2 steps, so resolution
+        // falls through to main4 (which is confirmed) and serves descendants starting
+        // from main4's overlap window including main5.
+        let locator = vec![fork5.block_hash(), main4.block_hash(), genesis.block_hash()];
+        let result = store
+            .get_blockhashes_for_locator_with_walk_cap(&locator, &BlockHash::all_zeros(), 100, 2)
+            .unwrap();
+
+        assert!(result.contains(&main5.block_hash()));
+        assert!(!result.contains(&main1.block_hash()));
+    }
+
+    #[test]
+    fn test_get_descendant_blockhashes_truncation_preserves_confirmed_and_referenced_uncles() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let confirmed1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .work(2)
+            .nonce(10)
+            .build();
+        store.push_to_confirmed_chain(&confirmed1).unwrap();
+
+        // Populate 26 siblings at height 1 (> MAX_BLOCKS_PER_HEIGHT = 20) and pick
+        // the lexicographically largest sibling as a referenced uncle so plain
+        // lexicographical truncation would have dropped it.
+        let mut siblings = populate_store_siblings(&store, genesis.block_hash(), 26, 1000);
+        siblings.sort();
+        let highest_hash_uncle = *siblings.last().unwrap();
+
+        let confirmed2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(confirmed1.block_hash().to_string())
+            .uncles(vec![highest_hash_uncle])
+            .work(2)
+            .nonce(20)
+            .build();
+        store.push_to_confirmed_chain(&confirmed2).unwrap();
+
+        let result = store
+            .get_descendant_blockhashes(&genesis.block_hash(), &BlockHash::all_zeros(), 100)
+            .unwrap();
+        // Height 1 is truncated to MAX_BLOCKS_PER_HEIGHT (20), plus confirmed2 at height 2 = 21.
+        assert_eq!(result.len(), MAX_BLOCKS_PER_HEIGHT + 1);
+        assert!(
+            result.contains(&confirmed1.block_hash()),
+            "Confirmed block must survive dense-height truncation"
+        );
+        assert!(
+            result.contains(&highest_hash_uncle),
+            "Uncle referenced by a nephew must survive dense-height truncation"
+        );
+        assert!(result.contains(&confirmed2.block_hash()));
+    }
+
+    #[test]
+    fn test_get_descendant_blockhashes_excludes_invalid_block_with_excluded_invalid_parent() {
+        let temp_dir = tempdir().unwrap();
+        let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
+
+        let genesis = TestShareBlockBuilder::new().nonce(1).build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let main1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .work(2)
+            .nonce(10)
+            .build();
+        store.push_to_confirmed_chain(&main1).unwrap();
+
+        let main2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main1.block_hash().to_string())
+            .work(2)
+            .nonce(20)
+            .build();
+        store.push_to_confirmed_chain(&main2).unwrap();
+
+        // Invalid parent at height 1 (unreferenced, so excluded from descendants).
+        let invalid_parent = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(30)
+            .build();
+        store.store_with_valid_metadata(&invalid_parent);
+
+        // Invalid child at height 2 whose parent is `invalid_parent`, even if
+        // referenced as an uncle by main3.
+        let invalid_child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(invalid_parent.block_hash().to_string())
+            .nonce(31)
+            .build();
+        store.store_with_valid_metadata(&invalid_child);
+
+        let main3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(main2.block_hash().to_string())
+            .uncles(vec![invalid_child.block_hash()])
+            .work(2)
+            .nonce(40)
+            .build();
+        store.push_to_confirmed_chain(&main3).unwrap();
+
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&invalid_parent.block_hash(), None, &mut batch)
+            .unwrap();
+        store
+            .mark_invalid(&invalid_child.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+
+        let result = store
+            .get_descendant_blockhashes(&genesis.block_hash(), &BlockHash::all_zeros(), 100)
+            .unwrap();
+        assert!(!result.contains(&invalid_parent.block_hash()));
+        assert!(
+            !result.contains(&invalid_child.block_hash()),
+            "Invalid child must not be served when its Invalid parent is excluded"
+        );
     }
 }
