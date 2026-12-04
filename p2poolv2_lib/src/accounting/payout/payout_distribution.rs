@@ -90,7 +90,11 @@ pub trait PayoutDistribution {
     }
 }
 
-/// Appends new output pair to distribution and returns remaining amount
+/// Appends new output pair to distribution and returns remaining amount.
+///
+/// Uses checked arithmetic throughout so basis point values above 10,000
+/// (100%) never underflow or panic; in that case no output is pushed and
+/// `total_amount` is returned unchanged.
 pub(crate) fn include_address_and_cut(
     distribution: &mut Vec<OutputPair>,
     total_amount: bitcoin::Amount,
@@ -98,20 +102,29 @@ pub(crate) fn include_address_and_cut(
     cut: Option<u16>, // in basis points
 ) -> Amount {
     const BASIS_POINT_FACTOR: u64 = 10_000; // 100 * 100
-    if let (Some(addr), Some(cut_bp)) = (address.as_ref(), cut.filter(|c| *c > 0)) {
-        if let Some(amount) = total_amount.checked_mul(cut_bp.into()) {
+    if let (Some(cut_address), Some(cut_basis_points)) = (
+        address.as_ref(),
+        cut.filter(|basis_points| *basis_points > 0),
+    ) {
+        if let Some(amount) = total_amount.checked_mul(cut_basis_points.into()) {
             if let Some(div_amount) = amount.checked_div(BASIS_POINT_FACTOR) {
-                distribution.push(OutputPair {
-                    address: addr.clone(),
-                    amount: div_amount,
-                });
-                return total_amount - div_amount;
+                if let Some(remaining_amount) = total_amount.checked_sub(div_amount) {
+                    distribution.push(OutputPair {
+                        address: cut_address.clone(),
+                        amount: div_amount,
+                    });
+                    return remaining_amount;
+                } else {
+                    tracing::warn!(
+                        "checked_sub failed for total_amount: {total_amount:?}, div_amount: {div_amount:?}, cut_basis_points: {cut_basis_points:?}"
+                    );
+                }
             } else {
                 tracing::warn!("checked_div failed for amount: {amount:?}");
             }
         } else {
             tracing::warn!(
-                "checked_mul failed for total_amount: {total_amount:?}, cut_bp: {cut_bp:?}"
+                "checked_mul failed for total_amount: {total_amount:?}, cut_basis_points: {cut_basis_points:?}"
             );
         }
     }
@@ -472,5 +485,22 @@ mod tests {
                 .all(|address| address == first_remainder),
             "remainder should always go to the same address across runs"
         );
+    }
+
+    #[test]
+    fn test_include_address_and_cut_does_not_panic_on_overflowing_basis_points() {
+        let cut_address = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let total_amount = Amount::from_sat(312_500_000);
+        let mut distribution = Vec::new();
+
+        let remaining_amount = include_address_and_cut(
+            &mut distribution,
+            total_amount,
+            &Some(cut_address),
+            Some(u16::MAX),
+        );
+
+        assert!(distribution.is_empty());
+        assert_eq!(remaining_amount, total_amount);
     }
 }

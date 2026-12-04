@@ -182,6 +182,24 @@ fn bitcoin_coinbase_value(coinbase: &Transaction) -> Result<u64, ValidationError
         })
 }
 
+/// Reject any share header that sets donation or fee cut fields.
+///
+/// HashBridge federations forbid per-share finder cuts: hubs handle project
+/// donations and hub fees in their own ledger distributions instead of taking
+/// cuts off the top of federated coinbases.
+fn validate_no_header_cuts(share_header: &ShareHeader) -> Result<(), ValidationError> {
+    if share_header.donation.is_some()
+        || share_header.donation_address.is_some()
+        || share_header.fee.is_some()
+        || share_header.fee_address.is_some()
+    {
+        return Err(ValidationError::consensus(
+            "Share header donation and fee cuts are forbidden on HashBridge sharechains",
+        ));
+    }
+    Ok(())
+}
+
 /// Check whether a block is in the PPLNS zone (needing full
 /// validation) or the prune zone (PoW-only validation).
 ///
@@ -231,11 +249,12 @@ pub fn check_pplns_zone(
 /// pool difficulty, and timestamps. Use `DefaultShareValidator` for
 /// the production implementation.
 pub trait ShareValidator {
-    /// Validate the share header with minimum difficulty checks only.
+    /// Validate the share header with stateless checks and minimum difficulty.
     ///
-    /// Verifies uncle count and that the declared target meets the pool
-    /// minimum difficulty floor. Does not require parent lookup.
-    /// Full pool difficulty validation happens in validate_share_block.
+    /// Rejects any forbidden header donation or fee cuts, verifies uncle count,
+    /// and verifies that the declared target meets the pool minimum difficulty
+    /// floor. Does not require parent lookup. Full pool difficulty validation
+    /// happens in validate_share_block.
     fn validate_share_header(&self, share_header: &ShareHeader) -> Result<(), ValidationError>;
 
     /// Validate that the bitcoin header in the share header meets the pool difficulty.
@@ -319,12 +338,14 @@ pub trait ShareValidator {
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(), ValidationError>;
 
-    /// Validate a share header meets minimum pool difficulty without requiring parent.
+    /// Validate a share header meets stateless consensus rules and minimum
+    /// pool difficulty without requiring a parent.
     ///
-    /// Checks uncle count, that header's meets the header's own
-    /// declared bits target, and that the declared target is no easier than
-    /// MAX_POOL_TARGET. This is the anti-spam gate for header sync and broadcast
-    /// validation -- cheap and requires no store lookups.
+    /// Rejects any forbidden donation or fee cut fields, checks uncle count,
+    /// verifies that the header meets its own declared bits target, and
+    /// verifies that the declared target is no easier than MAX_POOL_TARGET.
+    /// This is the anti-spam gate for header sync and broadcast validation --
+    /// cheap and requires no store lookups.
     fn validate_header_minimum_difficulty(
         &self,
         share_header: &ShareHeader,
@@ -696,16 +717,19 @@ impl DefaultShareValidator {
         }
     }
 
-    /// Build the expected payout outputs from share header donation/fee and PPLNS distribution,
-    /// with the dust fold and output cap of `limits`.
+    /// Build the expected payout outputs from the PPLNS distribution, with the
+    /// dust fold and output cap of `limits`.
     ///
-    /// When the PPLNS window is empty (bootstrap phase), returns an error.
+    /// Rejects any share header with forbidden donation or fee cut fields, and
+    /// returns an error when the PPLNS window is empty (bootstrap phase).
     fn build_expected_outputs(
         share_header: &ShareHeader,
         window_weights: &WindowWeights,
         coinbase_value: u64,
         limits: &PayeeLimits,
     ) -> Result<Vec<OutputPair>, ValidationError> {
+        validate_no_header_cuts(share_header)?;
+
         if window_weights.weights.is_empty() {
             return Err(ValidationError::consensus(
                 "Can't build output from empty distribution. There should be at least one payout address",
@@ -870,6 +894,8 @@ impl ShareValidator for DefaultShareValidator {
         &self,
         share_header: &ShareHeader,
     ) -> Result<(), ValidationError> {
+        validate_no_header_cuts(share_header)?;
+
         if share_header.uncles.len() > MAX_UNCLES {
             return Err(ValidationError::consensus(format!(
                 "Too many uncles: {} exceeds maximum of {}",
@@ -913,6 +939,7 @@ impl ShareValidator for DefaultShareValidator {
         if chain_store_handle.has_status(&share.block_hash(), Status::BlockValid) {
             return Ok(());
         }
+        validate_no_header_cuts(&share.header)?;
         self.validate_coinbase_proof(&share.header, &share.template_merkle_branches)?;
         self.validate_body_matches_header(share)?;
         self.validate_with_pool_difficulty(&share.header, chain_store_handle)?;
@@ -930,6 +957,7 @@ impl ShareValidator for DefaultShareValidator {
         if chain_store_handle.has_status(&share.block_hash(), Status::BlockValid) {
             return Ok(());
         }
+        validate_no_header_cuts(&share.header)?;
         self.validate_coinbase_proof(&share.header, &share.template_merkle_branches)?;
         self.validate_body_matches_header(share)?;
         self.validate_with_pool_difficulty(&share.header, chain_store_handle)?;
@@ -1122,13 +1150,13 @@ mod tests {
     use crate::test_utils::{
         TEST_COINBASE_NSECS, TestShareBlockBuilder, build_block_from_work_components,
         genesis_for_tests, load_share_headers_test_data, make_test_address,
-        setup_pool_difficulty_mocks,
+        parse_address_from_string, setup_pool_difficulty_mocks,
     };
     use crate::utils::time_provider::TestTimeProvider;
     use bitcoin::pow::Work;
     use bitcoin::script::PushBytesBuf;
     use bitcoin::transaction::Version;
-    use bitcoin::{BlockHash, ScriptBuf, hashes::Hash};
+    use bitcoin::{BlockHash, Network, ScriptBuf, hashes::Hash};
     use mockall::predicate::*;
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
@@ -2593,56 +2621,67 @@ mod tests {
     }
 
     #[test]
-    fn test_build_expected_outputs_with_donation_and_fee() {
-        let address_a = crate::test_utils::parse_address_from_string(
-            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
-        );
-        let donation_address = crate::test_utils::parse_address_from_string(
-            "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
-        );
-        let fee_address = crate::test_utils::parse_address_from_string(
-            "bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h",
-        );
+    fn test_build_expected_outputs_rejects_donation_and_fee() {
+        let miner_address = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let donation_address =
+            parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
+        let fee_address = parse_address_from_string("bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h");
 
         let mut header = TestShareBlockBuilder::new()
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
             .build()
             .header;
 
-        header.donation_address = Some(donation_address.clone());
-        header.donation = Some(500); // 5%
-        header.fee_address = Some(fee_address.clone());
-        header.fee = Some(200); // 2%
+        header.donation_address = Some(donation_address);
+        header.donation = Some(500);
+        header.fee_address = Some(fee_address);
+        header.fee = Some(200);
 
-        let mut difficulty_map = HashMap::new();
-        difficulty_map.insert(address_a.clone(), 1000u128);
+        let mut difficulty_map = HashMap::with_capacity(1);
+        difficulty_map.insert(miner_address, 1000u128);
 
-        let total = 10_000_000_000;
-        let outputs = DefaultShareValidator::build_expected_outputs(
+        let error = DefaultShareValidator::build_expected_outputs(
             &header,
             &WindowWeights::without_lists(difficulty_map),
-            total,
-            &PayeeLimits::for_network(bitcoin::Network::Signet),
+            10_000_000_000,
+            &PayeeLimits::for_network(Network::Signet),
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
 
-        // 3 outputs: donation, fee, miner
-        assert_eq!(outputs.len(), 3);
+    #[test]
+    fn test_build_expected_outputs_rejects_max_u16_donation_without_panic() {
+        let miner_address = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let donation_address =
+            parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
 
-        // Donation: 5% of 10 BTC = 0.5 BTC
-        assert_eq!(outputs[0].address, donation_address);
-        assert_eq!(outputs[0].amount, Amount::from_sat(500_000_000));
+        let mut header = TestShareBlockBuilder::new()
+            .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
+            .build()
+            .header;
+        header.donation_address = Some(donation_address);
+        header.donation = Some(u16::MAX);
 
-        // Fee: 2% of (10 - 0.5) = 2% of 9.5 BTC = 0.19 BTC
-        assert_eq!(outputs[1].address, fee_address);
-        assert_eq!(outputs[1].amount, Amount::from_sat(190_000_000));
+        let mut difficulty_map = HashMap::with_capacity(1);
+        difficulty_map.insert(miner_address, 1000u128);
 
-        // Miner gets remainder: 10 - 0.5 - 0.19 = 9.31 BTC
-        assert_eq!(outputs[2].address, address_a);
-        assert_eq!(outputs[2].amount, Amount::from_sat(9_310_000_000));
-
-        let total_distributed: Amount = outputs.iter().map(|output| output.amount).sum();
-        assert_eq!(total_distributed, Amount::from_sat(total));
+        let error = DefaultShareValidator::build_expected_outputs(
+            &header,
+            &WindowWeights::without_lists(difficulty_map),
+            312_500_000,
+            &PayeeLimits::for_network(Network::Signet),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -3133,47 +3172,26 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_bitcoin_payout_with_transactions_donation_and_fees() {
-        let miner_a = crate::test_utils::parse_address_from_string(
-            "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
-        );
-        let miner_b = crate::test_utils::parse_address_from_string(
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
-        );
-        let miner_c = crate::test_utils::parse_address_from_string(
-            "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
-        );
-        let donation_address = crate::test_utils::parse_address_from_string(
-            "bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h",
-        );
-        let fee_address = crate::test_utils::parse_address_from_string(
-            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
-        );
+    fn test_validate_bitcoin_payout_rejects_donation_and_fees() {
+        let miner_a = parse_address_from_string("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq");
+        let miner_b = parse_address_from_string("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+        let miner_c = parse_address_from_string("bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c");
+        let donation_address =
+            parse_address_from_string("bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h");
+        let fee_address = parse_address_from_string("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu");
 
-        // At height 840000 the subsidy is 3.125 BTC = 312_500_000 sats.
-        // Two regular transactions contribute 100_000 sats total in fees.
-        // Total coinbase value = 312_500_000 + 100_000 = 312_600_000
         let total_coinbase_sats: u64 = 312_600_000;
-
-        // Donation: 5% (500 bp)
         let donation_bp: u16 = 500;
         let donation_amount = total_coinbase_sats * donation_bp as u64 / 10_000;
-        // Fee: 2% (200 bp) of remainder after donation
         let fee_bp: u16 = 200;
         let after_donation = total_coinbase_sats - donation_amount;
         let fee_amount = after_donation * fee_bp as u64 / 10_000;
         let remaining = after_donation - fee_amount;
 
-        // Three miners with difficulties 500, 300, 200 (total 1000).
-        // append_proportional_distribution sorts by address string:
-        //   miner_c (bc1q34..): diff 200 -> 58_206_120
-        //   miner_a (bc1qar..): diff 500 -> 145_515_300
-        //   miner_b (bc1qw5..): diff 300 -> remainder = 87_309_180
         let miner_c_amount = remaining * 200 / 1000;
         let miner_a_amount = remaining * 500 / 1000;
         let miner_b_amount = remaining - miner_c_amount - miner_a_amount;
 
-        // Build share block header with donation/fee fields
         let mut share_block = TestShareBlockBuilder::new()
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
             .build();
@@ -3185,16 +3203,15 @@ mod tests {
 
         let commitment_hash = ShareCommitment::from_share_block(&share_block).hash();
 
-        // Build coinbase: donation, fee, then 3 miners in sorted address order
         let coinbase_tx = build_bitcoin_coinbase_transaction(
             Version::TWO,
             &[
                 OutputPair {
-                    address: donation_address.clone(),
+                    address: donation_address,
                     amount: Amount::from_sat(donation_amount),
                 },
                 OutputPair {
-                    address: fee_address.clone(),
+                    address: fee_address,
                     amount: Amount::from_sat(fee_amount),
                 },
                 OutputPair {
@@ -3223,11 +3240,8 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        // Mock PplnsWindow returning 3 miners with difficulties 500, 300, 200
         let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
+        mock_window.expect_network().return_const(Network::Signet);
         let miner_a_clone = miner_a.clone();
         let miner_b_clone = miner_b.clone();
         let miner_c_clone = miner_c.clone();
@@ -3243,26 +3257,13 @@ mod tests {
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());
-        let result = validator.validate_bitcoin_payout(
-            &share_block,
-            &ChainStoreHandle::default(),
-            pplns_window,
-        );
+        let error = validator
+            .validate_bitcoin_payout(&share_block, &ChainStoreHandle::default(), pplns_window)
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
         assert!(
-            result.is_ok(),
-            "Expected valid payout with 3 miners, donation, fee, got: {}",
-            result.unwrap_err()
-        );
-
-        // Verify the amounts sum correctly
-        assert_eq!(donation_amount, 15_630_000);
-        assert_eq!(fee_amount, 5_939_400);
-        assert_eq!(miner_c_amount, 58_206_120);
-        assert_eq!(miner_a_amount, 145_515_300);
-        assert_eq!(miner_b_amount, 87_309_180);
-        assert_eq!(
-            donation_amount + fee_amount + miner_c_amount + miner_a_amount + miner_b_amount,
-            total_coinbase_sats
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
         );
     }
 
@@ -3408,6 +3409,120 @@ mod tests {
         let result = validator().validate_header_minimum_difficulty(&header);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Too many uncles"),);
+    }
+
+    #[test]
+    fn test_validate_share_header_rejects_donation() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = Some(500);
+
+        let error = validator().validate_share_header(&header).unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_share_header_rejects_donation_address_without_amount() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = None;
+        header.donation_address = Some(parse_address_from_string(
+            "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
+        ));
+
+        let error = validator().validate_share_header(&header).unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_share_header_rejects_fee() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.fee = Some(200);
+
+        let error = validator().validate_share_header(&header).unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_share_header_rejects_fee_address_without_amount() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.fee = None;
+        header.fee_address = Some(parse_address_from_string(
+            "bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h",
+        ));
+
+        let error = validator().validate_share_header(&header).unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_share_header_rejects_max_u16_donation_without_panic() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = Some(u16::MAX);
+        header.donation_address = Some(parse_address_from_string(
+            "bc1q34aq5drpuwy3wgl9lhup9892qp6svr8ldzyy7c",
+        ));
+
+        let error = validator().validate_share_header(&header).unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_share_block_rejects_header_cuts() {
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_has_status()
+            .returning(|_, _| false);
+
+        let mut share_block = TestShareBlockBuilder::new().build();
+        share_block.header.donation = Some(500);
+
+        let error = validator()
+            .validate_share_block(&share_block, &chain_store_handle)
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_below_pplns_depth_rejects_header_cuts() {
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_has_status()
+            .returning(|_, _| false);
+
+        let mut share_block = TestShareBlockBuilder::new().build();
+        share_block.header.fee = Some(200);
+
+        let error = validator()
+            .validate_below_pplns_depth(&share_block, &chain_store_handle)
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error.to_string().contains("forbidden"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
