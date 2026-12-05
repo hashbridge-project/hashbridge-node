@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-rc1] - 2026-12-04
+
+- Consensus prohibition of share-header `donation*` and `fee*` finder's cuts (`validate_no_header_cuts`),
+  `checked_sub` overflow guard in `include_address_and_cut`, and `p2poolv2_config` refusal of cut keys.
+- Peer Exchange (`PEX`), DNS seed resolution, peer address persistence, and multi-batch out-of-order
+  DAG header sync (`request_response_handler`).
+- Release integer `overflow-checks = true`, non-root `10001` container image, digest-pinned CI and
+  `cosign`/SBOM release workflow, and coverage-guided `cargo-fuzz` harness.
+
 This release changes the share header and share block encodings on the
 wire. Share hashes, every network's genesis hash and the protocol string
 change with the header, so nodes on either side of it cannot exchange shares,
