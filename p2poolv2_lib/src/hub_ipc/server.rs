@@ -33,6 +33,12 @@ use tracing::{debug, info, warn};
 /// How long a new connection has to send `Hello`.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound every outbound IPC write so a wedged hub cannot deadlock the link.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Outbound frames buffered while the dedicated writer task drains the socket.
+const WRITE_QUEUE_CAP: usize = 256;
+
 /// How often a link holding work back looks at the share chain again, besides
 /// on every template refresh.
 const SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -138,24 +144,61 @@ pub async fn serve(listen: &str, ctx: HubIpcContext) -> std::io::Result<()> {
     ))
 }
 
-async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
+async fn run_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     peer: &str,
     ctx: HubIpcContext,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    match connection(&mut reader, &mut writer, ctx).await {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(u64, Msg)>(WRITE_QUEUE_CAP);
+    let (writer_err_tx, writer_err_rx) = oneshot::channel::<LinkError>();
+    let writer_task = tokio::spawn(async move {
+        while let Some((id, msg)) = out_rx.recv().await {
+            if let Err(error) = write_frame_timed(&mut writer, id, msg).await {
+                let _ = writer_err_tx.send(error);
+                return;
+            }
+        }
+    });
+    match connection(&mut reader, &out_tx, writer_err_rx, ctx).await {
         Ok(()) => info!("Hub at {peer} disconnected"),
         Err(error) => {
             warn!("Hub at {peer}: {error}");
-            let _ = write_frame(
-                &mut writer,
+            let _ = out_tx.try_send((
                 0,
                 Msg::Error {
                     message: error.to_string(),
                 },
-            )
-            .await;
+            ));
+        }
+    }
+    drop(out_tx);
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, writer_task).await;
+}
+
+async fn write_frame_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: u64,
+    msg: Msg,
+) -> Result<(), LinkError> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_frame(writer, id, msg))
+        .await
+        .map_err(|_| LinkError::Refused("hub write timed out".into()))??;
+    Ok(())
+}
+
+fn enqueue(
+    out_tx: &tokio::sync::mpsc::Sender<(u64, Msg)>,
+    id: u64,
+    msg: Msg,
+) -> Result<(), LinkError> {
+    match out_tx.try_send((id, msg)) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(LinkError::Refused(format!(
+            "hub send queue full ({WRITE_QUEUE_CAP} frames pending)"
+        ))),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(LinkError::Refused("hub writer stopped".into()))
         }
     }
 }
@@ -192,14 +235,14 @@ struct HubRoot {
     payees: Vec<Payee>,
 }
 
-async fn connection<R, W>(
+async fn connection<R>(
     reader: &mut R,
-    writer: &mut W,
+    out_tx: &tokio::sync::mpsc::Sender<(u64, Msg)>,
+    mut writer_err_rx: oneshot::Receiver<LinkError>,
     ctx: HubIpcContext,
 ) -> Result<(), LinkError>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
 {
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(reader))
         .await
@@ -239,8 +282,8 @@ where
         waiting_for_sync: false,
         held_until: None,
     };
-    write_frame(
-        writer,
+    enqueue(
+        out_tx,
         hello.id,
         Msg::Welcome {
             extranonce1: session.extranonce1_hex.clone(),
@@ -249,8 +292,7 @@ where
             network: ctx.network.to_core_arg().to_string(),
             genesis: ctx.genesis.to_string(),
         },
-    )
-    .await?;
+    )?;
 
     // Frames come through a stream so that a read the select below drops,
     // when another branch is ready first, keeps what it has read: a bare
@@ -268,6 +310,12 @@ where
     sync_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            err = &mut writer_err_rx => {
+                match err {
+                    Ok(error) => return Err(error),
+                    Err(_) => return Err(LinkError::Refused("hub writer task ended".into())),
+                }
+            }
             frame = frames.next() => {
                 let Some(envelope) = frame.transpose()?.flatten() else { return Ok(()) };
                 match envelope.msg {
@@ -286,13 +334,13 @@ where
                             payees.len()
                         );
                         session.root = Some(HubRoot { snapshot_seq, signature, payees });
-                        send_work(writer, &ctx, &mut session, envelope.id).await?;
+                        send_work(out_tx, &ctx, &mut session, envelope.id)?;
                     }
                     Msg::Submit { job_id, extranonce2, ntime, nonce, version } => {
                         let (result, verdict) = submit(&ctx, &session, job_id, extranonce2, ntime, nonce, version).await;
                         match verdict {
                             Some(verdict) => verdicts.push(settle(envelope.id, result, verdict)),
-                            None => write_frame(writer, envelope.id, result).await?,
+                            None => enqueue(out_tx, envelope.id, result)?,
                         }
                     }
                     other => {
@@ -301,19 +349,19 @@ where
                 }
             }
             Some((id, result)) = verdicts.next(), if !verdicts.is_empty() => {
-                write_frame(writer, id, result).await?;
+                enqueue(out_tx, id, result)?;
             }
             changed = template_rx.changed() => {
                 if changed.is_err() {
                     return Err(LinkError::Refused("the node is shutting down".into()));
                 }
-                send_work(writer, &ctx, &mut session, 0).await?;
+                send_work(out_tx, &ctx, &mut session, 0)?;
             }
             _ = sync_check.tick(), if session.waiting_for_sync => {
-                send_work(writer, &ctx, &mut session, 0).await?;
+                send_work(out_tx, &ctx, &mut session, 0)?;
             }
             _ = tokio::time::sleep_until(session.held_until.unwrap_or_else(Instant::now)), if session.held_until.is_some() => {
-                send_work(writer, &ctx, &mut session, 0).await?;
+                send_work(out_tx, &ctx, &mut session, 0)?;
             }
         }
     }
@@ -322,8 +370,8 @@ where
 /// Build and send a job for the hub, if it has named a root, a template
 /// exists and the share chain is current. A job without the hub's root is
 /// never sent.
-async fn send_work<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+fn send_work(
+    out_tx: &tokio::sync::mpsc::Sender<(u64, Msg)>,
     ctx: &HubIpcContext,
     session: &mut HubSession,
     id: u64,
@@ -392,7 +440,7 @@ async fn send_work<W: AsyncWrite + Unpin>(
             signature.len()
         )));
     }
-    write_frame(writer, id, work).await?;
+    enqueue(out_tx, id, work)?;
     Ok(())
 }
 
