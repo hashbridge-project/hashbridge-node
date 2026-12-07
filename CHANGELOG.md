@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-rc2] - 2026-12-06
+
+### Fixed
+
+- **Hub IPC bidirectional write deadlock (`p2poolv2_lib::hub_ipc::server`).** Decoupled outbound
+  `Welcome`, `Work`, `SubmitResult`, and `Error` writes onto a dedicated per-connection writer
+  task with a bounded `256`-frame queue, `10s` per-frame write timeout, and explicit abort on
+  shutdown timeout so TCP write backpressure can never block incoming `SetRoot`/`Submit` reads.
+
 ## [0.2.0-rc1] - 2026-12-04
 
 - Consensus prohibition of share-header `donation*` and `fee*` finder's cuts (`validate_no_header_cuts`),

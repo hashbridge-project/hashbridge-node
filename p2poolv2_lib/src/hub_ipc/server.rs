@@ -173,7 +173,13 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     drop(out_tx);
-    let _ = tokio::time::timeout(WRITE_TIMEOUT, writer_task).await;
+    let abort = writer_task.abort_handle();
+    if tokio::time::timeout(WRITE_TIMEOUT, writer_task)
+        .await
+        .is_err()
+    {
+        abort.abort();
+    }
 }
 
 async fn write_frame_timed<W: AsyncWrite + Unpin>(
