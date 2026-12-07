@@ -113,11 +113,24 @@ impl ChainSyncGate {
 
 /// Accept hubs on `listen`: `tcp://host:port`, or `unix:///path` on unix.
 pub async fn serve(listen: &str, ctx: HubIpcContext) -> std::io::Result<()> {
+    if ctx.token.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hub_ipc.token must not be empty",
+        ));
+    }
     if let Some(address) = listen.strip_prefix("tcp://") {
         let listener = tokio::net::TcpListener::bind(address).await?;
         info!("Hub IPC listening on {listen}");
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    warn!("Hub IPC TCP accept error on {listen}: {err}; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let _ = stream.set_nodelay(true);
             let ctx = ctx.clone();
             tokio::spawn(async move {
@@ -131,7 +144,14 @@ pub async fn serve(listen: &str, ctx: HubIpcContext) -> std::io::Result<()> {
         let listener = tokio::net::UnixListener::bind(path)?;
         info!("Hub IPC listening on {listen}");
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    warn!("Hub IPC unix accept error on {listen}: {err}; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 run_connection(stream, "unix socket", ctx).await;

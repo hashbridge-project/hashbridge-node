@@ -339,6 +339,29 @@ impl PreparedNotifyParamsBuilder {
             None,
         )?;
 
+        // Refuse to issue work whose coinbase + template transactions would
+        // exceed Bitcoin's block weight limit (bad-blk-weight on submission).
+        const BLOCK_HEADER_OVERHEAD_WU: u64 = 400;
+        let weight_limit = u64::from(self.template.weightlimit);
+        if weight_limit > 0 {
+            let txs_weight: u64 = self
+                .template
+                .transactions
+                .iter()
+                .map(|tx| u64::from(tx.weight))
+                .sum();
+            let total_weight = BLOCK_HEADER_OVERHEAD_WU
+                .saturating_add(coinbase.weight().to_wu())
+                .saturating_add(txs_weight);
+            if total_weight > weight_limit {
+                return Err(WorkError {
+                    message: format!(
+                        "block weight {total_weight} exceeds template weightlimit {weight_limit} (set blockmaxweight=3900000 in bitcoin.conf)"
+                    ),
+                });
+            }
+        }
+
         let (coinbase1, coinbase2_full) = split_coinbase(&coinbase)?;
 
         let (coinbase2_middle, coinbase2_locktime) = split_coinbase2(

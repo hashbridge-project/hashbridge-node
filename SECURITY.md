@@ -6,10 +6,10 @@ Please report security vulnerabilities privately. Do **not** open a
 public GitHub issue.
 
 **Primary channel:** Use GitHub's private vulnerability reporting at
-https://github.com/p2poolv2/p2poolv2/security/advisories/new
+https://github.com/hashbridge-project/hashbridge-node/security/advisories/new
 
 **Fallback channel:** If you cannot use GitHub's reporting feature,
-email the maintainer at kp@opdup.com.
+email the maintainers at dev@hashbridge.io.
 
 Please include, where possible:
 

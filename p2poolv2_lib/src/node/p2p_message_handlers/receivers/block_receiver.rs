@@ -24,6 +24,12 @@ use tracing::{debug, error, info, warn};
 /// Channel capacity for block receiver events.
 const BLOCK_RECEIVER_CHANNEL_CAPACITY: usize = 8192;
 
+/// Maximum number of orphan share blocks buffered while waiting for ancestors.
+const MAX_PENDING_BLOCKS: usize = 512;
+
+/// Maximum total serialized bytes of orphan share blocks buffered in memory (16 MiB).
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
 /// Events sent to the BlockReceiver actor.
 pub enum BlockReceiverEvent {
     /// A new share block arrived from a peer, after passing DoS
@@ -46,6 +52,7 @@ pub fn create_block_receiver_channel() -> (BlockReceiverHandle, BlockReceiverRec
 /// HeaderValid in the store.
 struct PendingBlock {
     share_block: ShareBlock,
+    approx_bytes: usize,
 }
 
 /// Buffers incoming ShareBlocks until their direct parent and uncles are
@@ -60,6 +67,10 @@ pub struct BlockReceiver {
     event_rx: BlockReceiverReceiver,
     /// Pending blocks indexed by their block hash.
     pending: HashMap<BlockHash, PendingBlock>,
+    /// FIFO insertion order for evicting oldest orphans when caps are hit.
+    pending_order: VecDeque<BlockHash>,
+    /// Total approximate serialized bytes held in `pending`.
+    pending_bytes: usize,
     /// Reverse index: ancestor_hash -> pending blocks that declared it
     /// as parent or uncle. Used to drive descendants when an ancestor
     /// reaches HeaderValid.
@@ -85,6 +96,8 @@ impl BlockReceiver {
         Self {
             event_rx,
             pending: HashMap::new(),
+            pending_order: VecDeque::new(),
+            pending_bytes: 0,
             descendants: HashMap::new(),
             share_validator,
             chain_store_handle,
@@ -99,11 +112,37 @@ impl BlockReceiver {
         self.pending.len()
     }
 
-    /// Add a block to the pending set.
-    /// Updates the descendants index for parent and uncles.
+    /// Add a block to the pending set, evicting oldest entries when count or
+    /// byte limits are exceeded. Updates the descendants index for parent and uncles.
     fn add_to_pending(&mut self, block_hash: BlockHash, share_block: ShareBlock) {
         if self.pending.contains_key(&block_hash) {
             return;
+        }
+        let approx_bytes = bitcoin::consensus::encode::serialize(&share_block)
+            .len()
+            .saturating_add(512);
+        if approx_bytes > MAX_PENDING_BYTES {
+            warn!(
+                block_hash = %block_hash,
+                approx_bytes,
+                "Dropping oversized orphan share block"
+            );
+            return;
+        }
+        while self.pending.len() >= MAX_PENDING_BLOCKS
+            || self.pending_bytes.saturating_add(approx_bytes) > MAX_PENDING_BYTES
+        {
+            let Some(oldest) = self.pending_order.pop_front() else {
+                break;
+            };
+            if self.remove_from_pending(&oldest).is_some() {
+                debug!(
+                    evicted = %oldest,
+                    pending = self.pending.len(),
+                    pending_bytes = self.pending_bytes,
+                    "Evicted oldest orphan share block to stay within pending cap"
+                );
+            }
         }
 
         let parent_hash = share_block.header.prev_share_blockhash;
@@ -120,14 +159,24 @@ impl BlockReceiver {
                 .push(block_hash);
         }
 
-        self.pending
-            .insert(block_hash, PendingBlock { share_block });
+        self.pending_bytes = self.pending_bytes.saturating_add(approx_bytes);
+        self.pending_order.push_back(block_hash);
+        self.pending.insert(
+            block_hash,
+            PendingBlock {
+                share_block,
+                approx_bytes,
+            },
+        );
     }
 
     /// Remove a block from the pending set and clean up its entries
     /// in the descendants index.
     fn remove_from_pending(&mut self, block_hash: &BlockHash) -> Option<ShareBlock> {
         let pending_block = self.pending.remove(block_hash)?;
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(pending_block.approx_bytes);
 
         let parent_hash = pending_block.share_block.header.prev_share_blockhash;
         if !is_terminal_blockhash(&parent_hash)
