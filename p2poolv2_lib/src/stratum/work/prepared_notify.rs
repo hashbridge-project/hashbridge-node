@@ -1123,4 +1123,20 @@ mod tests {
         let result = split_coinbase2("08", &hex::encode([0xab_u8; 32]));
         assert!(result.unwrap_err().message.contains("too short"));
     }
+
+    #[test]
+    fn test_prepare_notify_rejects_overweight_coinbase_template() {
+        let mut tpl = test_template();
+        // Force a tiny weightlimit so coinbase + header overhead exceeds it.
+        tpl.weightlimit = 500;
+        let result = test_notify_params_builder(Arc::new(tpl), false).build();
+        let Err(err) = result else {
+            panic!("expected overweight block template to be rejected");
+        };
+        assert!(
+            err.message.contains("blockmaxweight"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
 }

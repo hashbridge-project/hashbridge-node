@@ -99,11 +99,11 @@ for 500 coinbase outputs. This is required before we ship our atomic
 swap based payout mechanism. With space to accomodate 500 miners, we
 can start running P2Poolv2 with direct payments from coinbase.
 
-For 500 P2WPKH outputs use `blockmaxweight` to 3930000.
+For 500 P2WPKH or P2TR outputs use `blockmaxweight` to 3900000.
 
 [,config]
 ----
-blockmaxweight=3930000
+blockmaxweight=3900000
 ----
 
 Finally, you need to mine 32 blocks before you can run p2poolv2 node
@@ -116,8 +116,8 @@ of this by bootstrapping the signet with first 32 blocks.
 
 [,shell]
 ----
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/p2poolv2/p2poolv2/releases/latest/download/p2poolv2_node-installer.sh | sh
-curl --proto '=https' --tlsv1.2 -LsSf -o config.toml https://github.com/p2poolv2/p2poolv2/releases/latest/download/config.sample.toml
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/hashbridge-project/hashbridge-node/releases/latest/download/p2poolv2_node-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf -o config.toml https://github.com/hashbridge-project/hashbridge-node/releases/latest/download/config.sample.toml
 ----
 
 The above will install `p2poolv2` and `p2poolv2_cli` in your PATH and download a `config.toml` for you to edit as required.

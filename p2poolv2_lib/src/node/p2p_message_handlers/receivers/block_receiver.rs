@@ -30,6 +30,9 @@ const MAX_PENDING_BLOCKS: usize = 512;
 /// Maximum total serialized bytes of orphan share blocks buffered in memory (16 MiB).
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum age of an orphan share block before it is evicted (5 minutes).
+const MAX_PENDING_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Events sent to the BlockReceiver actor.
 pub enum BlockReceiverEvent {
     /// A new share block arrived from a peer, after passing DoS
@@ -53,6 +56,7 @@ pub fn create_block_receiver_channel() -> (BlockReceiverHandle, BlockReceiverRec
 struct PendingBlock {
     share_block: ShareBlock,
     approx_bytes: usize,
+    received_at: std::time::Instant,
 }
 
 /// Buffers incoming ShareBlocks until their direct parent and uncles are
@@ -129,6 +133,19 @@ impl BlockReceiver {
             );
             return;
         }
+        // Evict expired orphans first so stale shares do not occupy buffer slots.
+        while let Some(front) = self.pending_order.front().copied() {
+            let expired = self
+                .pending
+                .get(&front)
+                .is_none_or(|pb| pb.received_at.elapsed() >= MAX_PENDING_AGE);
+            if !expired {
+                break;
+            }
+            self.pending_order.pop_front();
+            let _ = self.remove_from_pending(&front);
+        }
+
         while self.pending.len() >= MAX_PENDING_BLOCKS
             || self.pending_bytes.saturating_add(approx_bytes) > MAX_PENDING_BYTES
         {
@@ -166,17 +183,19 @@ impl BlockReceiver {
             PendingBlock {
                 share_block,
                 approx_bytes,
+                received_at: std::time::Instant::now(),
             },
         );
     }
 
     /// Remove a block from the pending set and clean up its entries
-    /// in the descendants index.
+    /// in the descendants index and FIFO order queue.
     fn remove_from_pending(&mut self, block_hash: &BlockHash) -> Option<ShareBlock> {
         let pending_block = self.pending.remove(block_hash)?;
         self.pending_bytes = self
             .pending_bytes
             .saturating_sub(pending_block.approx_bytes);
+        self.pending_order.retain(|hash| hash != block_hash);
 
         let parent_hash = pending_block.share_block.header.prev_share_blockhash;
         if !is_terminal_blockhash(&parent_hash)
@@ -1777,5 +1796,48 @@ mod tests {
 
         let result = result_rx.await.unwrap();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_pending_cap_evicts_oldest_and_prunes_order_queue() {
+        let mock_store = ChainStoreHandle::default();
+        let (_event_tx, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _block_fetcher_rx) =
+            block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, _validation_rx) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(MockDefaultShareValidator::default()),
+            mock_store,
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        let missing_parent = BlockHash::from_byte_array([0xee; 32]);
+        let mut hashes = Vec::new();
+        for i in 0..(MAX_PENDING_BLOCKS + 5) {
+            let block = TestShareBlockBuilder::new()
+                .prev_share_blockhash(missing_parent.to_string())
+                .nonce(i as u32)
+                .build();
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            let h = BlockHash::from_byte_array(raw);
+            hashes.push(h);
+            receiver.add_to_pending(h, block);
+        }
+
+        assert_eq!(receiver.pending.len(), MAX_PENDING_BLOCKS);
+        assert_eq!(receiver.pending_order.len(), MAX_PENDING_BLOCKS);
+        assert!(receiver.pending_bytes <= MAX_PENDING_BYTES);
+        // Oldest 5 entries were evicted.
+        assert!(!receiver.pending.contains_key(&hashes[0]));
+        assert!(receiver.pending.contains_key(hashes.last().unwrap()));
+
+        // Normal removal prunes pending_order as well.
+        let removed = receiver.remove_from_pending(hashes.last().unwrap());
+        assert!(removed.is_some());
+        assert_eq!(receiver.pending.len(), MAX_PENDING_BLOCKS - 1);
+        assert_eq!(receiver.pending_order.len(), MAX_PENDING_BLOCKS - 1);
     }
 }

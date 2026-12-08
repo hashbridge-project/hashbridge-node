@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-rc4] - 2026-12-07
+
+### Fixed
+
+- **Orphan share buffer hygiene (`block_receiver.rs`):** Added a 5-minute TTL (`MAX_PENDING_AGE`)
+  for buffered orphan shares and pruned `pending_order` on normal removal to prevent order-queue
+  growth. Added regression unit tests for both the pending cap and overweight coinbase templates.
+- **Docs, samples & CI hygiene:** Updated `README.adoc` and sample `bitcoin-*.conf` files to
+  `blockmaxweight=3900000`, pointed `README.adoc` and the Ansible role defaults to
+  `hashbridge-project/hashbridge-node`, and pinned the remaining four GitHub Actions in
+  `.github/workflows/sim-nightly.yml` by full 40-character commit SHA.
+
+## [0.2.0-rc3] - 2026-12-07
+
+### Security & Fixed
+
+- **Block weight guard (`prepared_notify.rs`):** Refused templates where header overhead +
+  coinbase weight + transaction weights exceed `template.weightlimit`.
+- **Orphan share cap (`block_receiver.rs`):** Capped `BlockReceiver::pending` at `512` shares
+  and `16 MiB` with FIFO oldest-first eviction.
+- **Hub IPC resilience (`hub_ipc/server.rs`):** Refused empty `hub_ipc.token` at startup and
+  retried transient `accept()` errors instead of exiting.
+- **Security policy:** Pointed `SECURITY.md` to `hashbridge-project/hashbridge-node`.
+
 ## [0.2.0-rc2] - 2026-12-06
 
 ### Fixed
@@ -429,7 +453,7 @@ and existing share chain stores must be cleared.
   stages, and the runtime image now installs `ca-certificates`, which rustls
   requires when constructing an HTTPS client.
 - CI lint runs `cargo clippy --workspace --all-targets --all-features
-  -- -D warnings`.
+  -- -D warnings`, matching what AGENTS.md already required.
 - GitHub Actions in `rust.yml` are pinned by commit SHA, as `docker.yml`
   already did.
 - The node logs its P2P protocol string at startup, so an operator can see which
@@ -737,7 +761,7 @@ and existing share chain stores must be cleared.
   Prune Zone. Full block bodies are required for PPLNS zone at sync
   time. We fetch and retain only headers in the prune zone. All blocks
   below the prune zone will be deleted in a future PR. See wiki page
-  on Pruning and/or the architecture docs in docs/architecture for
+  on Pruning and/or the LLM architecture docs in docs/architecture for
   more details.
   - Block bodies are only fetched within PRUNE_DEPTH of the candidate
     tip. Blocks below this are validated header-only with PoW at sync
