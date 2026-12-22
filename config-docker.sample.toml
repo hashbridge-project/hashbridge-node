@@ -72,12 +72,20 @@ level = "info"
 [api]
 hostname = "0.0.0.0"
 port = 46884
-# Optional authentication credentials
+# Required for /metrics, /peers and /blocked_ips. Public reads need no credentials.
 # auth_user = "admin"
-# auth_token is of the format salt:password-hmac. Use can p2poolv2_cli gen-auth to generate a token.
+# Generate a salt$hmac token with p2poolv2_cli gen-auth.
 # auth_token = "your_secret_token"
 # auth_password is the raw password for p2poolv2_cli client auth only. Do not set on server config.
 # auth_password = "your_password"
+# Enable only behind a loopback proxy that sanitizes client IP headers.
+# trust_loopback_proxy = false
+# Other proxies (IP addresses or CIDRs) allowed to set client IP headers, such
+# as a Caddy container on the Compose network. Give the proxy a fixed
+# ipv4_address and list that. Avoid the whole network ("172.16.0.0/12"): it
+# includes the bridge gateway, the source address Docker may give outside
+# clients, who could then forge the address they are rate limited as.
+# trusted_proxies = ["172.18.0.5"]
 
 # Where HashBridge hubs connect (the only miners). Absent, no hub can connect.
 # Hub and node run side by side: never expose this beyond the host or a

@@ -117,6 +117,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
             }
             let parent_hash = share_block.header.prev_share_blockhash;
             handle_share_block(
+                Some(ctx.peer),
                 share_block,
                 &ctx.chain_store_handle,
                 ctx.validation_tx,
@@ -196,6 +197,7 @@ pub async fn handle_response<C: Send + Sync>(
             e
         }),
         Message::ShareBlock(share_block) => handle_share_block(
+            Some(peer),
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -213,7 +215,7 @@ pub async fn handle_response<C: Send + Sync>(
             match get_data {
                 GetData::Block(block_hash) => {
                     let _ = block_fetcher_handle
-                        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+                        .send(BlockFetcherEvent::NotFound(block_hash, peer))
                         .await;
                 }
             }
@@ -730,6 +732,9 @@ mod tests {
     async fn test_handle_response_share_headers() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
 
         let mut mock_validator = MockDefaultShareValidator::default();
         mock_validator
@@ -825,12 +830,13 @@ mod tests {
 
         let event = block_fetcher_rx
             .try_recv()
-            .expect("Expected BlockRequestCompleted event from NotFound handler");
+            .expect("Expected NotFound event from NotFound handler");
         match event {
-            BlockFetcherEvent::BlockRequestCompleted(hash) => {
+            BlockFetcherEvent::NotFound(hash, source) => {
+                assert_eq!(source, peer_id);
                 assert_eq!(hash, block_hash);
             }
-            other => panic!("Expected BlockRequestCompleted, got: {other}"),
+            other => panic!("Expected NotFound, got: {other}"),
         }
     }
 

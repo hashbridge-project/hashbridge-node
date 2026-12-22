@@ -14,6 +14,7 @@ use crate::shares::payee::{Payee, payee_root};
 use crate::shares::share_commitment::{
     ShareCommitment, build_commitment_prefix, build_commitment_suffix, commitment_digest,
 };
+use crate::shares::validation::MAX_UNCLES;
 use crate::shares::witness_commitment::WitnessCommitment;
 use crate::stratum::util::{reverse_four_byte_chunks, to_be_hex};
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
@@ -310,6 +311,11 @@ impl PreparedNotifyParamsBuilder {
     /// two per-miner parts -- the nsecs push at the front and the commitment
     /// hash bytes before the locktime -- into a static middle and locktime.
     pub fn build(self) -> Result<PreparedNotifyParams, WorkError> {
+        if self.uncles.len() > MAX_UNCLES {
+            return Err(WorkError {
+                message: "Uncle count exceeds network limit".into(),
+            });
+        }
         let coinbaseaux = parse_flags(self.template.coinbaseaux.get("flags").cloned())?;
         let witness_commitment = self
             .template
@@ -643,7 +649,71 @@ mod tests {
     use super::*;
     use crate::stratum::work::block_template::BlockTemplate;
     use crate::stratum::work::tracker::{JobId, start_tracker_actor};
-    use bitcoin::{CompressedPublicKey, Network};
+    use bitcoin::{Amount, CompressedPublicKey, Network, ScriptBuf};
+
+    #[test]
+    fn maximal_witness_outputs_need_a_template_reservation() {
+        let mut template = test_template();
+        template.weightlimit = 4_000_000;
+        // Core 31.2 regtest GBT at blockmaxweight=3900000 with eleven
+        // transactions and the default 8000 WU reservation.
+        template.transactions[0].weight = 3_891_980;
+        let mut script = vec![0x52, 40];
+        script.extend([1; 40]);
+        let address =
+            Address::from_script(&ScriptBuf::from_bytes(script), Network::Bitcoin).unwrap();
+        let outputs = vec![
+            OutputPair {
+                address,
+                amount: Amount::from_sat(10000)
+            };
+            500
+        ];
+        let commitment =
+            WitnessCommitment::from_hex(template.default_witness_commitment.as_ref().unwrap())
+                .unwrap();
+        let coinbase = build_bitcoin_coinbase_transaction(
+            Version::TWO,
+            &outputs,
+            template.height as i64,
+            parse_flags(None).unwrap(),
+            Some(&commitment),
+            b"HBR1................................",
+            Some(hashes::sha256::Hash::all_zeros()),
+            0,
+            None,
+        )
+        .unwrap();
+        let overhead = coinbase.weight().to_wu() + 400;
+        println!("500 witness scripts, commitments and header allowance: {overhead} WU");
+        assert_eq!(overhead, 103_500);
+        assert_eq!(
+            4_000_000 - overhead - template.transactions[0].weight as u64,
+            4_520
+        );
+        assert!(overhead + 3_896_000 <= 4_000_000);
+        assert!(
+            PreparedNotifyParamsBuilder::new(
+                Arc::new(template.clone()),
+                outputs.clone(),
+                b"HBR1................................",
+                true
+            )
+            .build()
+            .is_ok()
+        );
+        template.transactions[0].weight = 3_900_000;
+        assert!(
+            PreparedNotifyParamsBuilder::new(
+                Arc::new(template),
+                outputs,
+                b"HBR1................................",
+                true
+            )
+            .build()
+            .is_err()
+        );
+    }
 
     fn test_template() -> BlockTemplate {
         let data = include_str!(

@@ -18,11 +18,16 @@ pub enum Status {
     HeaderValid = 1,
     /// Validation failed
     Invalid = 2,
-    /// Fully validated, including chain-context checks (coinbase/payout, uncles).
-    BlockValid = 3,
+    /// Below-zone or legacy validation. Byte 3 used to conflate both tiers.
+    AssumedValid = 3,
+    /// Both content and chain-context checks succeeded.
+    BlockValid = 4,
 }
 
 impl Status {
+    pub fn accepted(self) -> bool {
+        matches!(self, Self::BlockValid | Self::AssumedValid)
+    }
     /// Human-readable name, shared by the API, the CLI and DAG queries so the
     /// three renderings cannot drift as variants change.
     ///
@@ -34,6 +39,7 @@ impl Status {
             Status::Pending => "Pending",
             Status::HeaderValid => "HeaderValid",
             Status::Invalid => "Invalid",
+            Status::AssumedValid => "AssumedValid",
             Status::BlockValid => "BlockValid",
         }
     }
@@ -65,7 +71,8 @@ impl Decodable for Status {
             0 => Ok(Status::Pending),
             1 => Ok(Status::HeaderValid),
             2 => Ok(Status::Invalid),
-            3 => Ok(Status::BlockValid),
+            3 => Ok(Status::AssumedValid),
+            4 => Ok(Status::BlockValid),
             _ => Err(bitcoin::consensus::encode::Error::ParseFailed(
                 "Invalid Status value",
             )),

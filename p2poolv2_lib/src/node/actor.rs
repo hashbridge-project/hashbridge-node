@@ -2,10 +2,6 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#[cfg(test)]
-#[mockall_double::double]
-use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-#[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 use crate::accounting::stats::metrics::MetricsHandle;
 use crate::command::Command;
@@ -375,7 +371,8 @@ impl NodeActor {
             metrics.clone(),
             pplns_window.clone(),
             share_validator.clone(),
-        );
+        )
+        .with_fetcher(block_fetcher_tx_for_receiver.clone());
         let mut workers: JoinSet<Result<(), String>> = JoinSet::new();
         let mut worker_names: HashMap<tokio::task::Id, &'static str> = HashMap::with_capacity(4);
 

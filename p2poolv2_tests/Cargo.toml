@@ -21,6 +21,7 @@ publish.workspace = true
 sim = ["p2poolv2_lib/sim"]
 
 [dev-dependencies]
+futures = { workspace = true }
 p2poolv2_lib = { workspace = true, features = ["test-utils"] }
 p2poolv2_api = { workspace = true }
 mockall.workspace = true

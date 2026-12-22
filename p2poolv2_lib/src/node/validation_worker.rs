@@ -193,6 +193,19 @@ async fn validate_and_emit(
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
 ) {
     let locally_mined = prefetched_block.is_some();
+    // B4: Do not re-validate or re-broadcast shares that already reached a
+    // terminal status (BlockValid or Invalid).
+    if !locally_mined
+        && matches!(
+            chain_store_handle
+                .get_block_metadata(&block_hash)
+                .map(|m| m.status),
+            Ok(crate::store::block_tx_metadata::Status::BlockValid
+                | crate::store::block_tx_metadata::Status::Invalid)
+        )
+    {
+        return;
+    }
     let share_block = match prefetched_block {
         Some(block) => block,
         None => match chain_store_handle.get_share(&block_hash) {
@@ -238,11 +251,23 @@ async fn validate_and_emit(
                 }
             }
             FailureKind::Recoverable => {
-                // A dependency (a deeper ancestor's header, an uncle's height)
-                // has not arrived yet, so the block may still be valid and must
-                // not be marked Invalid. It stays HeaderValid until a peer
-                // sends it again, which handle_share_block re-queues for
-                // validation; this node does not solicit that re-delivery.
+                // A restart or an eviction can leave a stored body with a
+                // missing uncle. Route it to the dependency queue without
+                // broadcasting or granting any validation credit.
+                if in_pplns_zone
+                    && share_block
+                        .header
+                        .uncles
+                        .iter()
+                        .any(|hash| !chain_store_handle.share_block_exists(hash))
+                {
+                    let _ = organise_tx
+                        .send(OrganiseEvent::Block {
+                            share_block,
+                            content_validated: false,
+                        })
+                        .await;
+                }
                 warn!("Share block {block_hash} cannot be validated yet: {validation_error}");
             }
             FailureKind::StoreAccess => {

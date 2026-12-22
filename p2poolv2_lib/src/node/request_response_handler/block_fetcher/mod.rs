@@ -68,6 +68,13 @@ pub enum BlockFetcherEvent {
     },
     /// A block request completed (received or not found) and can be removed from in-flight.
     BlockRequestCompleted(BlockHash),
+    /// Only the peer holding the active request can complete it negatively.
+    NotFound(BlockHash, PeerId),
+    /// Atomically sample provenance before removing the request.
+    Received(BlockHash, PeerId, tokio::sync::oneshot::Sender<bool>),
+    /// Dependency of an in-zone share, even when off candidate.
+    NeedUncle(BlockHash),
+    DeepRefusal(PeerId),
     /// Peers list updated -- used for round-robin distribution.
     PeersUpdated(Vec<PeerId>),
     /// A peer disconnected and should be removed from the selector.
@@ -77,6 +84,10 @@ pub enum BlockFetcherEvent {
 impl fmt::Display for BlockFetcherEvent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotFound(hash, peer) => write!(formatter, "NotFound({hash}, {peer})"),
+            Self::Received(hash, _, _) => write!(formatter, "Received({hash})"),
+            Self::NeedUncle(hash) => write!(formatter, "NeedUncle({hash})"),
+            Self::DeepRefusal(peer) => write!(formatter, "DeepRefusal({peer})"),
             BlockFetcherEvent::FetchBlocks {
                 blockhashes,
                 peer_id,
@@ -142,6 +153,8 @@ pub struct BlockFetcher {
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     /// Blockhashes that have been requested -- inflight
     in_flight: HashMap<BlockHash, InFlightRequest>,
+    /// Give each expired request one extra timeout for a late body.
+    late: HashMap<(BlockHash, PeerId), Instant>,
     /// Blocks waiting to be requested (not yet in-flight).
     /// Holds at most one batch of FETCH_BATCH_SIZE entries.
     pending: VecDeque<PendingBlock>,
@@ -172,6 +185,7 @@ impl BlockFetcher {
             event_rx,
             swarm_tx,
             in_flight: HashMap::with_capacity(INITIAL_IN_FLIGHT_CAPACITY),
+            late: HashMap::with_capacity(INITIAL_IN_FLIGHT_CAPACITY),
             pending: VecDeque::new(),
             backlog: VecDeque::new(),
             queued: HashSet::new(),
@@ -182,6 +196,7 @@ impl BlockFetcher {
     /// Runs the block fetcher until the channel closes or a fatal error is encountered.
     pub async fn run(mut self) -> Result<(), BlockFetcherError> {
         info!("Block fetcher started");
+        let mut refusals = HashMap::<PeerId, u8>::with_capacity(16);
         let mut tick_interval = tokio::time::interval(TICK_INTERVAL);
 
         loop {
@@ -190,6 +205,35 @@ impl BlockFetcher {
                     match event {
                         Some(BlockFetcherEvent::FetchBlocks { blockhashes, peer_id, use_peer }) => {
                             self.handle_fetch_blocks(blockhashes, peer_id, use_peer).await;
+                        }
+                        Some(BlockFetcherEvent::NotFound(hash, peer)) => {
+                            if self.complete_from(hash, peer) {
+                                self.dispatch_pending_requests().await;
+                                self.refill_pending_from_backlog().await;
+                            }
+                        }
+                        Some(BlockFetcherEvent::Received(hash, peer, reply)) => {
+                            let current = self.complete_from(hash, peer);
+                            let late = self.take_late(hash, peer);
+                            let _ = reply.send(current || late);
+                            if current {
+                                self.dispatch_pending_requests().await;
+                                self.refill_pending_from_backlog().await;
+                            }
+                        }
+                        Some(BlockFetcherEvent::DeepRefusal(peer)) => {
+                            let count = refusals.entry(peer).or_default();
+                            *count += 1;
+                            if *count >= 3 {
+                                refusals.remove(&peer);
+                                let _ = self.swarm_tx.send(SwarmSend::Disconnect(peer)).await;
+                            }
+                        }
+                        Some(BlockFetcherEvent::NeedUncle(hash)) => {
+                            if self.queued.insert(hash) {
+                                self.requeue_for_retry(hash);
+                                self.dispatch_pending_requests().await;
+                            }
                         }
                         Some(BlockFetcherEvent::BlockRequestCompleted(blockhash)) => {
                             self.handle_block_request_completed(blockhash);
@@ -201,6 +245,7 @@ impl BlockFetcher {
                             self.peer_selector.update_peers(peers);
                         }
                         Some(BlockFetcherEvent::PeerRemoved(peer_id)) => {
+                            refusals.remove(&peer_id);
                             self.handle_peer_removed(peer_id);
                         }
                         None => {
@@ -258,6 +303,26 @@ impl BlockFetcher {
         self.refill_pending_from_backlog().await;
     }
 
+    /// A late response cannot cancel another peer's retry.
+    fn complete_from(&mut self, hash: BlockHash, peer: PeerId) -> bool {
+        if self
+            .in_flight
+            .get(&hash)
+            .is_some_and(|request| request.peer_id == peer)
+        {
+            self.handle_block_request_completed(hash);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_late(&mut self, hash: BlockHash, peer: PeerId) -> bool {
+        self.late
+            .remove(&(hash, peer))
+            .is_some_and(|expired| expired.elapsed() <= REQUEST_TIMEOUT)
+    }
+
     /// Remove a blockhash from tracking when its request completes (received,
     /// not found, or arrived out of band via broadcast).
     ///
@@ -283,6 +348,7 @@ impl BlockFetcher {
     fn handle_peer_removed(&mut self, peer_id: PeerId) {
         debug!("Removing peer {peer_id} from block fetcher");
         self.peer_selector.remove_peer(&peer_id);
+        self.late.retain(|(_, peer), _| *peer != peer_id);
 
         let dropped: Vec<BlockHash> = self
             .in_flight
@@ -408,6 +474,8 @@ impl BlockFetcher {
     /// so that this is retried using a different peer. Dispatch is
     /// called immediately after calling this in the event loop.
     async fn retry_timed_out_requests(&mut self) {
+        self.late
+            .retain(|_, expired| expired.elapsed() <= REQUEST_TIMEOUT);
         if self.in_flight.is_empty() {
             return;
         }
@@ -420,6 +488,8 @@ impl BlockFetcher {
                 "Block request timed out for {blockhash}, was sent to peer {}",
                 old_request.peer_id
             );
+            self.late
+                .insert((blockhash, old_request.peer_id), Instant::now());
             self.peer_selector.record_completion(old_request.peer_id);
             self.requeue_for_retry(blockhash);
         }
@@ -466,7 +536,93 @@ impl BlockFetcher {
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn late_not_found_cannot_cancel_retry_and_late_body_is_requested_once() {
+        let (_, incoming) = create_block_fetcher_channel();
+        let (swarm, _) = mpsc::channel(8);
+        let mut fetcher = BlockFetcher::new(incoming, swarm);
+        let first = PeerId::random();
+        let retry = PeerId::random();
+        let hash = random_blockhash();
+        fetcher.in_flight.insert(
+            hash,
+            InFlightRequest {
+                peer_id: first,
+                requested_at: Instant::now() - REQUEST_TIMEOUT - TICK_INTERVAL,
+            },
+        );
+        fetcher.retry_timed_out_requests().await;
+        fetcher.in_flight.insert(
+            hash,
+            InFlightRequest {
+                peer_id: retry,
+                requested_at: Instant::now(),
+            },
+        );
+        assert!(!fetcher.complete_from(hash, first));
+        assert!(!fetcher.take_late(hash, retry));
+        assert!(fetcher.take_late(hash, first));
+        assert!(!fetcher.take_late(hash, first));
+        assert!(fetcher.complete_from(hash, retry));
+    }
+
+    #[tokio::test]
+    async fn uncle_request_is_peer_bound_single_use_and_third_refusal_disconnects() {
+        let (events, incoming) = create_block_fetcher_channel();
+        let (swarm, mut messages) = mpsc::channel(8);
+        let worker = tokio::spawn(BlockFetcher::new(incoming, swarm).run());
+        let peer = PeerId::random();
+        let hash = random_blockhash();
+        events
+            .send(BlockFetcherEvent::PeersUpdated(vec![peer]))
+            .await
+            .unwrap();
+        events
+            .send(BlockFetcherEvent::NeedUncle(hash))
+            .await
+            .unwrap();
+        assert!(
+            matches!(messages.recv().await, Some(SwarmSend::Request(destination, Message::GetData(GetData::Block(requested)))) if destination==peer && requested==hash)
+        );
+        let (reply, wrong) = oneshot::channel();
+        events
+            .send(BlockFetcherEvent::Received(hash, PeerId::random(), reply))
+            .await
+            .unwrap();
+        assert!(!wrong.await.unwrap());
+        let (reply, matched) = oneshot::channel();
+        events
+            .send(BlockFetcherEvent::Received(hash, peer, reply))
+            .await
+            .unwrap();
+        assert!(matched.await.unwrap());
+        let (reply, repeated) = oneshot::channel();
+        events
+            .send(BlockFetcherEvent::Received(hash, peer, reply))
+            .await
+            .unwrap();
+        assert!(!repeated.await.unwrap());
+        events
+            .send(BlockFetcherEvent::DeepRefusal(peer))
+            .await
+            .unwrap();
+        events
+            .send(BlockFetcherEvent::DeepRefusal(peer))
+            .await
+            .unwrap();
+        events
+            .send(BlockFetcherEvent::DeepRefusal(peer))
+            .await
+            .unwrap();
+        drop(events);
+        worker.await.unwrap().unwrap();
+        assert!(
+            matches!(messages.recv().await, Some(SwarmSend::Disconnect(destination)) if destination==peer)
+        );
+        assert!(messages.recv().await.is_none());
+    }
 
     fn random_blockhash() -> BlockHash {
         BlockHash::from_byte_array(rand::random())

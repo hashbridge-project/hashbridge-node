@@ -9,6 +9,7 @@
 //! headers) instead of re-reading the full window from RocksDB on every
 //! notify.
 
+mod aggregate;
 use super::payee_lists::{PayeeEntry, PayeeList, SharedPayeeLists};
 use super::script_keys::ScriptKeys;
 #[cfg(test)]
@@ -19,11 +20,15 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
 use crate::shares::payee::{Payee, PayeeRoot, payee_weight};
 use crate::shares::share_block::ShareHeader;
+use crate::store::dag_store::MAX_UNCLES_DEPTH;
+pub(crate) use aggregate::cached_outputs;
+use aggregate::{Aggregate, DistributionCache};
 use bitcoin::BlockHash;
 use bitcoin::{Address, Script};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 use tracing::debug;
 
 /// The PPLNS window: a coinbase pays `PPLNS_WINDOW_SHARES` shares, each
@@ -65,7 +70,7 @@ pub const PAYOUT_DEPTH: usize = COINBASE_MATURITY + PPLNS_WINDOW_SHARES;
 
 /// Divisor for the retained eviction buffer beyond the window: the cache
 /// keeps the window plus `window / PPLNS_WINDOW_BUFFER_DIVISOR` extra shares
-/// (1%, rounded up) so the distribution for an anchor slightly behind the
+/// (one day in production, rounded up) so the distribution for an anchor slightly behind the
 /// tip -- e.g. a sibling's parent after a competing sibling advanced the tip
 /// -- is not truncated by eviction.
 ///
@@ -78,25 +83,30 @@ pub const PAYOUT_DEPTH: usize = COINBASE_MATURITY + PPLNS_WINDOW_SHARES;
 /// than on the chain, and `get_distribution_from_start_hash` refuses it --
 /// which drops the share (`FailureKind::Unresolvable`).
 ///
-/// At the current 1% that is 1,210 entries, about three and a half hours at six
-/// shares per minute. Raising it widens the forks this node will follow and
-/// costs roughly 104 bytes per entry; lowering it narrows them. It is a local
-/// resource choice, not a consensus rule: nodes with different values disagree
-/// only about which deep forks they are willing to follow, and a dropped share
-/// leaves no verdict behind.
+/// At divisor 14 (~7.1% of the 120,960-share window) that is ~8,640 entries,
+/// about 24 hours at six shares per minute (B6: widened from 100 / ~3.4 h so
+/// extended partitions self-heal). Raising it widens the forks this node will
+/// follow and costs roughly 104 bytes per entry; lowering it narrows them. It
+/// is a local resource choice, not a consensus rule: nodes with different
+/// values disagree only about which deep forks they are willing to follow, and
+/// a dropped share leaves no verdict behind.
 ///
-/// The sim build uses 4, a 20 entry buffer over its 80 share window: 1% of
-/// that window would be one entry, and shares built one parent behind the tip
-/// under propagation delay would be dropped.
+/// The sim build retains 20 extra entries over its 80-share window.
+/// The production divisor would retain only six under propagation delay.
 #[cfg(not(feature = "sim"))]
-const PPLNS_WINDOW_BUFFER_DIVISOR: usize = 100;
+const PPLNS_WINDOW_BUFFER_DIVISOR: usize = 14;
 #[cfg(feature = "sim")]
 const PPLNS_WINDOW_BUFFER_DIVISOR: usize = 4;
 
-/// Number of blocks from the chain tip that must be retained by each node.
-/// Equals 2x `PAYOUT_DEPTH`: one payout depth for full tx validation and one
-/// for PoW-only validation that provides output availability.
-pub const PRUNE_DEPTH: usize = 2 * PAYOUT_DEPTH;
+/// Extra confirmed history retained for payouts on competing branches.
+pub const PPLNS_WINDOW_BUFFER: usize = PPLNS_WINDOW_SHARES.div_ceil(PPLNS_WINDOW_BUFFER_DIVISOR);
+
+/// The first full-tier share loads the whole cache from its parent. Keep
+/// three extra heights at each end for validation and cached uncle lists.
+pub const PRUNE_DEPTH: usize = PAYOUT_DEPTH
+    + MAX_UNCLES_DEPTH as usize
+    + (PAYOUT_DEPTH + PPLNS_WINDOW_BUFFER)
+    + MAX_UNCLES_DEPTH as usize;
 
 /// The gap between the prune height and the prune target, and the size of
 /// one prune chunk: 360 shares, about 1 hour at 10s/block (60 * 6 = 360).
@@ -230,8 +240,8 @@ impl KeyedWeights {
         for payee in payees {
             let weight_paid = payee_weight(weight, payee.part);
             fallback_weight = fallback_weight.saturating_sub(weight_paid);
-            self.add(payee.internal_key, weight_paid);
-            self.add_contribution(payee.internal_key, fallback_key, weight_paid);
+            self.add(payee.internal_key.into(), weight_paid);
+            self.add_contribution(payee.internal_key.into(), fallback_key, weight_paid);
         }
         self.add(fallback_key, fallback_weight);
         self.is_fallback[fallback_key] = true;
@@ -318,6 +328,10 @@ impl From<Box<dyn Error + Send + Sync>> for WindowError {
 /// need to go to get to those many entries. This simplifies eviction and the
 /// cache maintenance logic.
 pub struct PplnsWindow {
+    aggregate: Aggregate,
+    last_sweep_size: usize,
+    entries_since_sweep: usize,
+    distributions: Arc<DistributionCache>,
     /// Confirmed share entries ordered newest-to-oldest, capped at the window
     /// plus its eviction buffer (`cache_capacity`).
     confirmed_entries: VecDeque<ConfirmedEntry>,
@@ -344,10 +358,14 @@ impl PplnsWindow {
     /// Create an empty PplnsWindow with preallocated capacity.
     pub fn new(network: bitcoin::Network) -> Self {
         Self {
+            aggregate: Aggregate::default(),
+            last_sweep_size: 0,
+            entries_since_sweep: 0,
+            distributions: Arc::default(),
             confirmed_entries: VecDeque::with_capacity(INITIAL_ENTRIES_CAPACITY),
             cached_tip_blockhash: None,
             cached_top_height: None,
-            script_keys: ScriptKeys::default(),
+            script_keys: ScriptKeys::new(network),
             shared_lists: SharedPayeeLists::default(),
             network,
             max_window_shares: PPLNS_WINDOW_SHARES,
@@ -807,8 +825,8 @@ impl PplnsWindow {
             self.load_range(chain_store_handle, estimated_min_height, tip_height)?;
         }
 
+        self.slide();
         self.evict_overflow();
-        self.prune_unreferenced_keys();
         self.cached_tip_blockhash = Some(tip_blockhash);
         self.cached_top_height = Some(tip_height);
 
@@ -847,7 +865,7 @@ impl PplnsWindow {
         match self.find_fork_height(chain_store_handle)? {
             Some(fork_height) => {
                 debug!("Reorg detected in PPLNS window, rolling back to fork height {fork_height}");
-                self.remove_entries_above_height(fork_height);
+                self.rewind(fork_height);
                 self.cached_top_height = Some(fork_height);
                 self.load_range(chain_store_handle, fork_height + 1, tip_height)?;
             }
@@ -863,6 +881,9 @@ impl PplnsWindow {
 
     /// Clear all cached state, forcing a full reload on next update.
     fn invalidate(&mut self) {
+        self.aggregate = Aggregate::default();
+        self.last_sweep_size = 0;
+        self.entries_since_sweep = 0;
         self.confirmed_entries.clear();
         self.cached_tip_blockhash = None;
         self.cached_top_height = None;
@@ -920,6 +941,26 @@ impl PplnsWindow {
         from_height: u32,
         to_height: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        // Bound transient allocations even during initial hostile-window sync.
+        for start in (from_height..=to_height).step_by(1024) {
+            if let Err(error) = self.load_chunk(
+                chain_store_handle,
+                start,
+                to_height.min(start.saturating_add(1023)),
+            ) {
+                self.invalidate();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_chunk(
+        &mut self,
+        chain_store_handle: &ChainStoreHandle,
+        from_height: u32,
+        to_height: u32,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let confirmed_headers =
             chain_store_handle.get_confirmed_headers_in_range(from_height, to_height)?;
 
@@ -965,7 +1006,7 @@ impl PplnsWindow {
     }
 
     /// Total confirmed entries the cache loads and retains: the maturity depth
-    /// and the window, plus a ~1% buffer of the window (see
+    /// and the window, plus a window/14 buffer of the window (see
     /// `PPLNS_WINDOW_BUFFER_DIVISOR`) so an anchor slightly behind the tip
     /// still has its full window available.
     ///
@@ -991,6 +1032,19 @@ impl PplnsWindow {
     fn evict_overflow(&mut self) {
         while self.confirmed_entries.len() > self.cache_capacity() {
             self.confirmed_entries.pop_back();
+        }
+        // Amortize full scans. Basing this on occupied slots also accounts
+        // for keys interned by side branches and reuse after eviction.
+        let live = self.script_keys.occupied();
+        self.entries_since_sweep += 1;
+        if self.confirmed_entries.len() <= 1024
+            || self.entries_since_sweep >= 1024
+            || (self.confirmed_entries.len() >= self.cache_capacity()
+                && live >= self.last_sweep_size + 65536)
+        {
+            self.entries_since_sweep = 0;
+            self.prune_unreferenced_keys();
+            self.last_sweep_size = self.script_keys.occupied();
         }
     }
 
@@ -1109,7 +1163,7 @@ fn mark_payee_keys(
 ) {
     if !list.is_empty() && walked_lists.insert(list.as_ptr()) {
         for payee in list {
-            referenced[payee.internal_key] = true;
+            referenced[usize::from(payee.internal_key)] = true;
         }
     }
 }
@@ -1132,6 +1186,51 @@ fn resolve_uncle_entries(
 
 #[cfg(any(test, feature = "test-utils"))]
 impl PplnsWindow {
+    /// Insert a full hostile share and its uncles using the production
+    /// interner. The lab drives maturity, expiry and the same cache as IPC.
+    pub fn push_hostile(
+        &mut self,
+        hash: BlockHash,
+        height: u32,
+        fallback: &Script,
+        lists: &[(PayeeRoot, Vec<Payee>)],
+    ) {
+        let uncles = lists[1..]
+            .iter()
+            .map(|(root, list)| self.build_uncle_entry_with_root(fallback, 1024, *root, list))
+            .collect();
+        let entry = self.build_confirmed_entry_with_root(
+            hash,
+            height,
+            fallback,
+            1024,
+            lists[0].0,
+            &lists[0].1,
+            uncles,
+        );
+        self.confirmed_entries.push_front(entry);
+        self.slide();
+        self.evict_overflow();
+    }
+
+    /// Exercise the production shallow reorg removal before replacing entries.
+    pub fn rollback_for_benchmark(&mut self, height: u32) {
+        self.rewind(height);
+        self.slide();
+    }
+
+    /// Time the same cache and snapshot path used for validation.
+    pub fn measure_distribution(
+        window: &std::sync::RwLock<Self>,
+        store: &ChainStoreHandle,
+        anchor: BlockHash,
+        sats: u64,
+    ) -> usize {
+        cached_outputs(window, store, anchor, sats, false)
+            .expect("gate payout")
+            .len()
+    }
+
     /// Populate the window cache directly for benchmarking.
     ///
     /// Accepts confirmed shares and uncles as tuples of primitives,
@@ -1203,6 +1302,27 @@ impl PplnsWindow {
 /// list is read for its own root.
 #[cfg(test)]
 impl PplnsWindow {
+    /// Add one confirmed share to a test cache, oldest first.
+    pub(crate) fn push_test_share(
+        &mut self,
+        hash: BlockHash,
+        height: u32,
+        fallback: &Address,
+        difficulty: u128,
+        payees: &[Payee],
+    ) {
+        let entry = self.build_confirmed_entry(
+            hash,
+            height,
+            &fallback.script_pubkey(),
+            difficulty,
+            payees,
+            Vec::new(),
+        );
+        self.confirmed_entries.push_front(entry);
+        self.slide();
+    }
+
     fn build_confirmed_entry(
         &mut self,
         blockhash: BlockHash,
@@ -1239,23 +1359,6 @@ impl PplnsWindow {
 }
 
 #[cfg(test)]
-mockall::mock! {
-    pub PplnsWindow {
-        pub fn new(network: bitcoin::Network) -> Self;
-        pub fn network(&self) -> bitcoin::Network;
-        pub fn update(
-            &mut self,
-            chain_store_handle: &ChainStoreHandle,
-        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
-        pub fn get_distribution_from_start_hash(
-            &mut self,
-            start_hash: BlockHash,
-            chain_store_handle: &ChainStoreHandle,
-        ) -> Result<WindowWeights, WindowError>;
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::accounting::payout::payout_distribution::{
@@ -1265,7 +1368,8 @@ mod tests {
     use crate::shares::payee::{PARTS_PER_SHARE, PayeeLimits};
     use crate::shares::share_block::ShareHeader;
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
-    use crate::store::dag_store::MAX_UNCLES_DEPTH;
+    #[cfg(feature = "sim")]
+    use crate::store::prune_blocks::prune_height_for_tip;
     use crate::test_utils::{
         PUBKEY_2G, PUBKEY_3G, PUBKEY_4G, PUBKEY_5G, PUBKEY_G, build_test_header,
         build_test_header_with_uncles,
@@ -1367,6 +1471,59 @@ mod tests {
         // Reverse to newest-to-oldest
         headers.reverse();
         (headers, tip_hash)
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn cold_sync_beyond_prune_depth_loads_first_full_payout_then_catches_up() {
+        let tip = PRUNE_DEPTH as u32 + 17;
+        let floor = prune_height_for_tip(tip);
+        let parent = tip - PAYOUT_DEPTH as u32 - u32::from(MAX_UNCLES_DEPTH);
+        let (headers, tip_hash) = build_test_chain(tip as usize + 1, &[PUBKEY_G, PUBKEY_2G]);
+        let parent_hash = headers[(tip - parent) as usize].blockhash;
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_chain_tip()
+            .once()
+            .return_const(Ok(parent_hash));
+        store
+            .expect_get_chain_tip()
+            .once()
+            .return_const(Ok(tip_hash));
+        store.expect_get_block_metadata().returning(move |hash| {
+            Ok(metadata_at_height(if *hash == parent_hash {
+                parent
+            } else {
+                tip
+            }))
+        });
+        store
+            .expect_get_confirmed_at_height()
+            .once()
+            .return_const(Ok(parent_hash));
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(2)
+            .returning(move |start, end| {
+                assert!(start >= floor + u32::from(MAX_UNCLES_DEPTH));
+                Ok(headers[(tip - end) as usize..=(tip - start) as usize].to_vec())
+            });
+        store
+            .expect_get_payee_lists()
+            .times(2)
+            .returning(|hashes| Ok(vec![Vec::new(); hashes.len()]));
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        assert!(window.update(&store).unwrap());
+        assert!(
+            window
+                .snapshot(parent_hash, &store)
+                .unwrap()
+                .fold(100_000, PayeeLimits::for_network(TEST_NETWORK))
+                .is_ok()
+        );
+        assert!(window.update(&store).unwrap());
+        assert_eq!(window.cached_tip_blockhash, Some(tip_hash));
+        assert!(window.snapshot(tip_hash, &store).is_ok());
     }
 
     #[test]
@@ -1691,7 +1848,7 @@ mod tests {
         let hash_b = header_b.block_hash();
 
         // Injected small window cap so eviction runs without a 120,960-entry
-        // fixture. Eviction retains cache_capacity() = cap + ~1% buffer.
+        // fixture. Eviction retains cache_capacity() = cap + window/14 buffer.
         const CAP: usize = 200;
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, CAP);
         let capacity = window.cache_capacity();
@@ -2352,7 +2509,7 @@ mod tests {
         );
         assert_eq!(
             window.script_keys.value_for(miner_c_key),
-            Some(&header_c.miner_bitcoin_address.script_pubkey()),
+            Some(header_c.miner_bitcoin_address.script_pubkey().as_script()),
             "freed slot should now hold the new miner script"
         );
         // Total slots should still be 2, not grown to 3
@@ -2451,8 +2608,10 @@ mod tests {
         let mut kept_active_miner = false;
         for index in 0..window.script_keys.len() {
             match window.script_keys.value_for(index) {
-                Some(script) if *script == evicted_only_script => freed_evicted_miner = false,
-                Some(script) if *script == active_script => kept_active_miner = true,
+                Some(script) if script == evicted_only_script.as_script() => {
+                    freed_evicted_miner = false
+                }
+                Some(script) if script == active_script.as_script() => kept_active_miner = true,
                 _ => {}
             }
         }
@@ -2642,7 +2801,7 @@ mod tests {
     //* Invariant: the distribution at a fixed anchor must not change when a
     //* sibling promotion advances the tip and triggers eviction. Driven with
     //* an injected window cap of 3 and a bounded total_difficulty (3 shares)
-    //* so eviction bites without a 120,960-entry fixture. The ~1% retained
+    //* so eviction bites without a 120,960-entry fixture. The window/14 retained
     //* buffer (`cache_capacity`) keeps the anchor's oldest window share alive
     //* across the promotion; without it (evicting at the bare window cap) the
     //* second sibling's identical coinbase would fail validation, as
@@ -2662,7 +2821,7 @@ mod tests {
         let sibling = build_test_header(&parent.block_hash().to_string(), PUBKEY_5G, 2);
         let parent_hash = parent.block_hash();
 
-        // Window of exactly MAX_SHARES (3) shares: parent, c, b. The ~1%
+        // Window of exactly MAX_SHARES (3) shares: parent, c, b. The window/14
         // buffer keeps b alive when the sibling promotion evicts the oldest
         // cache entry.
         let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 0, MAX_SHARES);
@@ -3490,7 +3649,10 @@ mod tests {
 
         window.prune_unreferenced_keys();
 
-        assert_eq!(window.script_keys.value_for(payee_key), Some(&payee));
+        assert_eq!(
+            window.script_keys.value_for(payee_key.into()),
+            Some(payee.as_script())
+        );
     }
 
     /// Entries that carry the same list share one copy of it, and once no
@@ -3528,11 +3690,14 @@ mod tests {
 
         window.confirmed_entries.pop_back();
         window.prune_unreferenced_keys();
-        assert_eq!(window.script_keys.value_for(payee_key), Some(&payee));
+        assert_eq!(
+            window.script_keys.value_for(payee_key.into()),
+            Some(payee.as_script())
+        );
 
         window.confirmed_entries.clear();
         window.prune_unreferenced_keys();
-        assert_eq!(window.script_keys.value_for(payee_key), None);
+        assert_eq!(window.script_keys.value_for(payee_key.into()), None);
     }
 
     //* A reorg replaces the share at height 2, whose list paid one script,
@@ -3714,7 +3879,13 @@ mod tests {
                 })
                 .collect();
             let entry = window.build_confirmed_entry(
-                BlockHash::from_byte_array([position as u8 + 1; 32]),
+                {
+                    let mut bytes = [1; 32];
+                    if position > 0 {
+                        bytes[..8].copy_from_slice(&(position as u64).to_le_bytes());
+                    }
+                    BlockHash::from_byte_array(bytes)
+                },
                 (share_count - 1 - position) as u32,
                 &share.script,
                 share.difficulty.parse().unwrap(),
@@ -3737,7 +3908,7 @@ mod tests {
             .join("../p2poolv2_tests/test_data/payee_lists/vectors.json");
         let vectors: Vectors =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(vectors.windows.len(), 60);
+        assert_eq!(vectors.windows.len(), 84);
 
         for (index, vector) in vectors.windows.iter().enumerate() {
             let input = &vector.input;
@@ -3774,6 +3945,18 @@ mod tests {
                 .map(|output| (output.script.clone(), output.value))
                 .collect();
             assert_eq!(paid, expected, "window {index}");
+            window.slide();
+            let snapshot = window
+                .snapshot(
+                    BlockHash::from_byte_array([1; 32]),
+                    &MockChainStoreHandle::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                snapshot.fold(input.total_sats, limits).unwrap().0,
+                outputs,
+                "interned window {index}"
+            );
         }
     }
 

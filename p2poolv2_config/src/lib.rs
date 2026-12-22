@@ -5,9 +5,11 @@
 use bitcoin::address::NetworkChecked;
 use bitcoin::{Address, Network};
 use bitcoindrpc::BitcoinRpcConfig;
+use ipnet::IpNet;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// Default version mask for BIP 323 version rolling.
@@ -193,6 +195,8 @@ fn default_max_known_peers() -> usize {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
+    #[serde(default)]
+    pub rules: rules::Rules,
     pub listen_address: String,
     /// Static peers to dial at startup and reconnect to with backoff. These
     /// stay pinned permanently regardless of `target_outbound_peers`.
@@ -244,9 +248,12 @@ pub struct NetworkConfig {
     pub max_known_peers: usize,
 }
 
+pub mod rules;
+
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
+            rules: rules::Rules::default(),
             listen_address: "".to_string(),
             dial_peers: vec![],
             max_pending_incoming: 10,
@@ -320,6 +327,72 @@ pub struct ApiConfig {
     /// Enable permissive CORS for the API server
     #[serde(default)]
     pub cors_allowed: bool,
+    /// Accept client IP headers from a proxy connected over loopback.
+    #[serde(default)]
+    pub trust_loopback_proxy: bool,
+    /// Proxies whose client IP headers are accepted: IP addresses or CIDR
+    /// networks. `trust_loopback_proxy` adds the loopback networks to these.
+    #[serde(default, deserialize_with = "deserialize_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// Reject malformed entries when the config loads.
+fn deserialize_trusted_proxies<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
+    TrustedProxies::new(&entries, false).map_err(serde::de::Error::custom)?;
+    Ok(entries)
+}
+
+/// Networks allowed to name the client they forward a request for. The
+/// default trusts nobody.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxies {
+    networks: Vec<IpNet>,
+}
+
+impl TrustedProxies {
+    /// Parse IP addresses and CIDR networks, adding `127.0.0.0/8` and
+    /// `::1/128` when `trust_loopback` is set.
+    pub fn new(entries: &[String], trust_loopback: bool) -> Result<Self, ConfigError> {
+        let mut networks = Vec::with_capacity(entries.len() + 2);
+        if trust_loopback {
+            networks.push(IpNet::new_assert(IpAddr::V4(Ipv4Addr::LOCALHOST), 8));
+            networks.push(IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        }
+        for entry in entries {
+            networks.push(parse_trusted_proxy(entry)?);
+        }
+        Ok(Self { networks })
+    }
+
+    /// Whether `address` belongs to a trusted proxy. IPv4-mapped IPv6
+    /// addresses must be converted to IPv4 first.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        self.networks
+            .iter()
+            .any(|network| network.contains(&address))
+    }
+}
+
+/// Parse one trusted proxy. A network covering every address is refused:
+/// clients could then choose the address they are charged as.
+fn parse_trusted_proxy(entry: &str) -> Result<IpNet, ConfigError> {
+    let network = entry
+        .parse::<IpAddr>()
+        .map(IpNet::from)
+        .or_else(|_| entry.parse::<IpNet>())
+        .map_err(|_| ConfigError {
+            message: format!("Invalid trusted proxy '{entry}': expected an IP address or CIDR"),
+        })?;
+    if network.prefix_len() == 0 {
+        return Err(ConfigError {
+            message: format!("Invalid trusted proxy '{entry}': it trusts every address"),
+        });
+    }
+    Ok(network)
 }
 
 /// Custom Debug to redact password
@@ -333,6 +406,8 @@ impl std::fmt::Debug for ApiConfig {
             .field("auth_token", &"[redacted]")
             .field("auth_password", &"[redacted]")
             .field("cors_allowed", &self.cors_allowed)
+            .field("trust_loopback_proxy", &self.trust_loopback_proxy)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -452,7 +527,7 @@ pub fn p2pool_env_source() -> config::Environment {
 #[allow(dead_code)]
 impl Config {
     pub fn load(path: &str) -> Result<Self, config::ConfigError> {
-        config::Config::builder()
+        let loaded: Self = config::Config::builder()
             .add_source(config::File::with_name(path))
             // Nesting uses `__` so that a single `_` stays part of a field name.
             // With a single-underscore separator, P2POOL_NETWORK_DIAL_TIMEOUT_SECS
@@ -460,7 +535,9 @@ impl Config {
             // override is silently discarded. See the env_override tests.
             .add_source(p2pool_env_source())
             .build()?
-            .try_deserialize()
+            .try_deserialize()?;
+        loaded.network.rules.check_build()?;
+        Ok(loaded)
     }
 
     pub fn with_listen_address(mut self, listen_address: String) -> Self {
@@ -916,6 +993,128 @@ mod tests {
             let config = Config::load("../config.sample.toml").unwrap();
             assert_eq!(config.api.port, 59999);
         });
+    }
+
+    #[test]
+    fn api_proxy_trust_requires_opt_in() {
+        let config = Config::load("../config.sample.toml").unwrap();
+        assert!(!config.api.trust_loopback_proxy);
+        with_var("P2POOL_API__TRUST_LOOPBACK_PROXY", Some("true"), || {
+            let config = Config::load("../config.sample.toml").unwrap();
+            assert!(config.api.trust_loopback_proxy);
+        });
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none() {
+        let config = Config::load("../config.sample.toml").unwrap();
+        assert!(config.api.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_load_from_the_api_section() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-trusted-proxies-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let contents = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace(
+                "[api]\n",
+                "[api]\ntrusted_proxies = [\"172.18.0.5\", \"10.0.0.0/8\"]\n",
+            );
+        std::fs::write(&path, contents).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            result.unwrap().api.trusted_proxies,
+            vec!["172.18.0.5", "10.0.0.0/8"]
+        );
+    }
+
+    #[test]
+    fn malformed_trusted_proxy_is_rejected_at_load() {
+        let directory = std::env::temp_dir().join(format!(
+            "p2poolv2-config-trusted-proxies-bad-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let contents = std::fs::read_to_string("../config.sample.toml")
+            .unwrap()
+            .replace("[api]\n", "[api]\ntrusted_proxies = [\"172.18.0.300\"]\n");
+        std::fs::write(&path, contents).unwrap();
+
+        let result = Config::load(path.to_str().unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("172.18.0.300"), "{message}");
+    }
+
+    #[test]
+    fn trusted_proxy_address_matches_only_itself() {
+        let proxies = TrustedProxies::new(&["172.18.0.5".to_string()], false).unwrap();
+        assert!(proxies.contains(IpAddr::from([172, 18, 0, 5])));
+        assert!(!proxies.contains(IpAddr::from([172, 18, 0, 6])));
+        assert!(!proxies.contains(IpAddr::from([127, 0, 0, 1])));
+    }
+
+    #[test]
+    fn trusted_proxy_ipv4_network_matches_its_whole_range() {
+        let proxies = TrustedProxies::new(&["172.16.0.0/12".to_string()], false).unwrap();
+        assert!(proxies.contains(IpAddr::from([172, 16, 0, 0])));
+        assert!(proxies.contains(IpAddr::from([172, 31, 255, 255])));
+        assert!(!proxies.contains(IpAddr::from([172, 32, 0, 0])));
+    }
+
+    #[test]
+    fn trusted_proxy_network_may_have_host_bits_set() {
+        let proxies = TrustedProxies::new(&["127.0.0.1/8".to_string()], false).unwrap();
+        assert!(proxies.contains(IpAddr::from([127, 0, 0, 0])));
+        assert!(proxies.contains(IpAddr::from([127, 255, 0, 1])));
+        assert!(!proxies.contains(IpAddr::from([128, 0, 0, 1])));
+    }
+
+    #[test]
+    fn trusted_proxy_ipv6_network_does_not_match_ipv4() {
+        let proxies = TrustedProxies::new(&["fd00::/8".to_string()], false).unwrap();
+        assert!(proxies.contains("fd00::5".parse().unwrap()));
+        assert!(!proxies.contains("fe80::5".parse().unwrap()));
+        assert!(!proxies.contains(IpAddr::from([172, 18, 0, 5])));
+    }
+
+    #[test]
+    fn loopback_flag_trusts_both_loopback_networks() {
+        let proxies = TrustedProxies::new(&[], true).unwrap();
+        assert!(proxies.contains(IpAddr::from([127, 0, 0, 1])));
+        assert!(proxies.contains(IpAddr::from([127, 9, 9, 9])));
+        assert!(proxies.contains("::1".parse().unwrap()));
+        assert!(!proxies.contains(IpAddr::from([172, 18, 0, 5])));
+    }
+
+    #[test]
+    fn trusted_proxy_hostname_is_rejected() {
+        assert_err!(TrustedProxies::new(&["caddy".to_string()], false));
+    }
+
+    #[test]
+    fn empty_trusted_proxy_is_rejected() {
+        assert_err!(TrustedProxies::new(&[String::new()], false));
+    }
+
+    #[test]
+    fn trusted_proxy_prefix_longer_than_the_address_is_rejected() {
+        assert_err!(TrustedProxies::new(&["10.0.0.0/33".to_string()], false));
+    }
+
+    /// Trusting every address leaves no untrusted hop to charge.
+    #[test]
+    fn trusted_proxy_network_covering_every_address_is_rejected() {
+        assert_err!(TrustedProxies::new(&["0.0.0.0/0".to_string()], false));
+        assert_err!(TrustedProxies::new(&["::/0".to_string()], false));
     }
 
     /// Booleans are coerced from strings the same way integers are.

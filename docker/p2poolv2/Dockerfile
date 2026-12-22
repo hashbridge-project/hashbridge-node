@@ -57,6 +57,13 @@ ENV HASHBRIDGE_SHARE_FLOOR_BITS=$HASHBRIDGE_SHARE_FLOOR_BITS
 ARG HASHBRIDGE_GENESIS_TIME=""
 ENV HASHBRIDGE_GENESIS_TIME=$HASHBRIDGE_GENESIS_TIME
 
+ARG HASHBRIDGE_RULESET_VERSION=2
+ARG HASHBRIDGE_MAX_PAYEES=""
+ARG HASHBRIDGE_MAX_UNCLES=3
+ENV HASHBRIDGE_RULESET_VERSION=$HASHBRIDGE_RULESET_VERSION \
+    HASHBRIDGE_MAX_PAYEES=$HASHBRIDGE_MAX_PAYEES \
+    HASHBRIDGE_MAX_UNCLES=$HASHBRIDGE_MAX_UNCLES
+
 # Build and install
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -104,7 +111,10 @@ VOLUME /p2poolv2
 
 USER p2poolv2
 
-HEALTHCHECK --interval=5s --timeout=1s --start-period=1s --retries=3 \
-    CMD ["curl", "-sf", "http://127.0.0.1:46884/health"]
+# The public endpoint returns 200 when healthy. Keep the JSON reason in
+# Docker's health log on a degraded 503 and fail the probe on transport errors.
+HEALTHCHECK --interval=5s --timeout=4s --start-period=5s --retries=3 \
+    CMD curl --noproxy '*' --silent --show-error --fail-with-body --max-time 3 \
+        "http://127.0.0.1:${P2POOL_API__PORT:-46884}/health" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/p2poolv2"]

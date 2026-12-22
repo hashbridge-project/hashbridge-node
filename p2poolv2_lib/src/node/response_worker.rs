@@ -30,6 +30,7 @@ use libp2p::PeerId;
 use libp2p::request_response::ResponseChannel;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::error;
 
@@ -104,7 +105,18 @@ impl ResponseWorker {
 
     /// Process responses until the channel closes.
     pub async fn run(mut self) -> Result<(), ResponseWorkerError> {
-        while let Some(event) = self.receiver.recv().await {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let event = tokio::select! {
+                event = self.receiver.recv() => event,
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    self.header_sync_retry_tracker.check_leads(&self.chain_store_handle, now);
+                    self.header_sync_retry_tracker.expire_presync(now);
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             if let Err(error) = handle_response(
                 event.peer,
                 event.response,

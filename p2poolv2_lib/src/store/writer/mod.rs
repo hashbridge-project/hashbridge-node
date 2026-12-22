@@ -93,6 +93,11 @@ impl From<bitcoin::consensus::encode::Error> for StoreError {
 /// Fire-and-forget commands don't need responses.
 #[derive(Debug)]
 pub enum WriteCommand {
+    Gossip {
+        share: ShareBlock,
+        peer: libp2p::PeerId,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
     /// Add a share to the store
     AddShareBlock {
         share: ShareBlock,
@@ -148,6 +153,7 @@ pub enum WriteCommand {
 
     /// Mark a block BlockValid after it passes chain-context validation.
     MarkBlockValid {
+        full: bool,
         blockhash: BlockHash,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
@@ -222,12 +228,16 @@ impl StoreWriter {
                 let _ = reply.send(result);
             }
 
+            WriteCommand::Gossip { share, peer, reply } => {
+                let _ = reply.send(self.store.admit_gossip(&share, peer));
+            }
             WriteCommand::AddShareBlockAndOrganiseHeader { share, reply } => {
                 debug!(
                     "Writing share and organising header atomically: {:?}",
                     share.block_hash()
                 );
                 let mut batch = Store::get_write_batch();
+                self.store.track_requested(&share, &mut batch);
                 let result = self
                     .store
                     .add_share_block(&share, &mut batch)
@@ -291,11 +301,15 @@ impl StoreWriter {
                     .and_then(|_| self.store.commit_batch(batch).map_err(StoreError::from));
                 let _ = reply.send(result);
             }
-            WriteCommand::MarkBlockValid { blockhash, reply } => {
+            WriteCommand::MarkBlockValid {
+                blockhash,
+                full,
+                reply,
+            } => {
                 let mut batch = Store::get_write_batch();
                 let result = self
                     .store
-                    .mark_block_valid(&blockhash, &mut batch)
+                    .record_validation(&blockhash, full, &mut batch)
                     .and_then(|upgraded| {
                         self.store.commit_batch(batch).map_err(StoreError::from)?;
                         Ok(upgraded)

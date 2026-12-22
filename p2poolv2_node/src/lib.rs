@@ -307,7 +307,9 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
                 .inspect_err(|error| debug!("No median time past for the hub's work: {error}"))
                 .ok()
         });
+        let health = chain_store_handle.clone();
         let ctx = HubIpcContext {
+            stalled: Arc::new(move || health.unresolvable_heavier_fork()),
             token: hub_ipc.token,
             network: stratum_config.network,
             genesis,

@@ -19,6 +19,7 @@ use tracing::debug;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Chain, Height, TopResult, height_to_key_with_suffix};
+use crate::shares::validation::is_within_payout_depth;
 use crate::store::dag_store::MAX_UNCLES_DEPTH;
 use crate::store::prune_blocks::prune_height_for_tip;
 
@@ -317,8 +318,12 @@ impl Store {
                     .into_iter()
                     .filter(|blockhash| {
                         metadata_map.get(blockhash).is_some_and(|metadata| {
-                            metadata.status == Status::HeaderValid
-                                && metadata.chain == ChainMembership::Candidate
+                            metadata.chain == ChainMembership::Candidate
+                                && (metadata.status == Status::HeaderValid
+                                    || (metadata.status == Status::AssumedValid
+                                        && metadata.expected_height.is_some_and(|height| {
+                                            is_within_payout_depth(height, candidate_height)
+                                        })))
                         }) && self.share_block_exists(blockhash)
                     })
                     .take(remaining),
@@ -384,8 +389,7 @@ impl Store {
         let already_valid: HashSet<BlockHash> = metadata_results
             .into_iter()
             .filter(|(_, metadata)| {
-                metadata.status == Status::BlockValid
-                    || metadata.chain == ChainMembership::Confirmed
+                metadata.status.accepted() || metadata.chain == ChainMembership::Confirmed
             })
             .map(|(blockhash, _)| blockhash)
             .collect();
@@ -462,7 +466,15 @@ impl Store {
     /// confirmed chain before it is fully validated.
     pub(super) fn is_candidate_and_block_valid(&self, blockhash: &BlockHash) -> bool {
         self.get_block_metadata(blockhash)
-            .map(|m| m.chain == ChainMembership::Candidate && m.status == Status::BlockValid)
+            .map(|metadata| {
+                metadata.chain == ChainMembership::Candidate
+                    && (metadata.status == Status::BlockValid
+                        || (metadata.status == Status::AssumedValid
+                            && metadata.expected_height.is_some_and(|height| {
+                                self.get_top_candidate_height()
+                                    .is_ok_and(|tip| !is_within_payout_depth(height, tip))
+                            })))
+            })
             .unwrap_or(false)
     }
 
@@ -530,7 +542,7 @@ impl Store {
     /// stop that walk and would be silently re-admitted. This lets the caller
     /// refuse such a reorg, so an invalid-by-descent branch never becomes the
     /// candidate chain.
-    pub(super) fn reorg_branch_has_invalid(
+    pub(crate) fn reorg_branch_has_invalid(
         &self,
         blockhash: &BlockHash,
     ) -> Result<bool, StoreError> {
@@ -670,6 +682,7 @@ impl Store {
             if hash != *invalid_hash {
                 let mut metadata = self.get_block_metadata(&hash)?;
                 metadata.chain = ChainMembership::None;
+                self.track_demoted(&hash, batch);
                 self.update_block_metadata(&hash, &metadata, batch)?;
             }
         }
@@ -759,6 +772,7 @@ impl Store {
             self.delete_candidate_entry(*height, batch);
             let mut metadata = self.get_block_metadata(uncandidate)?;
             metadata.chain = ChainMembership::None;
+            self.track_demoted(uncandidate, batch);
             self.update_block_metadata(uncandidate, &metadata, batch)?;
         }
 
@@ -880,7 +894,12 @@ impl Store {
                 .get_block_metadata(child_hash)
                 .ok()
                 .filter(|_| excluded != Some(child_hash))
-                .filter(|m| matches!(m.status, Status::HeaderValid | Status::BlockValid))
+                .filter(|m| {
+                    matches!(
+                        m.status,
+                        Status::HeaderValid | Status::BlockValid | Status::AssumedValid
+                    )
+                })
                 .filter(|m| m.expected_height == Some(expected_height))
                 .and_then(|m| {
                     self.get_share_header(child_hash)
@@ -2322,6 +2341,14 @@ mod tests {
         assert_eq!(store.get_top_candidate_height().unwrap(), 2);
         assert_eq!(store.get_candidate_at_height(1).unwrap(), c1.block_hash());
         assert_eq!(store.get_candidate_at_height(2).unwrap(), c2b.block_hash());
+        assert_eq!(
+            store.get_top_candidate().unwrap().work,
+            store
+                .get_block_metadata(&c1.block_hash())
+                .unwrap()
+                .chain_work
+                + c2b.header.get_work()
+        );
         assert!(store.get_candidate_at_height(3).is_err());
         assert_eq!(
             store.get_block_metadata(&c2b.block_hash()).unwrap().chain,

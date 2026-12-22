@@ -64,6 +64,7 @@ pub struct HubIpcContext {
     pub bitcoindrpc_client: BitcoindRpcClient,
     /// Holds work back until the share chain is current.
     pub chain_sync: ChainSyncGate,
+    pub stalled: Arc<dyn Fn() -> bool + Send + Sync>,
     /// The median time past of a share chain parent, which the time of a
     /// share built on it must exceed.
     pub median_time_past: MedianTimePast,
@@ -383,8 +384,16 @@ where
                 }
                 send_work(out_tx, &ctx, &mut session, 0)?;
             }
-            _ = sync_check.tick(), if session.waiting_for_sync => {
-                send_work(out_tx, &ctx, &mut session, 0)?;
+            _ = sync_check.tick() => {
+                if (ctx.stalled)() {
+                    enqueue(out_tx, 0, Msg::Error {
+                        message: "unresolvable_heavier_fork".into(),
+                    })?;
+                    return Ok(());
+                }
+                if session.waiting_for_sync {
+                    send_work(out_tx, &ctx, &mut session, 0)?;
+                }
             }
             _ = tokio::time::sleep_until(session.held_until.unwrap_or_else(Instant::now)), if session.held_until.is_some() => {
                 send_work(out_tx, &ctx, &mut session, 0)?;
@@ -402,6 +411,9 @@ fn send_work(
     session: &mut HubSession,
     id: u64,
 ) -> Result<(), LinkError> {
+    if (ctx.stalled)() {
+        return Ok(());
+    }
     let Some(HubRoot {
         snapshot_seq,
         signature,
@@ -753,6 +765,7 @@ mod tests {
             let (emissions_tx, emissions_rx) = mpsc::channel(8);
             let tracker = Arc::new(JobTracker::new());
             let ctx = HubIpcContext {
+                stalled: Arc::new(|| false),
                 token: TOKEN.into(),
                 network: Network::Signet,
                 genesis: BlockHash::all_zeros(),
@@ -976,7 +989,7 @@ mod tests {
             ),
             (vec![payee("6a0101", 1)], "is not P2PKH"),
             (vec![payee("00zz", 1)], "is not hex"),
-            (too_many, "more than 256"),
+            (too_many, "more than"),
         ];
         for (payees, problem) in cases {
             let mut hub = TestHub::connect().await;

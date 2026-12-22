@@ -2,69 +2,187 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use bitcoin::{Script, ScriptBuf};
-use std::collections::{BTreeSet, HashMap};
+#[cfg(test)]
+use bitcoin::ScriptBuf;
+use bitcoin::{Address, Network, Script};
+use hashbrown::HashTable;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::sync::Arc;
 
-const INITIAL_SIZE: usize = 1000;
+pub(super) const PAGE: usize = 1024;
 
-/// We track the keys as indices of a `Vec<Option<ScriptBuf>>`, where each slot
-/// holds either an output script or `None` if the slot is free.
-///
-/// The window interns every share's fallback script and every script on its
-/// payee list (TDR 05), so `key_for` finds an existing script through a hash
-/// index rather than a scan of the slots. A new script takes the lowest free
-/// slot, or a new one when none is free.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Ord, PartialOrd)]
+pub(super) struct ScriptId(pub u32);
+
+impl From<usize> for ScriptId {
+    fn from(index: usize) -> Self {
+        Self(u32::try_from(index).expect("window cannot hold 2^32 scripts"))
+    }
+}
+
+impl From<ScriptId> for usize {
+    fn from(id: ScriptId) -> Self {
+        id.0 as usize
+    }
+}
+
+/// Inline standard scripts. Prefix comparisons decide address order without
+/// formatting on every fold. Ties always use the complete consensus string.
+#[derive(Clone)]
+pub(super) struct Slot {
+    bytes: [u8; 42],
+    len: u8,
+    rank: [u8; 10],
+    suffix: [u8; 8],
+}
+
+impl Slot {
+    pub fn script(&self) -> &Script {
+        Script::from_bytes(&self.bytes[..self.len as usize])
+    }
+
+    fn new(script: &Script, network: Network) -> Self {
+        let mut slot = Self {
+            bytes: [0; 42],
+            len: script.len() as u8,
+            rank: [0; 10],
+            suffix: [0; 8],
+        };
+        slot.bytes[..script.len()].copy_from_slice(script.as_bytes());
+        if let Ok(address) = Address::from_script(script, network) {
+            let encoded = address.to_string();
+            let bytes = encoded.as_bytes();
+            slot.rank.copy_from_slice(&bytes[..10]);
+            if script.is_witness_program() {
+                slot.suffix[..6].copy_from_slice(&bytes[bytes.len() - 6..]);
+            } else {
+                // Base58 addresses have at most 35 characters. The script
+                // occupies at most 25 bytes, leaving 17 unused in the slot.
+                slot.suffix.copy_from_slice(&bytes[10..18]);
+                slot.bytes[25..25 + bytes.len() - 18].copy_from_slice(&bytes[18..]);
+            }
+        }
+        slot
+    }
+
+    /// A witness program already stores the packed five-bit address data.
+    /// On a prefix tie compare its glyphs and the cached checksum. The HRP
+    /// and version are necessarily identical. No address allocation or
+    /// checksum computation is needed in the fold.
+    fn witness_tail(&self) -> impl Iterator<Item = u8> + '_ {
+        const GLYPHS: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let program = &self.script().as_bytes()[2..];
+        (0..(program.len() * 8).div_ceil(5))
+            .map(move |index| {
+                let bit = index * 5;
+                let word = (u16::from(program[bit / 8]) << 8)
+                    | u16::from(program.get(bit / 8 + 1).copied().unwrap_or(0));
+                GLYPHS[((word >> (11 - bit % 8)) & 31) as usize]
+            })
+            .chain(self.suffix[..6].iter().copied())
+    }
+
+    pub(super) fn later(&self, other: &Self) -> bool {
+        self.rank.cmp(&other.rank).then_with(|| {
+            if self.script().is_witness_program() {
+                self.witness_tail().cmp(other.witness_tail())
+            } else {
+                (self.suffix, &self.bytes[25..]).cmp(&(other.suffix, &other.bytes[25..]))
+            }
+        }) == Ordering::Greater
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Scripts(pub Vec<Arc<Vec<Slot>>>);
+
+impl Scripts {
+    pub fn slot(&self, id: ScriptId) -> &Slot {
+        let index = usize::from(id);
+        &self.0[index / PAGE][index % PAGE]
+    }
+}
+
+/// Store just the compact ID in the hash index. Snapshots share immutable
+/// pages with the writer, including across eviction and slot reuse.
 pub(super) struct ScriptKeys {
-    slots: Vec<Option<ScriptBuf>>,
-    keys: HashMap<ScriptBuf, usize>,
+    pub scripts: Scripts,
+    keys: HashTable<ScriptId>,
+    hasher: RandomState,
+    network: Network,
     free_slots: BTreeSet<usize>,
+    len: usize,
 }
 
 impl Default for ScriptKeys {
     fn default() -> Self {
-        Self {
-            slots: Vec::with_capacity(INITIAL_SIZE),
-            keys: HashMap::with_capacity(INITIAL_SIZE),
-            free_slots: BTreeSet::new(),
-        }
+        Self::new(Network::Regtest)
     }
 }
 
 impl ScriptKeys {
-    /// Returns the index for the script, inserting it if not present.
-    ///
-    /// Reuses the lowest free slot if available, otherwise appends.
-    pub(super) fn key_for(&mut self, script: &Script) -> usize {
-        if let Some(index) = self.keys.get(script) {
-            return *index;
+    pub(super) fn new(network: Network) -> Self {
+        Self {
+            scripts: Scripts::default(),
+            keys: HashTable::with_capacity(PAGE),
+            hasher: RandomState::new(),
+            network,
+            free_slots: BTreeSet::new(),
+            len: 0,
         }
-        let index = match self.free_slots.pop_first() {
-            Some(index) => index,
-            None => {
-                self.slots.push(None);
-                self.slots.len() - 1
+    }
+
+    pub(super) fn key_for(&mut self, script: &Script) -> usize {
+        let hash = self.hasher.hash_one(script);
+        if let Some(id) = self
+            .keys
+            .find(hash, |id| self.scripts.slot(*id).script() == script)
+        {
+            return (*id).into();
+        }
+        let slot = Slot::new(script, self.network);
+        let index = if let Some(index) = self.free_slots.pop_first() {
+            Arc::make_mut(&mut self.scripts.0[index / PAGE])[index % PAGE] = slot;
+            index
+        } else {
+            let index = self.len;
+            if index.is_multiple_of(PAGE) {
+                self.scripts.0.push(Arc::new(Vec::with_capacity(PAGE)));
             }
+            Arc::make_mut(&mut self.scripts.0[index / PAGE]).push(slot);
+            self.len += 1;
+            index
         };
-        self.slots[index] = Some(script.to_owned());
-        self.keys.insert(script.to_owned(), index);
+        self.keys.insert_unique(hash, index.into(), |id| {
+            self.hasher.hash_one(self.scripts.slot(*id).script())
+        });
         index
     }
 
-    /// Return the number of slots in the backing vector.
+    pub(super) fn occupied(&self) -> usize {
+        self.keys.len()
+    }
+
     pub(super) fn len(&self) -> usize {
-        self.slots.len()
+        self.len
     }
 
-    /// Get the script at the index
-    pub(super) fn value_for(&self, index: usize) -> Option<&ScriptBuf> {
-        self.slots.get(index)?.as_ref()
+    pub(super) fn value_for(&self, index: usize) -> Option<&Script> {
+        (index < self.len && !self.free_slots.contains(&index))
+            .then(|| self.scripts.slot(index.into()).script())
     }
 
-    /// Set None at index, freeing the slot. Freeing a free slot does nothing.
     pub(super) fn remove(&mut self, index: usize) {
-        if let Some(script) = self.slots[index].take() {
-            self.keys.remove(&script);
-            self.free_slots.insert(index);
+        if self.free_slots.insert(index) {
+            let hash = self
+                .hasher
+                .hash_one(self.scripts.slot(index.into()).script());
+            self.keys
+                .find_entry(hash, |id| usize::from(*id) == index)
+                .expect("indexed script")
+                .remove();
         }
     }
 }
@@ -76,6 +194,28 @@ mod tests {
 
     fn script_of(address: &str) -> ScriptBuf {
         parse_address_from_string(address).script_pubkey()
+    }
+
+    #[test]
+    fn address_rank_ties_include_checksum_and_different_program_lengths() {
+        let mut long = vec![0, 32];
+        long.extend([0; 32]);
+        let mut short = vec![0, 20];
+        short.extend([0; 20]);
+        let long = ScriptBuf::from_bytes(long);
+        let short = ScriptBuf::from_bytes(short);
+        let left = Slot::new(&long, Network::Regtest);
+        let right = Slot::new(&short, Network::Regtest);
+        assert_eq!(left.rank, right.rank);
+        assert_eq!(
+            left.later(&right),
+            Address::from_script(&long, Network::Regtest)
+                .unwrap()
+                .to_string()
+                > Address::from_script(&short, Network::Regtest)
+                    .unwrap()
+                    .to_string()
+        );
     }
 
     #[test]
@@ -106,7 +246,7 @@ mod tests {
 
         let key = script_keys.key_for(&script);
 
-        assert_eq!(script_keys.value_for(key), Some(&script));
+        assert_eq!(script_keys.value_for(key), Some(script.as_script()));
     }
 
     #[test]
@@ -158,7 +298,10 @@ mod tests {
 
         assert_eq!(key_b, key_a);
         assert_ne!(key_a_again, key_b);
-        assert_eq!(script_keys.value_for(key_a_again), Some(&script_a));
+        assert_eq!(
+            script_keys.value_for(key_a_again),
+            Some(script_a.as_script())
+        );
     }
 
     #[test]

@@ -1007,6 +1007,7 @@ mod tests {
         let unreachable_peer = "/ip4/127.0.0.1/tcp/65535".to_string(); // Fast fail
 
         let mut network_config = NetworkConfig {
+            rules: Default::default(),
             listen_address: "/ip4/127.0.0.1/tcp/0".to_string(),
             dial_peers: vec![],
             max_pending_incoming: 10,
@@ -1056,6 +1057,8 @@ mod tests {
                 auth_token: None,
                 auth_password: None,
                 cors_allowed: false,
+                trust_loopback_proxy: false,
+                trusted_proxies: Vec::new(),
             },
             hub_ipc: None,
         };
@@ -1127,6 +1130,7 @@ mod tests {
     fn build_test_config(listen_address: &str) -> Config {
         Config {
             network: NetworkConfig {
+                rules: Default::default(),
                 listen_address: listen_address.to_string(),
                 dial_peers: vec![],
                 max_pending_incoming: 10,
@@ -1170,6 +1174,8 @@ mod tests {
                 auth_token: None,
                 auth_password: None,
                 cors_allowed: false,
+                trust_loopback_proxy: false,
+                trusted_proxies: Vec::new(),
             },
             hub_ipc: None,
         }

@@ -525,9 +525,11 @@ impl Store {
     /// header-only blocks (received via header sync without a body), which
     /// would create shares that reference uncle data no node can serve.
     ///
-    /// Selected uncles must also be at least header-validated, which skips
-    /// `Invalid` and `Pending` blocks.
+    /// Only full-tier blocks qualify. Never mine on header-only bait.
     pub fn find_uncles(&self, base_hash: &BlockHash) -> Result<Vec<BlockHash>, StoreError> {
+        if MAX_UNCLES == 0 {
+            return Ok(Vec::new());
+        }
         let mut ancestors: Vec<BlockHash> = Vec::with_capacity(MAX_UNCLES_DEPTH as usize);
         let mut ancestry: HashSet<BlockHash> =
             HashSet::with_capacity(MAX_UNCLES_DEPTH as usize + 1);
@@ -572,9 +574,7 @@ impl Store {
             .filter_map(|(_, blockhash)| {
                 self.get_block_metadata(&blockhash)
                     .ok()
-                    .filter(|metadata| {
-                        matches!(metadata.status, Status::HeaderValid | Status::BlockValid)
-                    })
+                    .filter(|metadata| metadata.status == Status::BlockValid)
                     .map(|metadata| (blockhash, metadata.chain_work))
             })
             .collect();
@@ -2854,7 +2854,7 @@ mod tests {
             .build();
 
         // Store uncle with Valid metadata so find_uncles can read its metadata
-        store.store_with_valid_metadata(&uncle1);
+        store.store_fully_validated(&uncle1);
 
         // Confirm share1 using push_to_confirmed_chain
         store.push_to_confirmed_chain(&share1).unwrap();
@@ -2966,13 +2966,13 @@ mod tests {
 
         // Store uncles with Valid metadata before confirming their parent levels.
         // Uncle parents must have metadata for cumulative chain_work to be correct.
-        store.store_with_valid_metadata(&uncle0);
+        store.store_fully_validated(&uncle0);
         store.push_to_confirmed_chain(&share1).unwrap();
 
-        store.store_with_valid_metadata(&uncle1);
+        store.store_fully_validated(&uncle1);
         store.push_to_confirmed_chain(&share2).unwrap();
 
-        store.store_with_valid_metadata(&uncle2);
+        store.store_fully_validated(&uncle2);
         store.push_to_confirmed_chain(&share3).unwrap();
 
         // find_uncles should find uncle0, uncle1, uncle2
@@ -3041,10 +3041,10 @@ mod tests {
 
         // Confirm main chain up to each uncle's parent before storing uncles
         store.push_to_confirmed_chain(&share1).unwrap();
-        store.store_with_valid_metadata(&uncle_deep);
+        store.store_fully_validated(&uncle_deep);
         store.push_to_confirmed_chain(&share2).unwrap();
         store.push_to_confirmed_chain(&share3).unwrap();
-        store.store_with_valid_metadata(&uncle_within);
+        store.store_fully_validated(&uncle_within);
         store.push_to_confirmed_chain(&share4).unwrap();
         store.push_to_confirmed_chain(&share5).unwrap();
 
@@ -3058,13 +3058,10 @@ mod tests {
         assert!(!uncles.contains(&uncle_deep.block_hash()));
     }
 
-    /// A block this node marked `Invalid` is never selected as an uncle: it
-    /// would pay PPLNS weight to a block we judged to break the rules. This is
-    /// selection only -- `validate_uncles` still accepts a peer's nephew that
-    /// references such a block, because uncle acceptance must not depend on
-    /// per-node validation progress.
+    /// Body presence and an assumed verdict are insufficient for selection.
+    /// Only a proven full verdict qualifies an uncle.
     #[test]
-    fn test_find_uncles_excludes_invalid_and_keeps_header_valid() {
+    fn test_find_uncles_excludes_invalid_and_header_valid() {
         let temp_dir = tempdir().unwrap();
         let store = Store::new(temp_dir.path().to_str().unwrap().to_string(), false).unwrap();
 
@@ -3079,8 +3076,24 @@ mod tests {
             .build();
         store.push_to_confirmed_chain(&base).unwrap();
 
-        // Three siblings of base, off the confirmed chain: one left at
-        // HeaderValid, one marked BlockValid, one marked Invalid.
+        let assumed = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(103)
+            .build();
+        store.store_with_valid_metadata(&assumed);
+        let mut batch = Store::get_write_batch();
+        store
+            .record_validation(&assumed.block_hash(), false, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert_eq!(
+            store
+                .get_block_metadata(&assumed.block_hash())
+                .unwrap()
+                .status,
+            Status::AssumedValid
+        );
+
         let header_valid = TestShareBlockBuilder::new()
             .prev_share_blockhash(genesis.block_hash().to_string())
             .nonce(100)
@@ -3091,13 +3104,13 @@ mod tests {
             .prev_share_blockhash(genesis.block_hash().to_string())
             .nonce(101)
             .build();
-        store.store_with_valid_metadata(&block_valid);
+        store.store_fully_validated(&block_valid);
 
         let invalid = TestShareBlockBuilder::new()
             .prev_share_blockhash(genesis.block_hash().to_string())
             .nonce(102)
             .build();
-        store.store_with_valid_metadata(&invalid);
+        store.store_fully_validated(&invalid);
 
         let mut batch = Store::get_write_batch();
         store
@@ -3110,6 +3123,7 @@ mod tests {
 
         let uncles = store.find_uncles(&base.block_hash()).unwrap();
 
+        assert!(!uncles.contains(&assumed.block_hash()));
         assert!(
             !uncles.contains(&invalid.block_hash()),
             "an Invalid block must not be paid uncle weight"
@@ -3119,8 +3133,8 @@ mod tests {
             "a validated sibling is still an uncle"
         );
         assert!(
-            uncles.contains(&header_valid.block_hash()),
-            "an uncle needs a body, not chain-context validation"
+            !uncles.contains(&header_valid.block_hash()),
+            "a stored body alone must not qualify"
         );
     }
 
@@ -3407,26 +3421,26 @@ mod tests {
             .prev_share_blockhash(b.block_hash().to_string())
             .nonce(100)
             .build();
-        store.store_with_valid_metadata(&sibling);
+        store.store_fully_validated(&sibling);
 
         let b_fork = TestShareBlockBuilder::new()
             .prev_share_blockhash(a.block_hash().to_string())
             .nonce(101)
             .build();
-        store.store_with_valid_metadata(&b_fork);
+        store.store_fully_validated(&b_fork);
 
         let p = TestShareBlockBuilder::new()
             .prev_share_blockhash(b_fork.block_hash().to_string())
             .nonce(102)
             .build();
-        store.store_with_valid_metadata(&p);
+        store.store_fully_validated(&p);
 
         let nephew = TestShareBlockBuilder::new()
             .prev_share_blockhash(p.block_hash().to_string())
             .uncles(vec![b.block_hash()])
             .nonce(103)
             .build();
-        store.store_with_valid_metadata(&nephew);
+        store.store_fully_validated(&nephew);
 
         // Mirror what organise_header writes for a declared uncle.
         let mut batch = Store::get_write_batch();
@@ -3496,8 +3510,8 @@ mod tests {
 
         // Confirm share1 first so uncle1 and uncle2 can find their parents
         store.push_to_confirmed_chain(&share1).unwrap();
-        store.store_with_valid_metadata(&uncle1);
-        store.store_with_valid_metadata(&uncle2);
+        store.store_fully_validated(&uncle1);
+        store.store_fully_validated(&uncle2);
 
         // Confirm share2
         store.push_to_confirmed_chain(&share2).unwrap();
@@ -3550,8 +3564,8 @@ mod tests {
             .build();
 
         store.push_to_confirmed_chain(&share1).unwrap();
-        store.store_with_valid_metadata(&uncle1);
-        store.store_with_valid_metadata(&losing_nephew);
+        store.store_fully_validated(&uncle1);
+        store.store_fully_validated(&losing_nephew);
         store.push_to_confirmed_chain(&share2).unwrap();
 
         // organise_header records every listed uncle in the uncles index,
@@ -3652,15 +3666,15 @@ mod tests {
             .build();
 
         // Store uncle shares with Valid metadata so find_uncles can read their metadata
-        store.store_with_valid_metadata(&uncle_a);
-        store.store_with_valid_metadata(&uncle_b);
-        store.store_with_valid_metadata(&uncle_c);
+        store.store_fully_validated(&uncle_a);
+        store.store_fully_validated(&uncle_b);
+        store.store_fully_validated(&uncle_c);
 
         // Confirm share1 first, so uncle_d's parent has metadata
         store.push_to_confirmed_chain(&share1).unwrap();
 
         // Now store uncle_d (its parent share1 now has metadata)
-        store.store_with_valid_metadata(&uncle_d);
+        store.store_fully_validated(&uncle_d);
 
         // Confirm share2
         store.push_to_confirmed_chain(&share2).unwrap();
@@ -3713,9 +3727,9 @@ mod tests {
             .nonce(102)
             .build();
 
-        store.store_with_valid_metadata(&uncle_a);
-        store.store_with_valid_metadata(&uncle_b);
-        store.store_with_valid_metadata(&uncle_c);
+        store.store_fully_validated(&uncle_a);
+        store.store_fully_validated(&uncle_b);
+        store.store_fully_validated(&uncle_c);
         store.push_to_confirmed_chain(&share1).unwrap();
 
         let uncles = store.find_uncles(&share1.block_hash()).unwrap();
@@ -3769,10 +3783,10 @@ mod tests {
             .nonce(103)
             .build();
 
-        store.store_with_valid_metadata(&uncle_a);
-        store.store_with_valid_metadata(&uncle_b);
-        store.store_with_valid_metadata(&uncle_c);
-        store.store_with_valid_metadata(&uncle_d);
+        store.store_fully_validated(&uncle_a);
+        store.store_fully_validated(&uncle_b);
+        store.store_fully_validated(&uncle_c);
+        store.store_fully_validated(&uncle_d);
         store.push_to_confirmed_chain(&share1).unwrap();
 
         let uncles = store.find_uncles(&share1.block_hash()).unwrap();
@@ -3849,19 +3863,19 @@ mod tests {
 
         // Store uncle shares with Valid metadata so find_uncles can discover them.
         // Uncle parents must be confirmed first so metadata chain_work is correct.
-        store.store_with_valid_metadata(&uncle1);
+        store.store_fully_validated(&uncle1);
         store.push_to_confirmed_chain(&share1).unwrap();
 
-        store.store_with_valid_metadata(&uncle2);
+        store.store_fully_validated(&uncle2);
         store.push_to_confirmed_chain(&share2).unwrap();
 
-        store.store_with_valid_metadata(&uncle3);
+        store.store_fully_validated(&uncle3);
         store.push_to_confirmed_chain(&share3).unwrap();
 
-        store.store_with_valid_metadata(&uncle4);
+        store.store_fully_validated(&uncle4);
         store.push_to_confirmed_chain(&share4).unwrap();
 
-        store.store_with_valid_metadata(&uncle5);
+        store.store_fully_validated(&uncle5);
         store.push_to_confirmed_chain(&share5).unwrap();
 
         store.push_to_confirmed_chain(&share6).unwrap();
@@ -3922,7 +3936,7 @@ mod tests {
             .build();
 
         store.push_to_confirmed_chain(&c1).unwrap();
-        store.store_with_valid_metadata(&deep_uncle);
+        store.store_fully_validated(&deep_uncle);
         store.push_to_confirmed_chain(&c2).unwrap();
         store.push_to_confirmed_chain(&c3).unwrap();
 
@@ -3941,9 +3955,9 @@ mod tests {
             .prev_share_blockhash(f4.block_hash().to_string())
             .nonce(5)
             .build();
-        store.store_with_valid_metadata(&f4);
-        store.store_with_valid_metadata(&near_uncle);
-        store.store_with_valid_metadata(&f5);
+        store.store_fully_validated(&f4);
+        store.store_fully_validated(&near_uncle);
+        store.store_fully_validated(&f5);
 
         // Anchored on the leading base f5 (the nephew would be at height 6).
         let uncles = store.find_uncles(&f5.block_hash()).unwrap();
@@ -4013,15 +4027,15 @@ mod tests {
             .build();
 
         // Store uncle shares at height 1 with Valid metadata (parent share0 has metadata from genesis)
-        store.store_with_valid_metadata(&uncle_mid_a);
-        store.store_with_valid_metadata(&uncle_mid_b);
+        store.store_fully_validated(&uncle_mid_a);
+        store.store_fully_validated(&uncle_mid_b);
 
         // Confirm share1 so uncles at height 2 can compute their metadata
         store.push_to_confirmed_chain(&share1).unwrap();
 
         // Store uncle shares at height 2 with Valid metadata
-        store.store_with_valid_metadata(&uncle_high);
-        store.store_with_valid_metadata(&uncle_low);
+        store.store_fully_validated(&uncle_high);
+        store.store_fully_validated(&uncle_low);
 
         // Confirm share2
         store.push_to_confirmed_chain(&share2).unwrap();
@@ -4066,7 +4080,7 @@ mod tests {
             .prev_share_blockhash(share1.block_hash().to_string())
             .nonce(99)
             .build();
-        store.store_with_valid_metadata(&fork_uncle);
+        store.store_fully_validated(&fork_uncle);
 
         let share2 = TestShareBlockBuilder::new()
             .prev_share_blockhash(share1.block_hash().to_string())

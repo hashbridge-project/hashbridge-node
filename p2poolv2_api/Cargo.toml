@@ -17,6 +17,7 @@ publish.workspace = true
 p2poolv2_lib = { workspace = true }
 bitcoin = { workspace = true }
 axum = "0.8"
+hashlink = "0.10"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -30,6 +31,8 @@ subtle = "2"
 tower-http = { version = "0.7", features = ["cors"] }
 
 [dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 p2poolv2_lib = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 test-log = { workspace = true }

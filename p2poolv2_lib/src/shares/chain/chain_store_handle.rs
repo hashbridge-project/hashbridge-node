@@ -18,6 +18,10 @@ use crate::store::prune_blocks::{PruneStats, get_range_to_prune};
 use crate::store::writer::{StoreError, StoreHandle};
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -45,6 +49,15 @@ fn is_tip_current(tip_time: u32, now_secs: u64) -> bool {
     now_secs.saturating_sub(tip_time as u64) <= MAX_TIP_AGE_SECS
 }
 
+/// Most recent uncached payout. Values use scaled integer difficulty.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PayoutMetrics {
+    pub folded_scripts: usize,
+    pub folded_weight: u128,
+    pub dropped_scripts: usize,
+    pub dropped_weight: u128,
+}
+
 /// Handle for chain-level store operations.
 ///
 /// Wraps `StoreHandle` to provide chain-level logic like height
@@ -54,6 +67,8 @@ fn is_tip_current(tip_time: u32, now_secs: u64) -> bool {
 /// while writes are serialized through the store writer.
 #[derive(Clone)]
 pub struct ChainStoreHandle {
+    heavier_fork: Arc<AtomicBool>,
+    payout_metrics: Arc<Mutex<PayoutMetrics>>,
     store_handle: StoreHandle,
     network: bitcoin::Network,
 }
@@ -63,8 +78,58 @@ impl ChainStoreHandle {
     pub fn new(store_handle: StoreHandle, network: bitcoin::Network) -> Self {
         Self {
             store_handle,
+            heavier_fork: Arc::default(),
+            payout_metrics: Arc::default(),
             network,
         }
+    }
+
+    /// Read a coherent copy without taking the window or cache locks.
+    pub fn payout_metrics(&self) -> PayoutMetrics {
+        *self.payout_metrics.lock().expect("metrics poisoned")
+    }
+
+    /// Independent leaf lock, released before inserting into the cache.
+    pub fn record_payout_metrics(&self, metrics: PayoutMetrics) {
+        *self.payout_metrics.lock().expect("metrics poisoned") = metrics;
+    }
+
+    /// Sticky until restart. Shared by validation, HTTP health and Hub IPC.
+    pub fn unresolvable_heavier_fork(&self) -> bool {
+        self.heavier_fork.load(Ordering::Acquire)
+    }
+
+    pub fn flag_heavier_fork(&self) {
+        self.heavier_fork.store(true, Ordering::Release);
+    }
+
+    /// Never treat missing metadata or an invalidated branch as a work lead.
+    pub fn stalled_work_leads(&self, hash: &BlockHash) -> bool {
+        let Ok(branch) = self.get_block_metadata(hash) else {
+            return false;
+        };
+        if branch.status != Status::HeaderValid {
+            return false;
+        }
+        // An early block on the winning branch can itself have less
+        // work than the confirmed tip. Its blocked descendants still count.
+        let work = if branch.chain == ChainMembership::Candidate {
+            let Ok(tip) = self.store_handle.store().get_top_candidate() else {
+                return false;
+            };
+            tip.work
+        } else {
+            if !matches!(
+                self.store_handle.store().reorg_branch_has_invalid(hash),
+                Ok(false)
+            ) {
+                return false;
+            }
+            branch.chain_work
+        };
+        self.get_chain_tip()
+            .and_then(|tip| self.get_block_metadata(&tip))
+            .is_ok_and(|confirmed| work > confirmed.chain_work)
     }
 
     /// Initialise the chain from an existing store or set up genesis.
@@ -748,6 +813,16 @@ impl ChainStoreHandle {
     ///
     /// Used by the block receiver so a crash cannot leave the share
     /// persisted but unorganised on the candidate chain.
+    pub fn deep_fork(&self, hash: &BlockHash, parent: &BlockHash) -> Result<bool, StoreError> {
+        self.store_handle.store().deep_fork(hash, parent)
+    }
+    pub async fn admit_gossip(
+        &self,
+        share: ShareBlock,
+        peer: libp2p::PeerId,
+    ) -> Result<bool, StoreError> {
+        self.store_handle.admit_gossip(share, peer).await
+    }
     pub async fn add_share_block_and_organise_header(
         &self,
         share: ShareBlock,
@@ -783,7 +858,12 @@ impl ChainStoreHandle {
         self.store_handle.mark_invalid(blockhash).await
     }
 
-    /// Mark a block BlockValid after it passes chain-context validation.
+    /// Record the below-zone verdict without claiming full validation.
+    pub async fn mark_assumed_valid(&self, blockhash: BlockHash) -> Result<(), StoreError> {
+        self.store_handle.record_validation(blockhash, false).await
+    }
+
+    /// Persist a successful full validation, including payout and MTP.
     pub async fn mark_block_valid(&self, blockhash: BlockHash) -> Result<(), StoreError> {
         self.store_handle.mark_block_valid(blockhash).await
     }
@@ -929,6 +1009,8 @@ impl ChainStoreHandle {
 #[cfg(test)]
 mockall::mock! {
     pub ChainStoreHandle {
+        pub fn flag_heavier_fork(&self);
+        pub fn stalled_work_leads(&self, hash: &BlockHash) -> bool;
         pub fn is_candidate(&self, blockhash: &BlockHash) -> bool;
         pub fn get_block_metadata(&self, hash: &BlockHash) -> Result<BlockMetadata, StoreError>;
         pub fn get_block_metadata_batch(&self, blockhashes: &[BlockHash]) -> Result<Vec<(BlockHash, BlockMetadata)>, StoreError>;
@@ -978,6 +1060,7 @@ mockall::mock! {
         pub async fn organise_block(&self) -> Result<Option<u32>, StoreError>;
         pub async fn mark_invalid(&self, blockhash: BlockHash) -> Result<(), StoreError>;
         pub async fn mark_block_valid(&self, blockhash: BlockHash) -> Result<(), StoreError>;
+        pub async fn mark_assumed_valid(&self,blockhash:BlockHash)->Result<(),StoreError>;
         pub fn find_prune_start(&self, target: u32) -> Result<u32, StoreError>;
         pub async fn prune_block_bodies(&self, from: u32, target: u32) -> Result<PruneStats, StoreError>;
         pub async fn prune_block_bodies_if_due(&self, next_prune_start: &mut Option<u32>) -> Result<(), StoreError>;
@@ -985,6 +1068,8 @@ mockall::mock! {
         pub fn get_template_merkle_branches(&self, blockhash: &BlockHash) -> Result<Vec<TxMerkleNode>, StoreError>;
         pub async fn promote_block(&self, header: ShareHeader) -> Result<Option<u32>, StoreError>;
         pub async fn add_share_block(&self, share: ShareBlock) -> Result<(), StoreError>;
+        pub fn deep_fork(&self,hash:&BlockHash,parent:&BlockHash)->Result<bool,StoreError>;
+        pub async fn admit_gossip(&self,share:ShareBlock,peer:libp2p::PeerId)->Result<bool,StoreError>;
         pub async fn add_share_block_and_organise_header(&self, share: ShareBlock) -> Result<Option<u32>, StoreError>;
     }
 
@@ -1247,7 +1332,7 @@ mod tests {
             .nonce(0xe9695793)
             .work(1)
             .build();
-        store.store_with_valid_metadata(&sibling);
+        store.store_fully_validated(&sibling);
 
         // With no BlockValid block, the mining base is the confirmed tip. The
         // sibling is returned as an uncle, and the mining base is never listed
@@ -1297,7 +1382,7 @@ mod tests {
             .nonce(0xe9695794)
             .work(1)
             .build();
-        store.store_with_valid_metadata(&sibling);
+        store.store_fully_validated(&sibling);
 
         let (base, uncles) = chain_handle.get_mining_base_and_uncles().unwrap();
         // The mining base is the validated block above the confirmed tip; it

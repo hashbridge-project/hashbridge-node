@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::shares::validation::is_within_payout_depth;
+use crate::store::block_tx_metadata::Status;
 use crate::store::{
     ColumnFamily, Store,
-    block_tx_metadata::{BlockMetadata, ChainMembership, Status},
+    block_tx_metadata::{BlockMetadata, ChainMembership},
     writer::StoreError,
 };
 use bitcoin::{
@@ -113,7 +115,10 @@ impl Store {
             if block_height < prune_height {
                 continue;
             }
-            if metadata.status != Status::BlockValid {
+            if !metadata.status.accepted()
+                || (metadata.status == Status::AssumedValid
+                    && is_within_payout_depth(block_height, self.get_top_candidate_height()?))
+            {
                 debug!("Reorg block {blockhash} in prune depth is not BlockValid");
                 return Ok(false);
             }
@@ -261,6 +266,7 @@ impl Store {
             self.delete_confirmed_entry(*height, batch);
             let mut metadata = self.get_block_metadata(unconfirm)?;
             metadata.chain = ChainMembership::None;
+            self.track_demoted(unconfirm, batch);
             self.update_block_metadata(unconfirm, &metadata, batch)?;
         }
         Ok(())

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod presync;
+
+use self::presync::{DeepSync, ForkLead, Recent, Replay};
 use crate::node::messages::ShareHeaderBatch;
 use crate::node::p2p_message_handlers::MAX_HEADERS_IN_RESPONSE;
 use crate::node::p2p_message_handlers::senders::send_getheaders;
@@ -20,9 +23,10 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::{
     MAX_POOL_TARGET, MIN_CUMULATIVE_CHAIN_WORK_MULTIPLIER, ShareHeader,
 };
-use crate::shares::validation::ShareValidator;
+use crate::shares::validation::{MAX_UNCLES, MTP_WINDOW, ShareValidator};
 use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
 use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
+use crate::store::dag_store::MAX_UNCLES_DEPTH;
 use crate::store::writer::StoreError;
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, Target, Work};
@@ -179,6 +183,8 @@ pub(crate) enum RetryDecision {
 /// livelock loops without wedging multi-page side-fork catch-up.
 #[derive(Debug, Default)]
 pub struct HeaderSyncRetryTracker {
+    deep: HashMap<libp2p::PeerId, DeepSync>,
+    leads: HashMap<libp2p::PeerId, ForkLead>,
     peers: HashMap<libp2p::PeerId, PeerHeaderSyncState>,
     frontiers: PeerSyncFrontiers,
 }
@@ -192,6 +198,8 @@ impl HeaderSyncRetryTracker {
     /// Create a retry tracker backed by a shared `PeerSyncFrontiers` handle.
     pub fn with_frontiers(frontiers: PeerSyncFrontiers) -> Self {
         Self {
+            deep: HashMap::with_capacity(8),
+            leads: HashMap::with_capacity(4),
             peers: HashMap::with_capacity(16),
             frontiers,
         }
@@ -202,8 +210,8 @@ impl HeaderSyncRetryTracker {
         self.frontiers.clone()
     }
 
-    /// Clear retry, stall, and frontier state for a peer after forward progress
-    /// or completion of a sync pass.
+    /// Clear ordinary pagination state after progress. A separate deferred
+    /// fork survives an unrelated successful reply from this peer.
     pub fn record_progress(&mut self, peer_id: &libp2p::PeerId) {
         self.peers.remove(peer_id);
         self.frontiers.remove(peer_id);
@@ -219,8 +227,30 @@ impl HeaderSyncRetryTracker {
         }
     }
 
+    /// Expire idle presync sessions so churn cannot permanently fill all slots.
+    pub(crate) fn expire_presync(&mut self, now: Instant) {
+        self.deep
+            .retain(|_, sync| now.duration_since(sync.updated) < Duration::from_secs(600));
+    }
+
+    /// Sample verified work even if the peer stops sending pages during replay.
+    pub(crate) fn check_leads(&mut self, store: &ChainStoreHandle, now: Instant) {
+        self.leads.retain(|_, lead| {
+            if !lead.still_leads(store) {
+                return false;
+            }
+            if now.duration_since(lead.since) >= Duration::from_secs(30) {
+                store.flag_heavier_fork();
+                return false;
+            }
+            true
+        });
+    }
+
     /// Remove state for a disconnected peer.
     pub fn remove_peer(&mut self, peer_id: &libp2p::PeerId) {
+        self.deep.remove(peer_id);
+        self.leads.remove(peer_id);
         self.peers.remove(peer_id);
         self.frontiers.remove(peer_id);
     }
@@ -636,6 +666,17 @@ async fn handle_share_headers_inner<C: Send + Sync>(
     retry_tracker: &mut HeaderSyncRetryTracker,
     max_headers_in_response: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let page_size = header_batch.headers().len();
+    // The locator protocol repeats up to three heights. Only a connected
+    // response may advance or replace the retained state for this peer.
+    let previous = retry_tracker.deep.get(&peer_id);
+    let replay = previous.and_then(|sync| sync.replay_page(&header_batch));
+    let continuing = previous.filter(|sync| sync.continues(&header_batch));
+    let header_batch = match (&replay, continuing) {
+        (Some(page), _) => page.filter(&header_batch)?,
+        (None, Some(sync)) => sync.fresh(&header_batch),
+        _ => header_batch,
+    };
     let share_headers = header_batch.headers();
     debug!("Received {} ShareHeaders", share_headers.len());
     if !share_headers.is_empty() {
@@ -657,9 +698,12 @@ async fn handle_share_headers_inner<C: Send + Sync>(
     }
 
     // Phase 1: Validate the header chain in memory
-    if let Err(sync_error) =
+    let validation = if let Some(sync) = continuing {
+        sync.validate_next(&header_batch, &chain_store_handle, share_validator)
+    } else {
         validate_header_chain(&header_batch, &chain_store_handle, share_validator)
-    {
+    };
+    if let Err(sync_error) = validation {
         if sync_error.is_retryable() {
             // The depth is subtracted from build_locator's start height, which
             // is the candidate tip, so it must be measured against the same
@@ -728,6 +772,72 @@ async fn handle_share_headers_inner<C: Send + Sync>(
         return Err(sync_error.into());
     }
 
+    if replay.is_none() {
+        let mut deep = continuing.is_some();
+        if !deep {
+            for header in share_headers {
+                if chain_store_handle
+                    .deep_fork(&header.block_hash(), &header.prev_share_blockhash)?
+                {
+                    deep = true;
+                    break;
+                }
+            }
+        }
+        if deep {
+            if previous.is_none() && retry_tracker.deep.len() >= MAX_TRACKED_RETRY_PEERS {
+                return Err("too many presync peers".into());
+            }
+            let mut sync = DeepSync::advance(
+                continuing,
+                share_headers,
+                &chain_store_handle,
+                max_headers_in_response,
+            )?;
+            if continuing.is_none()
+                && let Some(existing) = previous
+            {
+                // A refresh can restart at the fork, long before our tail.
+                if existing.fork != sync.fork || existing.replaying() || sync.work <= existing.work
+                {
+                    if existing.fork == sync.fork && page_size >= max_headers_in_response {
+                        existing.request(peer_id, &swarm_tx).await?;
+                    }
+                    return Ok(());
+                }
+            }
+            let tip = chain_store_handle.get_candidate_tip_header()?.block_hash();
+            if sync.work > chain_store_handle.get_block_metadata(&tip)?.chain_work {
+                sync.begin_replay();
+                if let Some(lead) = sync.lead(&chain_store_handle)?
+                    && (retry_tracker.leads.contains_key(&peer_id)
+                        || retry_tracker.leads.len() < MAX_TRACKED_RETRY_PEERS)
+                {
+                    retry_tracker
+                        .leads
+                        .entry(peer_id)
+                        .and_modify(|old| {
+                            if old.fork == lead.fork && old.first == lead.first {
+                                old.work = lead.work;
+                                old.winner = lead.winner;
+                            } else {
+                                *old = lead.clone();
+                            }
+                        })
+                        .or_insert(lead);
+                }
+            }
+            let request = sync.replaying() || page_size >= max_headers_in_response;
+            retry_tracker.deep.insert(peer_id, sync);
+            if request {
+                retry_tracker.deep[&peer_id]
+                    .request(peer_id, &swarm_tx)
+                    .await?;
+            }
+            return Ok(());
+        }
+    }
+
     // Phase 2: Store each header's coinbase merkle branch, so headers held
     // without their bodies can be served on with the branch their proof needs,
     // then organise the validated headers into the candidate chain.
@@ -757,11 +867,23 @@ async fn handle_share_headers_inner<C: Send + Sync>(
         }
     }
 
+    if let Some(Replay { end, .. }) = replay {
+        let sync = retry_tracker
+            .deep
+            .get_mut(&peer_id)
+            .expect("replay has a presync");
+        if sync.accept(end) {
+            sync.request(peer_id, &swarm_tx).await?;
+            return Ok(());
+        }
+        retry_tracker.deep.remove(&peer_id);
+    }
     let first_blockhash = share_headers[0].block_hash();
 
     trigger_or_request(
         peer_id,
         share_headers,
+        page_size,
         &first_blockhash,
         candidate_tip_advanced,
         last_header_already_known,
@@ -774,14 +896,7 @@ async fn handle_share_headers_inner<C: Send + Sync>(
     .await
 }
 
-/// Validate the received header batch as a connected DAG.
-///
-/// The batch contains a mix of main chain and uncle headers. Validation
-/// checks that the batch forms a connected DAG (every header's parent is
-/// either earlier in the batch or in the store), that every header is bound
-/// to its proof of work by its coinbase proof and meets ASERT difficulty,
-/// that every declared uncle is earlier in the batch or in the store, and
-/// that cumulative work exceeds the minimum threshold.
+/// Validate the first page against store anchors.
 fn validate_header_chain(
     header_batch: &ShareHeaderBatch,
     chain_store_handle: &ChainStoreHandle,
@@ -813,6 +928,7 @@ fn validate_header_chain(
         &anchor_hashes,
         chain_store_handle,
         lowest_anchor_height,
+        None,
     )?;
     validate_cumulative_work(best_anchor_work, cumulative_chain_work)?;
 
@@ -861,6 +977,7 @@ fn validate_dag_connectivity_and_difficulty(
     anchor_hashes: &HashSet<BlockHash>,
     chain_store_handle: &ChainStoreHandle,
     lowest_anchor_height: u32,
+    recent: Option<&Recent>,
 ) -> Result<Work, HeaderSyncError> {
     let share_headers = header_batch.headers();
     let mut known_hashes: HashSet<BlockHash> =
@@ -871,6 +988,14 @@ fn validate_dag_connectivity_and_difficulty(
     let mut time_height_cache: HashMap<BlockHash, (u32, u32)> =
         HashMap::with_capacity(share_headers.len() + 1);
     let mut blocks_per_height: HashMap<u32, usize> = HashMap::with_capacity(64);
+
+    if let Some(recent) = recent {
+        for (hash, entry) in recent {
+            known_hashes.insert(*hash);
+            time_height_cache.insert(*hash, (entry.header.time, entry.height));
+            check_dense_height(&mut blocks_per_height, entry.height)?;
+        }
+    }
 
     for (position, header) in share_headers.iter().enumerate() {
         share_validator.validate_header_minimum_difficulty(header)?;
@@ -1035,6 +1160,7 @@ fn validate_cumulative_work(
 async fn trigger_or_request<C: Send + Sync>(
     peer_id: libp2p::PeerId,
     share_headers: &[ShareHeader],
+    page_size: usize,
     first_blockhash: &BlockHash,
     candidate_tip_advanced: bool,
     last_header_already_known: bool,
@@ -1056,7 +1182,7 @@ async fn trigger_or_request<C: Send + Sync>(
             })
     };
 
-    if share_headers.len() < max_headers_in_response {
+    if page_size < max_headers_in_response {
         if candidate_tip_advanced {
             retry_tracker.record_progress(&peer_id);
         } else {
@@ -1124,7 +1250,7 @@ async fn trigger_or_request<C: Send + Sync>(
 
     request_next_headers(
         peer_id,
-        share_headers.len(),
+        page_size,
         side_fork_frontier,
         chain_store_handle,
         swarm_tx,
@@ -1256,8 +1382,203 @@ mod tests {
     use crate::shares::chain::chain_store_handle::ChainStoreHandle;
     use crate::shares::validation::{MockDefaultShareValidator, ValidationError};
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
-    use crate::test_utils::{TestShareBlockBuilder, share_header_batch_with_empty_branches};
+    use crate::test_utils::{
+        TestShareBlockBuilder, linked_test_headers, share_header_batch_with_empty_branches,
+    };
     use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn presync_crosses_a_day_of_equal_work_and_replays_only_the_verified_path() {
+        let genesis = TestShareBlockBuilder::new().time(100).build().header;
+        let parent = genesis.block_hash();
+        let headers = linked_test_headers(&genesis, 9_001);
+        let winner = headers[9000].block_hash();
+        let mut store = ChainStoreHandle::default();
+        let initial = genesis.get_work();
+        store
+            .expect_get_block_metadata_batch()
+            .returning(|_| Ok(Vec::new()));
+        store
+            .expect_get_block_metadata()
+            .withf(move |hash| *hash == parent)
+            .returning(move |_| {
+                Ok(BlockMetadata {
+                    chain: ChainMembership::Confirmed,
+                    status: Status::BlockValid,
+                    expected_height: Some(0),
+                    chain_work: initial,
+                })
+            });
+        store
+            .expect_get_share_header()
+            .withf(move |hash| *hash == parent)
+            .returning(move |_| Ok(genesis.clone()));
+        let sync = DeepSync::advance(None, &headers[..900], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[897..1800], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[1797..2700], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[2697..3600], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[3597..4500], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[4497..5400], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[5397..6300], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[6297..7200], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[7197..8100], &store, 900).unwrap();
+        let sync = DeepSync::advance(Some(&sync), &headers[8097..9000], &store, 900).unwrap();
+        let tied_work = sync.work;
+        let refresh = share_header_batch_with_empty_branches(vec![
+            headers[8999].clone(),
+            headers[9000].clone(),
+            headers[9000].clone(),
+        ]);
+        assert!(sync.continues(&refresh));
+        let fresh = sync.fresh(&refresh);
+        assert_eq!(fresh.len(), 1);
+        let mut sync = DeepSync::advance(Some(&sync), fresh.headers(), &store, 900).unwrap();
+        assert_eq!(sync.work, tied_work + initial);
+        assert_eq!(sync.frontier, winner);
+        assert_eq!(sync.fork, parent);
+        sync.begin_replay();
+        let (sender, mut receiver) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(1);
+        let peer = libp2p::PeerId::random();
+        sync.request(peer, &sender).await.unwrap();
+        assert!(matches!(receiver.recv().await,
+            Some(SwarmSend::Request(source, Message::GetShareHeaders(locator, stop)))
+                if source == peer && locator == vec![parent] && stop == winner));
+        let page = share_header_batch_with_empty_branches(headers[..900].to_vec());
+        let replay = sync.replay_page(&page).unwrap();
+        let linked = replay.filter(&page).unwrap();
+        assert_eq!(linked.headers().last().unwrap().block_hash(), replay.end);
+        assert!(sync.accept(replay.end));
+        assert!(sync.replay_page(&page).is_none());
+    }
+
+    #[test]
+    fn verified_deep_work_lead_must_survive_thirty_seconds() {
+        let genesis = TestShareBlockBuilder::new().time(100).build().header;
+        let parent = genesis.block_hash();
+        let headers = linked_test_headers(&genesis, 2);
+        let candidate = TestShareBlockBuilder::new()
+            .time(101)
+            .nonce(37)
+            .build()
+            .header;
+        let candidate_hash = candidate.block_hash();
+        let winner = headers[1].block_hash();
+        let initial = genesis.get_work();
+        let mut store = ChainStoreHandle::default();
+        store
+            .expect_get_block_metadata_batch()
+            .returning(|_| Ok(Vec::new()));
+        store.expect_get_block_metadata().returning(move |hash| {
+            if *hash == winner {
+                return Err(StoreError::NotFound("pending replay".into()));
+            }
+            Ok(BlockMetadata {
+                chain: ChainMembership::Confirmed,
+                status: Status::BlockValid,
+                expected_height: Some(0),
+                chain_work: initial,
+            })
+        });
+        store
+            .expect_get_share_header()
+            .returning(move |_| Ok(genesis.clone()));
+        store
+            .expect_get_candidate_tip_header()
+            .returning(move || Ok(candidate.clone()));
+        store
+            .expect_get_chain_tip()
+            .return_const(Ok(candidate_hash));
+        store
+            .expect_get_confirmed_at_height()
+            .return_const(Ok(candidate_hash));
+        store.expect_get_tip_height().return_const(Ok(Some(9000)));
+        store
+            .expect_find_fork_point_height()
+            .withf(move |hash| *hash == parent)
+            .return_const(Ok(Some(0)));
+        store.expect_has_status().return_const(false);
+        store.expect_flag_heavier_fork().once().return_const(());
+        let mut tracker = HeaderSyncRetryTracker::new();
+        let peer = libp2p::PeerId::random();
+        let sync = DeepSync::advance(None, &headers, &store, 900).unwrap();
+        tracker.deep.insert(peer, sync);
+        tracker.record_progress(&peer);
+        assert!(tracker.deep.contains_key(&peer));
+        let lead = tracker.deep[&peer].lead(&store).unwrap().unwrap();
+        let start = lead.since;
+        tracker.leads.insert(peer, lead);
+        tracker.check_leads(&store, start + Duration::from_secs(29));
+        assert!(tracker.leads.contains_key(&peer));
+        tracker.check_leads(&store, start + Duration::from_secs(30));
+        assert!(tracker.leads.is_empty());
+    }
+
+    #[test]
+    fn deep_frontier_counts_parent_path_only_and_rejects_mtp_tie() {
+        let genesis = TestShareBlockBuilder::new().time(100).build().header;
+        let parent = genesis.block_hash();
+        let mut store = ChainStoreHandle::default();
+        let initial = genesis.get_work();
+        store
+            .expect_get_block_metadata_batch()
+            .returning(|_| Ok(Vec::new()));
+        store
+            .expect_get_block_metadata()
+            .withf(move |hash| *hash == parent)
+            .returning(move |_| {
+                Ok(BlockMetadata {
+                    chain: ChainMembership::Confirmed,
+                    status: Status::BlockValid,
+                    expected_height: Some(0),
+                    chain_work: initial,
+                })
+            });
+        store
+            .expect_get_share_header()
+            .withf(move |hash| *hash == parent)
+            .returning(move |_| Ok(genesis.clone()));
+        let first = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent.to_string())
+            .nonce(2)
+            .time(101)
+            .build()
+            .header;
+        let sibling = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent.to_string())
+            .nonce(3)
+            .time(102)
+            .build()
+            .header;
+        let child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(first.block_hash().to_string())
+            .nonce(4)
+            .time(103)
+            .build()
+            .header;
+        let expected = (
+            child.block_hash(),
+            initial + first.get_work() + child.get_work(),
+        );
+        assert_eq!(
+            {
+                let sync = DeepSync::advance(None, &[first, sibling, child], &store, 2).unwrap();
+                (sync.frontier, sync.work)
+            },
+            expected
+        );
+        let invalid = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent.to_string())
+            .nonce(5)
+            .time(100)
+            .build()
+            .header;
+        assert!(
+            DeepSync::advance(None, &[invalid], &store, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("MTP")
+        );
+    }
 
     /// Build a single test header with bits set to MAX_POOL_TARGET so it
     /// passes both minimum difficulty and ASERT validation (since ASERT
@@ -1331,6 +1652,9 @@ mod tests {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
+        chain_store_handle
             .expect_organise_header()
             .returning(|_| Ok(None));
         chain_store_handle
@@ -1379,6 +1703,9 @@ mod tests {
     async fn test_handle_share_headers_rejects_header_with_invalid_coinbase_proof() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         setup_chain_validation_mocks(&mut chain_store_handle);
 
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
@@ -1427,6 +1754,9 @@ mod tests {
         let expected_entries = vec![(header.block_hash(), branch.clone())];
 
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         chain_store_handle
             .expect_add_header_template_merkle_branches()
             .withf(move |entries| *entries == expected_entries)
@@ -1479,6 +1809,9 @@ mod tests {
 
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
+        chain_store_handle
             .expect_add_header_template_merkle_branches()
             .returning(|_| Ok(()));
         chain_store_handle.expect_organise_header().times(0);
@@ -1524,6 +1857,9 @@ mod tests {
     async fn test_empty_headers_does_not_send_getheaders() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         chain_store_handle
             .expect_get_candidate_blocks_missing_data()
             .returning(|_| Ok(Vec::new()));
@@ -1572,6 +1908,9 @@ mod tests {
         let locator_for_mock = expected_locator.clone();
 
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         chain_store_handle
             .expect_organise_header()
             .returning(|_| Ok(Some(MAX_HEADERS_IN_RESPONSE as u32)));
@@ -1632,6 +1971,9 @@ mod tests {
     async fn test_fewer_than_max_headers_sends_fetch_blocks_event() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         chain_store_handle
             .expect_organise_header()
             .returning(|_| Ok(None));
@@ -1698,6 +2040,9 @@ mod tests {
     async fn test_asert_mismatch_rejected() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         setup_chain_validation_mocks(&mut chain_store_handle);
 
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
@@ -2408,6 +2753,9 @@ mod tests {
         share.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
 
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         // External parent not found in store
         chain_store_handle
             .expect_get_block_metadata_batch()
@@ -2459,6 +2807,9 @@ mod tests {
     async fn test_handle_share_headers_propagates_asert_mismatch() {
         let peer_id = libp2p::PeerId::random();
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
         setup_chain_validation_mocks(&mut chain_store_handle);
 
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
@@ -2715,6 +3066,9 @@ mod tests {
 
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
+            .expect_deep_fork()
+            .returning(|_, _| Ok(false));
+        chain_store_handle
             .expect_add_header_template_merkle_branches()
             .returning(|_| Ok(()));
         chain_store_handle
@@ -2795,6 +3149,7 @@ mod tests {
 
         // First stalled full batch: allowed once.
         let mut store1 = ChainStoreHandle::default();
+        store1.expect_deep_fork().returning(|_, _| Ok(false));
         store1
             .expect_add_header_template_merkle_branches()
             .returning(|_| Ok(()));
@@ -2825,6 +3180,7 @@ mod tests {
 
         // Second consecutive stalled full batch at the same height: stops pagination.
         let mut store2 = ChainStoreHandle::default();
+        store2.expect_deep_fork().returning(|_, _| Ok(false));
         store2
             .expect_add_header_template_merkle_branches()
             .returning(|_| Ok(()));

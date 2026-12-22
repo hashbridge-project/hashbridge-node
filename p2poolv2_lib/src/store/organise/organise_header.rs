@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::shares::validation::MAX_UNCLES;
 use crate::store::block_tx_metadata::{ChainMembership, Status};
 use crate::{
     shares::share_block::ShareHeader,
@@ -26,6 +27,11 @@ impl Store {
         header: &ShareHeader,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<Option<Height>, StoreError> {
+        if header.uncles.len() > MAX_UNCLES {
+            return Err(StoreError::InvalidStatusTransition(
+                "Too many uncles".into(),
+            ));
+        }
         let blockhash = header.block_hash();
         debug!(
             "organise_header called for {blockhash} with prev blockhash {}",
@@ -240,6 +246,11 @@ impl Store {
         header: &ShareHeader,
         blockhash: &BlockHash,
     ) -> Result<Work, StoreError> {
+        if header.uncles.len() > MAX_UNCLES {
+            return Err(StoreError::InvalidStatusTransition(
+                "Too many uncles".into(),
+            ));
+        }
         let uncle_headers = self.get_share_headers(&header.uncles)?;
         if uncle_headers.len() != header.uncles.len() {
             return Err(StoreError::NotFound(format!(

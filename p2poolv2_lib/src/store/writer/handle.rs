@@ -173,6 +173,17 @@ impl StoreHandle {
 
     /// Atomically persist a share block and organise its header into
     /// the candidate chain in a single RocksDB write batch.
+    pub async fn admit_gossip(
+        &self,
+        share: ShareBlock,
+        peer: libp2p::PeerId,
+    ) -> Result<bool, StoreError> {
+        let (reply, receiver) = oneshot::channel();
+        self.write_tx
+            .send(WriteCommand::Gossip { share, peer, reply })
+            .map_err(|_| StoreError::ChannelClosed)?;
+        receiver.await.map_err(|_| StoreError::ChannelClosed)?
+    }
     pub async fn add_share_block_and_organise_header(
         &self,
         share: ShareBlock,
@@ -269,9 +280,17 @@ impl StoreHandle {
 
     /// Mark a block BlockValid after it passes chain-context validation.
     pub async fn mark_block_valid(&self, blockhash: BlockHash) -> Result<(), StoreError> {
+        self.record_validation(blockhash, true).await
+    }
+    pub async fn record_validation(
+        &self,
+        blockhash: BlockHash,
+        full: bool,
+    ) -> Result<(), StoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.write_tx
             .send(WriteCommand::MarkBlockValid {
+                full,
                 blockhash,
                 reply: reply_tx,
             })
@@ -336,8 +355,10 @@ mockall::mock! {
         pub async fn organise_block(&self) -> Result<Option<u32>, StoreError>;
         pub async fn mark_invalid(&self, blockhash: BlockHash) -> Result<(), StoreError>;
         pub async fn mark_block_valid(&self, blockhash: BlockHash) -> Result<(), StoreError>;
+        pub async fn record_validation(&self,blockhash:BlockHash,full:bool)->Result<(),StoreError>;
         pub async fn add_header_template_merkle_branches(&self, entries: Vec<(BlockHash, Vec<TxMerkleNode>)>) -> Result<(), StoreError>;
         pub async fn add_share_block(&self, share: ShareBlock) -> Result<(), StoreError>;
+        pub async fn admit_gossip(&self,share:ShareBlock,peer:libp2p::PeerId)->Result<bool,StoreError>;
         pub async fn add_share_block_and_organise_header(&self, share: ShareBlock) -> Result<Option<u32>, StoreError>;
         pub async fn setup_genesis(&self, genesis: ShareBlock) -> Result<(), StoreError>;
         pub async fn init_chain_state_from_store(&self, genesis_hash: BlockHash) -> Result<(), StoreError>;

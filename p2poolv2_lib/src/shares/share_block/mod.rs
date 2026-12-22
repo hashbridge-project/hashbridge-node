@@ -4,6 +4,7 @@
 
 pub mod short_ids;
 
+use crate::config::rules::MAX_UNCLES;
 use crate::shares::coinbase_proof::{CoinbaseProof, MAX_COINBASE_MERKLE_BRANCH_LENGTH};
 use crate::shares::genesis;
 use crate::shares::payee::{Payee, decode_payees, encode_payees};
@@ -297,7 +298,14 @@ impl ShareHeader {
         include_bitcoin_merkle_root: bool,
     ) -> Result<Self, bitcoin::consensus::encode::Error> {
         let prev_share_blockhash = BlockHash::consensus_decode(r)?;
-        let uncles = Vec::<BlockHash>::consensus_decode(r)?;
+        let VarInt(uncle_count) = VarInt::consensus_decode(r)?;
+        if uncle_count > MAX_UNCLES as u64 {
+            return Err(ParseFailed("too many uncle hashes"));
+        }
+        let mut uncles = Vec::with_capacity(uncle_count as usize);
+        for _ in 0..uncle_count {
+            uncles.push(BlockHash::consensus_decode(r)?);
+        }
         let miner_bitcoin_address = decode_address(r)?;
         let bitcoin_version = bitcoin::block::Version::consensus_decode(r)?;
         let bitcoin_prev_blockhash = BlockHash::consensus_decode(r)?;

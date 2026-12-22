@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 use tracing::{debug, info};
 use writer::StoreError;
 
+pub mod admission;
 pub mod block_tx_metadata;
 pub mod column_families;
 pub mod dag_store;
@@ -521,6 +522,15 @@ impl Store {
                 let _ = self.mark_block_valid(&hash, &mut batch);
             }
         }
+        self.commit_batch(batch).unwrap();
+    }
+
+    /// Generic test fixture for a block that has passed both tiers.
+    pub fn store_fully_validated(&self, share: &ShareBlock) {
+        self.store_with_valid_metadata(share);
+        let mut batch = Self::get_write_batch();
+        self.mark_block_valid(&share.block_hash(), &mut batch)
+            .unwrap();
         self.commit_batch(batch).unwrap();
     }
 

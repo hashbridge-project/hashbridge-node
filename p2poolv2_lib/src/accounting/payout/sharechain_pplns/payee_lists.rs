@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::script_keys::ScriptKeys;
+use super::script_keys::{ScriptId, ScriptKeys};
 use crate::shares::payee::{Payee, PayeeRoot};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// A payee of a cached share or uncle.
 pub(super) struct PayeeEntry {
     /// Internal key of the payee's script in ScriptKeys.
-    pub(super) internal_key: usize,
+    pub(super) internal_key: ScriptId,
     /// The payee's part of the share, in units of 2^-32 of it.
     pub(super) part: u32,
 }
@@ -64,7 +64,7 @@ impl SharedPayeeLists {
         let list: PayeeList = payees
             .iter()
             .map(|payee| PayeeEntry {
-                internal_key: script_keys.key_for(&payee.script),
+                internal_key: script_keys.key_for(&payee.script).into(),
                 part: payee.part,
             })
             .collect();
@@ -93,7 +93,8 @@ fn is_interned_list(list: &[PayeeEntry], payees: &[Payee], script_keys: &ScriptK
     list.len() == payees.len()
         && list.iter().zip(payees).all(|(entry, payee)| {
             entry.part == payee.part
-                && script_keys.value_for(entry.internal_key) == Some(&payee.script)
+                && script_keys.value_for(entry.internal_key.into())
+                    == Some(payee.script.as_script())
         })
 }
 
@@ -144,8 +145,8 @@ mod tests {
         assert!(is_interned_list(&list, &payees, &script_keys));
         assert_eq!(list[1].part, 9);
         assert_eq!(
-            script_keys.value_for(list[1].internal_key),
-            Some(&payee_script(0x22))
+            script_keys.value_for(list[1].internal_key.into()),
+            Some(payee_script(0x22).as_script())
         );
     }
 

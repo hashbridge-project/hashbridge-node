@@ -53,7 +53,8 @@ fn is_uncle_ancestor_type(
     nephew_height: u32,
     confirmed_hashes: &HashMap<u32, BlockHash>,
 ) -> bool {
-    (0..nephew_height).any(|height| confirmed_hashes.get(&height) == Some(uncle_parent))
+    (nephew_height.saturating_sub(4)..nephew_height.saturating_sub(1))
+        .any(|height| confirmed_hashes.get(&height) == Some(uncle_parent))
 }
 
 fn main() {
@@ -297,15 +298,11 @@ fn main() {
                 ));
             }
 
-            // 10d. Uncle parent ancestry check (informational)
-            // An uncle's parent does NOT have to be on the confirmed chain.
-            // Deep-fork uncles (whose parents were never confirmed) are valid
-            // as long as the uncle itself has valid PoW and is at an ancestor
-            // height. This is a warning, not an error.
+            // 10d. The uncle must branch from the recent nephew ancestry.
             if let Some(uncle_hdr) = &uncle_header {
                 let uncle_parent = uncle_hdr.prev_share_blockhash;
                 if !is_uncle_ancestor_type(&uncle_parent, height, &confirmed_hashes) {
-                    summary.warn(format!(
+                    summary.error(format!(
                         "h:{height} {blockhash} - uncle {uncle_hash} parent {uncle_parent} is not on confirmed chain (deep-fork uncle)"
                     ));
                 }

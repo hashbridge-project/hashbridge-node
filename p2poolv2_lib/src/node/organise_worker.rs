@@ -11,12 +11,9 @@
 //!
 //! After promoting a block to confirmed, updates the PplnsWindow cache.
 
-#[cfg(test)]
-#[mockall_double::double]
-use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-#[cfg(not(test))]
 use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 use crate::accounting::stats::metrics::MetricsHandle;
+use crate::node::request_response_handler::block_fetcher::{BlockFetcherEvent, BlockFetcherHandle};
 use crate::node::validation_worker::{ValidationEvent, ValidationSender};
 #[cfg(test)]
 #[mockall_double::double]
@@ -24,9 +21,9 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
-use crate::shares::validation::FailureKind;
 use crate::shares::validation::ShareValidator;
 use crate::shares::validation::check_pplns_zone;
+use crate::shares::validation::{FailureKind, ValidationError};
 use crate::store::block_tx_metadata::{ChainMembership, Status};
 use crate::store::writer::StoreError;
 use crate::stratum::emission::{ShareOutcome, ShareOutcomeSender, report_outcome};
@@ -37,6 +34,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 /// Channel capacity for shares pending organisation.
@@ -142,6 +140,9 @@ impl std::error::Error for OrganiseError {}
 /// via `ChainStoreHandle`. After promoting a block, updates the shared
 /// PplnsWindow cache.
 pub struct OrganiseWorker {
+    stalled: HashMap<BlockHash, Instant>,
+    fetcher: Option<BlockFetcherHandle>,
+    pending_on_uncle: HashMap<BlockHash, Vec<BufferedBlock>>,
     organise_rx: OrganiseReceiver,
     /// Re-drives validation of a stranded parent (a block whose body is stored
     /// but which never became `BlockValid`) when a descendant arrives on top of
@@ -220,6 +221,9 @@ impl OrganiseWorker {
         share_validator: Arc<dyn ShareValidator + Send + Sync>,
     ) -> Self {
         Self {
+            stalled: HashMap::with_capacity(4),
+            fetcher: None,
+            pending_on_uncle: HashMap::with_capacity(8),
             organise_rx,
             validation_tx,
             chain_store_handle,
@@ -230,6 +234,11 @@ impl OrganiseWorker {
             pending_blocks: BTreeMap::new(),
             outcomes: HashMap::new(),
         }
+    }
+
+    pub(crate) fn with_fetcher(mut self, fetcher: BlockFetcherHandle) -> Self {
+        self.fetcher = Some(fetcher);
+        self
     }
 
     /// Runs the organise worker until the channel closes or a fatal error occurs.
@@ -247,17 +256,29 @@ impl OrganiseWorker {
         // re-drive yet, so seed the cascade from the confirmed tip.
         self.seed_revalidation()?;
 
-        while let Some(event) = self.organise_rx.recv().await {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let event = tokio::select! {
+                event = self.organise_rx.recv() => event,
+                _ = tick.tick(), if !self.stalled.is_empty() => {
+                    self.check_stalled(Instant::now());
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             match event {
                 OrganiseEvent::Block {
                     share_block,
                     content_validated,
                 } => {
+                    let hash = share_block.block_hash();
                     self.handle_organise_block_event(share_block, content_validated)
                         .await?;
+                    self.wake_nephews(hash).await?;
                 }
                 OrganiseEvent::InvalidBlock(blockhash) => {
                     self.handle_invalid_block_event(blockhash).await?;
+                    self.wake_nephews(blockhash).await?;
                 }
                 OrganiseEvent::ReportOutcome(blockhash, outcome) => {
                     // Waiters that gave up go first, so undecided blocks
@@ -269,6 +290,125 @@ impl OrganiseWorker {
         }
         info!("Organise worker stopped - channel closed");
         Ok(())
+    }
+
+    /// A dependency has just completed, even if it lost fork choice.
+    async fn wake_nephews(&mut self, hash: BlockHash) -> Result<(), OrganiseError> {
+        if let Some(waiting) = self.pending_on_uncle.remove(&hash) {
+            for buffered in waiting {
+                self.handle_organise_block_event(buffered.share_block, buffered.content_validated)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Uncle parents are on the validated parent chain. Upgrade an old
+    /// assumed verdict in place, without ever promoting the side branch.
+    async fn validate_uncle_tier(&mut self, share: &ShareBlock) -> Result<(), ValidationError> {
+        // Traverse dependencies in postorder. Keep only hashes on this stack
+        // so a long chain of nested references cannot grow the async stack.
+        let mut pending: Vec<_> = share
+            .header
+            .uncles
+            .iter()
+            .rev()
+            .map(|hash| (*hash, false))
+            .collect();
+        while let Some((current, expanded)) = pending.pop() {
+            let hash = &current;
+            let status = self
+                .chain_store_handle
+                .get_block_metadata(hash)
+                .map_err(|error| ValidationError::recoverable(error.to_string()))?
+                .status;
+            if status == Status::Invalid {
+                return Err(ValidationError::consensus(format!("Invalid uncle {hash}")));
+            }
+            if status != Status::BlockValid {
+                let Some(uncle) = self.chain_store_handle.get_share(hash) else {
+                    if let Some(fetcher) = &self.fetcher {
+                        let _ = fetcher.send(BlockFetcherEvent::NeedUncle(*hash)).await;
+                    }
+                    if self.pending_on_uncle.values().map(Vec::len).sum::<usize>()
+                        < PENDING_BLOCKS_CAPACITY
+                    {
+                        let waiting = self
+                            .pending_on_uncle
+                            .entry(*hash)
+                            .or_insert_with(|| Vec::with_capacity(1));
+                        let block_hash = share.block_hash();
+                        if !waiting.iter().any(|block| block.block_hash == block_hash) {
+                            waiting.push(BufferedBlock {
+                                block_hash,
+                                share_block: share.clone(),
+                                content_validated: false,
+                            });
+                        }
+                    }
+                    return Err(ValidationError::recoverable(format!(
+                        "Missing uncle {hash}"
+                    )));
+                };
+                if !expanded
+                    && !uncle.header.uncles.is_empty()
+                    && check_pplns_zone(hash, &self.chain_store_handle)
+                        .map_err(ValidationError::store_access)?
+                {
+                    // Header admission already checked strictly descending heights.
+                    pending.push((current, true));
+                    pending.extend(
+                        uncle
+                            .header
+                            .uncles
+                            .iter()
+                            .rev()
+                            .map(|dependency| (*dependency, false)),
+                    );
+                } else {
+                    let result = self
+                        .share_validator
+                        .validate_share_block(&uncle, &self.chain_store_handle)
+                        .and_then(|()| {
+                            self.share_validator.validate_with_chain_context(
+                                &uncle,
+                                &self.chain_store_handle,
+                                Arc::clone(&self.pplns_window),
+                            )
+                        });
+                    if let Err(error) = result {
+                        if error.kind() == FailureKind::Consensus {
+                            self.chain_store_handle
+                                .mark_invalid(*hash)
+                                .await
+                                .map_err(|error| {
+                                    ValidationError::store_access(error.to_string())
+                                })?;
+                        }
+                        return Err(error);
+                    }
+                    self.chain_store_handle
+                        .mark_block_valid(*hash)
+                        .await
+                        .map_err(|error| ValidationError::store_access(error.to_string()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A work lead must survive every sample. A tie, recovery or invalidation
+    /// retires the timer. The alarm itself is sticky for this process.
+    fn check_stalled(&mut self, now: Instant) {
+        self.stalled.retain(|hash, since| {
+            let leads = self.chain_store_handle.stalled_work_leads(hash);
+            if leads && now.duration_since(*since) >= Duration::from_secs(30) {
+                self.chain_store_handle.flag_heavier_fork();
+                false
+            } else {
+                leads
+            }
+        });
     }
 
     /// Handle a single share block: gate it on its parent, then follow up.
@@ -558,6 +698,8 @@ impl OrganiseWorker {
 
         let validation_result = if !in_pplns_zone {
             Ok(())
+        } else if let Err(error) = self.validate_uncle_tier(&share_block).await {
+            Err(error)
         } else if content_validated {
             self.share_validator.validate_with_chain_context(
                 &share_block,
@@ -635,23 +777,39 @@ impl OrganiseWorker {
                     warn!(
                         "Recoverable validation error for {blockhash} at organise: {validation_error}"
                     );
-                    self.buffer_block(parent_height, share_block, content_validated);
+                    if !self
+                        .pending_on_uncle
+                        .values()
+                        .flatten()
+                        .any(|entry| entry.block_hash == blockhash)
+                    {
+                        self.buffer_block(parent_height, share_block, content_validated);
+                    }
                     return Ok(ProcessOutcome::NotAdvanced);
                 }
                 FailureKind::Unresolvable => {
+                    if self.chain_store_handle.stalled_work_leads(&blockhash) {
+                        self.stalled.entry(blockhash).or_insert_with(Instant::now);
+                    }
                     // What the check needs is gone rather than late -- an
                     // anchor below the confirmed entries the PPLNS window
                     // retains -- and the window's oldest entry only moves
                     // forward, so no retry can decide it.
-                    warn!("Dropping {blockhash}, cannot be resolved: {validation_error}");
+                    error!(
+                        "ALERT: dropping {blockhash} as unresolvable (fork deeper than PPLNS buffer): {validation_error}"
+                    );
                     self.answer_outcome(&blockhash, Err(validation_error.to_string()));
                     return Ok(ProcessOutcome::Dropped);
                 }
             }
         }
 
-        // Mark BlockValid for both promotion tiers before promoting.
-        if let Err(mark_error) = self.chain_store_handle.mark_block_valid(blockhash).await {
+        let result = if in_pplns_zone {
+            self.chain_store_handle.mark_block_valid(blockhash).await
+        } else {
+            self.chain_store_handle.mark_assumed_valid(blockhash).await
+        };
+        if let Err(mark_error) = result {
             // A rejected transition means the block is Pending or already
             // Invalid, which no retry can change; anything else is a store
             // failure that may not recur.
@@ -720,7 +878,7 @@ impl OrganiseWorker {
         let Some(height) = metadata.expected_height else {
             return ParentState::Unknown;
         };
-        if metadata.status == Status::BlockValid || metadata.chain == ChainMembership::Confirmed {
+        if metadata.status.accepted() || metadata.chain == ChainMembership::Confirmed {
             ParentState::Valid(height)
         } else if metadata.status == Status::HeaderValid
             && self.chain_store_handle.share_block_exists(parent_hash)
@@ -942,12 +1100,9 @@ mod tests {
         tokio::sync::mpsc::channel::<NotifyCmd>(10)
     }
 
-    /// Create a mock PplnsWindow wrapped in Arc<RwLock<>> for tests.
-    /// The mock expects `update` to succeed and return false (no change).
+    /// A real cache backed by the worker's mock store.
     fn create_test_pplns_window() -> Arc<RwLock<PplnsWindow>> {
-        let mut mock_window = PplnsWindow::default();
-        mock_window.expect_update().returning(|_| Ok(false));
-        Arc::new(RwLock::new(mock_window))
+        Arc::new(RwLock::new(PplnsWindow::new(bitcoin::Network::Signet)))
     }
 
     /// Spawn a throwaway metrics actor and return its handle for tests.
@@ -1002,6 +1157,264 @@ mod tests {
             create_test_pplns_window(),
             stub_share_validator_with_success(),
         )
+    }
+
+    #[tokio::test]
+    async fn sustained_heavier_fork_trips_only_after_thirty_seconds() {
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_stalled_work_leads()
+            .times(2)
+            .return_const(true);
+        store.expect_flag_heavier_fork().once().return_const(());
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+        );
+        let hash = TestShareBlockBuilder::new().build().block_hash();
+        let start = Instant::now();
+        worker.stalled.insert(hash, start);
+        worker.check_stalled(start + Duration::from_secs(29));
+        assert!(worker.stalled.contains_key(&hash));
+        worker.check_stalled(start + Duration::from_secs(30));
+        assert!(worker.stalled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_work_lead_retires_the_alarm() {
+        let mut store = MockChainStoreHandle::new();
+        store.expect_stalled_work_leads().once().return_const(false);
+        store.expect_flag_heavier_fork().never();
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+        );
+        let start = Instant::now();
+        worker
+            .stalled
+            .insert(TestShareBlockBuilder::new().build().block_hash(), start);
+        worker.check_stalled(start + Duration::from_secs(30));
+        assert!(worker.stalled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn header_valid_bait_fails_the_nephew_before_payout() {
+        let uncle = TestShareBlockBuilder::new().nonce(123).build();
+        let hash = uncle.block_hash();
+        let nephew = TestShareBlockBuilder::new().uncles(vec![hash]).build();
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(parent_metadata(Status::HeaderValid, ChainMembership::None)));
+        store
+            .expect_get_share()
+            .returning(move |_| Some(uncle.clone()));
+        store
+            .expect_mark_invalid()
+            .withf(move |actual| *actual == hash)
+            .once()
+            .returning(|_| Ok(()));
+        store.expect_mark_block_valid().never();
+        let mut validator = MockDefaultShareValidator::new();
+        validator
+            .expect_validate_share_block()
+            .once()
+            .returning(|_, _| Ok(()));
+        validator
+            .expect_validate_with_chain_context()
+            .once()
+            .returning(|_, _, _| Err(ValidationError::consensus("bad payout")));
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            Arc::new(validator),
+        );
+        assert_eq!(
+            worker
+                .validate_uncle_tier(&nephew)
+                .await
+                .unwrap_err()
+                .kind(),
+            FailureKind::Consensus
+        );
+    }
+
+    #[tokio::test]
+    async fn assumed_uncle_is_upgraded_only_after_both_checks() {
+        let uncle = TestShareBlockBuilder::new().nonce(123).build();
+        let hash = uncle.block_hash();
+        let nephew = TestShareBlockBuilder::new().uncles(vec![hash]).build();
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_get_block_metadata()
+            .returning(|_| Ok(parent_metadata(Status::AssumedValid, ChainMembership::None)));
+        store
+            .expect_get_share()
+            .returning(move |_| Some(uncle.clone()));
+        store
+            .expect_mark_block_valid()
+            .withf(move |actual| *actual == hash)
+            .once()
+            .returning(|_| Ok(()));
+        let mut validator = MockDefaultShareValidator::new();
+        validator
+            .expect_validate_share_block()
+            .once()
+            .returning(|_, _| Ok(()));
+        validator
+            .expect_validate_with_chain_context()
+            .once()
+            .returning(|_, _, _| Ok(()));
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            Arc::new(validator),
+        );
+        worker.validate_uncle_tier(&nephew).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nephew_first_and_uncle_first_reach_the_same_full_verdict() {
+        let hash = TestShareBlockBuilder::new().nonce(123).build().block_hash();
+        let nephew = TestShareBlockBuilder::new().uncles(vec![hash]).build();
+        let nephew_hash = nephew.block_hash();
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_get_block_metadata()
+            .once()
+            .returning(|_| Ok(parent_metadata(Status::HeaderValid, ChainMembership::None)));
+        store.expect_get_block_metadata().returning(move |actual| {
+            if *actual == hash {
+                Ok(parent_metadata(Status::BlockValid, ChainMembership::None))
+            } else {
+                Ok(parent_metadata(
+                    Status::BlockValid,
+                    ChainMembership::Confirmed,
+                ))
+            }
+        });
+        store
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(3)));
+        store.expect_get_share().return_const(None);
+        store
+            .expect_mark_block_valid()
+            .withf(move |actual| *actual == nephew_hash)
+            .once()
+            .returning(|_| Ok(()));
+        store.expect_get_tip_height().returning(|| Ok(Some(1)));
+        store.expect_promote_block().once().returning(|_| Ok(None));
+        let (fetcher, mut requests) = tokio::sync::mpsc::channel(2);
+        let mut validator = MockDefaultShareValidator::new();
+        validator
+            .expect_validate_share_block()
+            .once()
+            .returning(|_, _| Ok(()));
+        validator
+            .expect_validate_with_chain_context()
+            .once()
+            .returning(|_, _, _| Ok(()));
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            Arc::new(validator),
+        )
+        .with_fetcher(fetcher);
+        assert_eq!(
+            worker
+                .validate_uncle_tier(&nephew)
+                .await
+                .unwrap_err()
+                .kind(),
+            FailureKind::Recoverable
+        );
+        assert!(
+            matches!(requests.try_recv(),Ok(BlockFetcherEvent::NeedUncle(requested)) if requested==hash)
+        );
+        worker.wake_nephews(hash).await.unwrap();
+        assert!(worker.pending_on_uncle.is_empty());
+        // Delivery after the uncle was fully validated needs no new fetch.
+        worker.validate_uncle_tier(&nephew).await.unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_non_candidate_uncle_fetch_wakes_nephew_on_invalid_verdict() {
+        let hash = TestShareBlockBuilder::new().nonce(123).build().block_hash();
+        let nephew = TestShareBlockBuilder::new().uncles(vec![hash]).build();
+        let nephew_hash = nephew.block_hash();
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_get_block_metadata()
+            .once()
+            .returning(|_| Ok(parent_metadata(Status::HeaderValid, ChainMembership::None)));
+        store.expect_get_block_metadata().returning(move |actual| {
+            if *actual == hash {
+                Ok(parent_metadata(Status::Invalid, ChainMembership::None))
+            } else {
+                Ok(parent_metadata(
+                    Status::BlockValid,
+                    ChainMembership::Confirmed,
+                ))
+            }
+        });
+        store
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(3)));
+        store.expect_get_share().return_const(None);
+        store
+            .expect_mark_invalid()
+            .withf(move |actual| *actual == nephew_hash)
+            .once()
+            .returning(|_| Ok(()));
+        store.expect_get_tip_height().returning(|| Ok(Some(1)));
+        store.expect_organise_block().returning(|| Ok(None));
+        let (fetcher, mut requests) = tokio::sync::mpsc::channel(2);
+        let mut worker = OrganiseWorker::new(
+            create_organise_channel().1,
+            create_validation_channel().0,
+            store,
+            create_test_notify_channel().0,
+            create_test_metrics_handle(),
+            create_test_pplns_window(),
+            stub_share_validator_with_success(),
+        )
+        .with_fetcher(fetcher);
+        assert_eq!(
+            worker
+                .validate_uncle_tier(&nephew)
+                .await
+                .unwrap_err()
+                .kind(),
+            FailureKind::Recoverable
+        );
+        assert!(
+            matches!(requests.try_recv(),Ok(BlockFetcherEvent::NeedUncle(requested)) if requested==hash)
+        );
+        worker.wake_nephews(hash).await.unwrap();
+        assert!(worker.pending_on_uncle.is_empty());
     }
 
     fn parent_metadata(status: Status, chain: ChainMembership) -> BlockMetadata {
@@ -1090,6 +1503,9 @@ mod tests {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1129,6 +1545,9 @@ mod tests {
     async fn test_organise_worker_calls_organise_block() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1202,6 +1621,9 @@ mod tests {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1234,10 +1656,9 @@ mod tests {
         mock_chain_handle
             .expect_get_candidate_tip_height()
             .returning(move || Ok(Some(candidate_tip)));
-        // The prune-window block must be marked BlockValid even though it is
-        // below the zone.
+        // Below-zone validation cannot qualify a share for uncle selection.
         mock_chain_handle
-            .expect_mark_block_valid()
+            .expect_mark_assumed_valid()
             .times(1)
             .returning(|_| Ok(()));
         mock_chain_handle
@@ -1281,6 +1702,9 @@ mod tests {
     async fn test_block_not_marked_valid_when_parent_unvalidated() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1356,6 +1780,9 @@ mod tests {
     async fn test_organise_worker_advances_confirmed_after_consensus_invalidation() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1438,6 +1865,9 @@ mod tests {
     async fn verdict_on_a_block(chain_context: Result<(), ValidationError>) -> ShareOutcome {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1530,6 +1960,9 @@ mod tests {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1585,6 +2018,9 @@ mod tests {
     async fn test_organise_worker_fatal_on_channel_closed() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1650,6 +2086,9 @@ mod tests {
         let (tx, rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1713,6 +2152,9 @@ mod tests {
     async fn test_organise_worker_sends_new_notify_when_confirmed_catches_up() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1784,6 +2226,9 @@ mod tests {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1853,6 +2298,9 @@ mod tests {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads each newly confirmed block
@@ -1917,6 +2365,9 @@ mod tests {
     async fn test_organise_worker_does_not_buffer_when_parent_at_confirmed_tip() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -1990,6 +2441,9 @@ mod tests {
     async fn test_confirming_a_prefix_records_every_block_at_its_own_height() {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2091,6 +2545,9 @@ mod tests {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         let share = TestShareBlockBuilder::new().nonce(0xe9695791).build();
@@ -2168,6 +2625,9 @@ mod tests {
     async fn test_confirmed_bitcoin_block_resets_block_effort() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2248,6 +2708,9 @@ mod tests {
     async fn test_organise_worker_drains_buffered_block_after_promotion() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2358,6 +2821,9 @@ mod tests {
     async fn test_stalled_confirmation_retries_the_block_wedging_it() {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -2871,6 +3337,9 @@ mod tests {
         mock_chain_handle
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(6)));
+        mock_chain_handle
+            .expect_stalled_work_leads()
+            .return_const(false);
         // Neither a verdict nor a promotion may follow a drop.
         mock_chain_handle.expect_mark_invalid().never();
         mock_chain_handle.expect_mark_block_valid().never();
@@ -2975,6 +3444,9 @@ mod tests {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         mock_chain_handle
@@ -3003,7 +3475,7 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(200_000)));
         mock_chain_handle
-            .expect_mark_block_valid()
+            .expect_mark_assumed_valid()
             .returning(|_| Ok(()));
 
         let promote_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -3062,6 +3534,9 @@ mod tests {
 
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -3201,6 +3676,9 @@ mod tests {
         let (_organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
         // The confirmed-block follow-up reads the block back; this test is
@@ -3264,7 +3742,7 @@ mod tests {
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(200_000)));
         mock_chain_handle
-            .expect_mark_block_valid()
+            .expect_mark_assumed_valid()
             .returning(|_| Ok(()));
         mock_chain_handle
             .expect_promote_block()
@@ -3303,6 +3781,9 @@ mod tests {
     async fn test_organise_worker_fatal_on_store_access_validation_error() {
         let (organise_tx, organise_rx) = create_organise_channel();
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_candidate_blocks_needing_validation()
             .returning(|_, _| Ok(Vec::new()));
@@ -3511,6 +3992,9 @@ mod tests {
 
         let mut mock_chain_handle = MockChainStoreHandle::new();
         mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
+        mock_chain_handle
             .expect_get_tip_height()
             .returning(|| Ok(Some(10)));
         let seed = stranded.clone();
@@ -3560,6 +4044,9 @@ mod tests {
     #[tokio::test]
     async fn test_startup_seed_is_fatal_on_confirmed_tip_read_error() {
         let mut mock_chain_handle = MockChainStoreHandle::new();
+        mock_chain_handle
+            .expect_get_chain_tip()
+            .returning(|| Err(StoreError::NotFound("no payout tip".into())));
         mock_chain_handle
             .expect_get_tip_height()
             .returning(|| Err(StoreError::Database("simulated read failure".to_string())));

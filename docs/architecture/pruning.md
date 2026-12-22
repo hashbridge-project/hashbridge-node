@@ -1,5 +1,5 @@
-**The architecture files are overview. The goal is make it easier
-for new comers to the code base and readers to quickly understand
+**The architecture files are LLM generated. The goal is make it easier
+for new comers to the code base and other LLMs to quickly understand
 the design and remain consistent with the design choices.**
 
 # Pruning Architecture
@@ -30,14 +30,14 @@ constants:
   get full validation. It covers every share a coinbase near
   the tip can pay: the maturity skip and then the PPLNS window (see
   `payout-distribution.md`).
-- **PRUNE_DEPTH** (254,016 blocks, ~29.4 days): `2 * PAYOUT_DEPTH`.
-  Blocks within this depth have their bodies retained. Blocks between
-  PRUNE_DEPTH and PAYOUT_DEPTH get PoW-only body validation.
+- **PRUNE_DEPTH** (262,662 blocks, ~30.4 days) covers both the full
+  validation zone and every list needed to initialise the payout cache.
 
-The second `PAYOUT_DEPTH` was sized for share chain outputs, which a block
-at the bottom of the full-validation zone could spend up to `PAYOUT_DEPTH`
-back. Shares no longer carry transactions, so nothing reads those bodies
-now; `PRUNE_DEPTH` is unchanged until it is resized deliberately.
+On cold sync at candidate height T, full validation begins at T - 127,010.
+The confirmed parent is at T - 127,011. Loading the cache reads down to
+that height minus 135,648 (payout depth plus the 8,640-share buffer).
+Its oldest uncle list can be three heights earlier, at T - 262,662.
+The inclusive body fetch floor must reach this height.
 
 ### Constants
 
@@ -46,7 +46,7 @@ now; `PRUNE_DEPTH` is unchanged until it is resized deliberately.
 | COINBASE_MATURITY | 6,048 | 70% of a day at 10s/block |
 | PPLNS_WINDOW_SHARES | 120,960 | 14 days at 10s/block |
 | PAYOUT_DEPTH | 127,008 | COINBASE_MATURITY + PPLNS_WINDOW_SHARES |
-| PRUNE_DEPTH | 254,016 | 2 x PAYOUT_DEPTH |
+| PRUNE_DEPTH | 262,662 | 2 x PAYOUT_DEPTH + PPLNS_WINDOW_BUFFER + 2 x MAX_UNCLES_DEPTH |
 | PRUNE_INTERVAL | 360 | 1 hour of blocks |
 | Block height | u32 | Overflows in ~1,361 years |
 
@@ -73,9 +73,8 @@ with different tips have different prune heights and still reach the
 same verdict on every block.
 
 No block this node fully validates reads a body below `prune_height`:
-validation reads the block's own body and its uncles' bodies, all within
-`PAYOUT_DEPTH` of the tip. That makes deletion safe. Validity is never
-inferred from data being absent.
+the fetch range includes the full cache load and its uncles, as derived
+above. Validity is never inferred from data being absent.
 
 **Two effects of different tips remain, and both are accepted.**
 
@@ -147,7 +146,7 @@ Relevant code: `store/organise/candidate.rs` (`missing_data_scan_start`).
 When block bodies arrive, validation depends on the block's zone
 relative to the candidate tip:
 
-### Prune zone (height <= tip - PAYOUT_DEPTH)
+### Prune zone (height <= tip - PAYOUT_DEPTH - MAX_UNCLES_DEPTH)
 
 `validate_below_pplns_depth` runs:
 - Coinbase proof, and the body matching the header
@@ -157,7 +156,16 @@ relative to the candidate tip:
 
 Skips: uncle bodies, MTP, bitcoin coinbase payout verification.
 
-### PPLNS zone (height > tip - PAYOUT_DEPTH)
+### PPLNS zone (height > tip - PAYOUT_DEPTH - MAX_UNCLES_DEPTH)
+
+Ruleset 2 includes three extra heights in both validation stages. The
+production full-validation depth is 127,011. The body prune depth is
+262,662. On disk, status byte 3 denotes an assumed verdict, including old
+verdicts that did not distinguish the tiers. Only byte 4 proves both tiers
+ran. An in-zone nephew waits for that proof for every uncle, including
+non-candidates. An invalid uncle invalidates the nephew. A missing body
+triggers an explicit fetch and a retry when the dependency completes.
+Local selection requires a body and a full verdict.
 
 `validate_share_block` runs all checks. `validate_with_chain_context`
 runs MTP and bitcoin coinbase payout validation before promotion to
@@ -397,13 +405,19 @@ What different attacks achieve:
 | Attack | Result |
 |---|---|
 | A lower tip by itself (a lighter fork, a withheld chain) | Harmless: lighter branches are never followed, and the 360-height gap absorbs honest tip drops |
-| A heavier branch forking above the prune target | Followed normally; every body it needs is still held |
-| A heavier branch forking below the prune target | Refused. Building one means out-working about 29.4 days of the whole pool. Honest nodes keep confirming and mining their own chain |
+| A heavier branch forking above the prune target | The store can follow it, subject to the independent payout cache limit |
+| A heavier branch forking below the prune target | Refused. Building one means out-working about 30.4 days of the whole pool. The work lead triggers the fork alarm if it persists for 30 seconds |
 | A fake tall tip to move the prune target up | Blocked: headers are PoW-bound, and pruning only runs while `is_current()` |
 
 Fresh nodes syncing from genesis have no competing fork, so they are
-unaffected. Two nodes could only diverge over a majority fork more than
-29.4 days deep, depending on which branch each saw first. That is accepted.
+unaffected. The payout cache can prevent recovery well before the disk
+prune target. Beyond its 8,640-share buffer a node can no longer compute
+the first replacement payout. During header presync each peer has a recent
+DAG for median time and uncle checks, height and cumulative work, and
+sparse hashes for verifying replay. Only a strict work lead authorizes
+replay from the fork. The first pass writes no deferred headers. A tie,
+loss of the lead or invalidation retires the 30-second timer. Running
+out of space or receiving an incomplete page cannot start it.
 
 **Open issue: the refusal is not remembered.** The node redoes it on every
 announcement of a block on the refused branch: it sends `getheaders`, gets

@@ -194,7 +194,12 @@ impl Store {
     /// Delete a block's bitcoin coinbase and payee list. The merkle branch is
     /// kept, since a header is served with it, so the coinbase's absence is
     /// what marks the body pruned.
-    fn delete_block_body_keys(&self, blockhash: &BlockHash, batch: &mut rocksdb::WriteBatch) {
+    pub(super) fn delete_block_body_keys(
+        &self,
+        blockhash: &BlockHash,
+        batch: &mut rocksdb::WriteBatch,
+    ) {
+        Self::forget_side_body(blockhash, batch);
         let key = consensus::serialize(blockhash);
         let bitcoin_coinbase_cf = self.db.cf_handle(&ColumnFamily::BitcoinCoinbase).unwrap();
         batch.delete_cf(&bitcoin_coinbase_cf, &key);

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Trusted API proxies (`[api].trusted_proxies`):** A list of IP addresses or CIDRs, such as a Caddy
+  container on a Compose network, whose `X-Forwarded-For` / `X-Real-IP` headers select the per-client
+  rate limit bucket. The rightmost address that is not a trusted proxy is charged. Malformed entries
+  stop the config from loading. `trust_loopback_proxy` still trusts loopback proxies.
+
 ## [0.2.0-rc4] - 2026-12-07
 
 ### Fixed
@@ -453,7 +460,7 @@ and existing share chain stores must be cleared.
   stages, and the runtime image now installs `ca-certificates`, which rustls
   requires when constructing an HTTPS client.
 - CI lint runs `cargo clippy --workspace --all-targets --all-features
-  -- -D warnings`, matching what AGENTS.md already required.
+  -- -D warnings`, matching what the repository invariants already required.
 - GitHub Actions in `rust.yml` are pinned by commit SHA, as `docker.yml`
   already did.
 - The node logs its P2P protocol string at startup, so an operator can see which

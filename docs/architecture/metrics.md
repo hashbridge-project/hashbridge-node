@@ -1,5 +1,5 @@
-**The architecture files are overview. The goal is make it easier
-for new comers to the code base and readers to quickly understand
+**The architecture files are LLM generated. The goal is make it easier
+for new comers to the code base and other LLMs to quickly understand
 the design and remain consistent with the design choices.**
 
 # Metrics and Prometheus exposition
@@ -63,6 +63,15 @@ series count bounded:
   links.
 
 ## Metric reference
+
+### API saturation
+
+The API listener increments `p2pool_api_requests_shed_total` (counter)
+when all 64 handler slots are occupied and a request is refused with
+503. It resets on restart and has no client labels. A degraded health
+response does not increment it. Plot
+`rate(p2pool_api_requests_shed_total[5m])` in Grafana to track saturation.
+Scrapes require HTTP Basic credentials and share the request budget.
 
 ### Node start time
 
@@ -285,3 +294,17 @@ coinbase distribution.
   - `_info` is for info metrics whose value is always `1` and whose data
     lives in labels; do not use it for a gauge that carries a real value.
   - Gauges take no `_total` suffix.
+
+## Fork health and payout limits
+
+A persistent heavier header branch with an unresolvable validation result
+sets `p2pool_unresolvable_heavier_fork_total` once per process after 30
+seconds. HTTP health returns 503 and Hub IPC reports the same reason.
+A missing body or a work tie does not start this timer.
+
+The gauges `p2pool_pplns_folded_scripts`, `p2pool_pplns_folded_weight`,
+`p2pool_pplns_dropped_scripts` and `p2pool_pplns_dropped_weight` describe
+the most recent uncached window calculation. Folded payees transfer
+weight to their source fallbacks. Dropped outputs leave the denominator
+at the final cap. Weights use scaled integer difficulty. These gauges
+are zero at startup and for the saturated reference calculation.

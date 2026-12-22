@@ -5,18 +5,17 @@
 mod bitcoin_block_validation;
 
 use super::share_block::{MAX_POOL_TARGET, ShareHeader};
+#[cfg(test)]
 use crate::accounting::OutputPair;
+#[cfg(test)]
 use crate::accounting::payout::payout_distribution::{
     append_window_distribution, include_address_and_cut,
 };
+use crate::accounting::payout::sharechain_pplns::PplnsWindow;
 #[cfg(test)]
-#[mockall_double::double]
-use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-#[cfg(not(test))]
-use crate::accounting::payout::sharechain_pplns::PplnsWindow;
-use crate::accounting::payout::sharechain_pplns::pplns_window::{
-    PAYOUT_DEPTH, WindowError, WindowWeights,
-};
+use crate::accounting::payout::sharechain_pplns::pplns_window::WindowWeights;
+use crate::accounting::payout::sharechain_pplns::pplns_window::cached_outputs;
+use crate::accounting::payout::sharechain_pplns::pplns_window::{PAYOUT_DEPTH, WindowError};
 #[cfg(test)]
 #[mockall_double::double]
 use crate::pool_difficulty::PoolDifficulty;
@@ -28,7 +27,9 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::coinbase_proof::CoinbaseProof;
-use crate::shares::payee::{PayeeLimits, check_payees, payee_root};
+#[cfg(test)]
+use crate::shares::payee::PayeeLimits;
+use crate::shares::payee::{check_payees, payee_root};
 use crate::shares::share_block::{ShareBlock, is_terminal_blockhash};
 use crate::shares::share_commitment::ShareCommitment;
 use crate::sim_overrides;
@@ -151,7 +152,7 @@ impl fmt::Display for ValidationError {
 impl std::error::Error for ValidationError {}
 
 /// Maximum uncles in a share block header
-pub const MAX_UNCLES: usize = 3;
+pub use crate::config::rules::MAX_UNCLES;
 /// Maximum number of seconds a share timestamp may be ahead of the local clock.
 pub const MAX_FUTURE_TIME_SECS: u64 = 120;
 /// Number of ancestor share headers used to compute median time past.
@@ -203,13 +204,13 @@ fn validate_no_header_cuts(share_header: &ShareHeader) -> Result<(), ValidationE
 /// Check whether a block is in the PPLNS zone (needing full
 /// validation) or the prune zone (PoW-only validation).
 ///
-/// The PPLNS zone spans `PAYOUT_DEPTH`, the maturity depth plus the PPLNS
+/// The PPLNS zone includes uncle padding below the maturity depth and PPLNS
 /// window, so every share a coinbase near the tip can pay is fully validated.
 ///
-/// PPLNS zone: block_height > tip_height - PAYOUT_DEPTH
+/// PPLNS zone: block_height > tip_height - PAYOUT_DEPTH - MAX_UNCLES_DEPTH
 /// Prune zone: everything else below that height
 pub fn is_within_payout_depth(block_height: u32, tip_height: u32) -> bool {
-    block_height > tip_height.saturating_sub(PAYOUT_DEPTH as u32)
+    block_height > tip_height.saturating_sub(PAYOUT_DEPTH as u32 + MAX_UNCLES_DEPTH as u32)
 }
 
 /// Look up a block's height and the candidate tip height from the store,
@@ -451,7 +452,7 @@ impl DefaultShareValidator {
     /// bodies are never fetched. The two boundaries are a full window apart and
     /// the gap covers the exemption with room to spare: an uncle sits at most
     /// `MAX_UNCLES_DEPTH` below its nephew, so a nephew whose uncle is below
-    /// `prune_height` (`tip - 2 * PAYOUT_DEPTH`) is itself far below
+    /// `prune_height` (`tip - PRUNE_DEPTH`) is itself far below
     /// the zone boundary (`tip - PAYOUT_DEPTH`) and never reaches
     /// this check. Ungated, such a block is admitted, stored, and then fails
     /// validation forever on a body nothing will ever fetch.
@@ -534,19 +535,16 @@ impl DefaultShareValidator {
             self.collect_recent_ancestors(parent_hash, chain_store_handle)?;
 
         for uncle in &share_header.uncles {
-            let uncle_height = metadata_by_hash
-                .get(uncle)
-                .ok_or_else(|| {
-                    ValidationError::recoverable(format!(
-                        "Uncle {uncle} metadata not found for position check"
-                    ))
-                })?
-                .expected_height
-                .ok_or_else(|| {
-                    ValidationError::recoverable(format!(
-                        "Uncle {uncle} has no expected height for position check"
-                    ))
-                })?;
+            let uncle_meta = metadata_by_hash.get(uncle).ok_or_else(|| {
+                ValidationError::recoverable(format!(
+                    "Uncle {uncle} metadata not found for position check"
+                ))
+            })?;
+            let uncle_height = uncle_meta.expected_height.ok_or_else(|| {
+                ValidationError::recoverable(format!(
+                    "Uncle {uncle} has no expected height for position check"
+                ))
+            })?;
 
             if uncle_height >= nephew_height {
                 return Err(ValidationError::consensus(format!(
@@ -566,6 +564,16 @@ impl DefaultShareValidator {
             if uncles_listed_by_ancestors.contains(uncle) {
                 return Err(ValidationError::consensus(format!(
                     "Uncle {uncle} is already listed by an ancestor of the nephew"
+                )));
+            }
+            let header = chain_store_handle
+                .get_share_header(uncle)
+                .map_err(|error| {
+                    ValidationError::recoverable(format!("Missing uncle header {uncle}: {error}"))
+                })?;
+            if !ancestors.contains(&header.prev_share_blockhash) {
+                return Err(ValidationError::consensus(format!(
+                    "Uncle {uncle} parent is not on nephew ancestry"
                 )));
             }
         }
@@ -603,6 +611,10 @@ impl DefaultShareValidator {
             current = header.prev_share_blockhash;
             steps += 1;
         }
+        // The parent of a depth-three uncle is the fourth ancestor.
+        if !is_terminal_blockhash(&current) {
+            ancestors.insert(current);
+        }
         Ok((ancestors, uncles_listed_by_ancestors))
     }
 
@@ -637,12 +649,16 @@ impl DefaultShareValidator {
         chain_store_handle: &ChainStoreHandle,
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(), ValidationError> {
-        let mut window = pplns_window
-            .write()
-            .expect("PPLNS window lock poisoned on write");
-
-        let window_weights = window
-            .get_distribution_from_start_hash(share.header.prev_share_blockhash, chain_store_handle)
+        let expected_outputs = {
+            validate_no_header_cuts(&share.header)?;
+            let sats = bitcoin_coinbase_value(&share.bitcoin_coinbase)?;
+            cached_outputs(
+                &pplns_window,
+                chain_store_handle,
+                share.header.prev_share_blockhash,
+                sats,
+                false,
+            )
             .map_err(|error| match error {
                 // The anchor is below the confirmed entries this node's window
                 // retains, and the window's oldest entry only moves forward
@@ -656,20 +672,8 @@ impl DefaultShareValidator {
                 WindowError::ReadFailure(_) => ValidationError::recoverable(format!(
                     "Failed to resolve PPLNS window from prev_share_blockhash: {error}"
                 )),
-            })?;
-
-        // The total paid out is the bitcoin coinbase's own output total. The
-        // admission gate has matched the coinbase to the proof of work, so this
-        // is what the miner committed to; the rebuild below checks the payouts
-        // divide it as the PPLNS window says.
-        let coinbase_value = bitcoin_coinbase_value(&share.bitcoin_coinbase)?;
-
-        let expected_outputs = Self::build_expected_outputs(
-            &share.header,
-            &window_weights,
-            coinbase_value,
-            &PayeeLimits::for_network(window.network()),
-        )?;
+            })?
+        };
         let expected_commitment_hash = ShareCommitment::from_share_block(share).hash();
 
         // The aux flags, extranonce, nanosecond timestamp, pool signature and
@@ -722,6 +726,7 @@ impl DefaultShareValidator {
     ///
     /// Rejects any share header with forbidden donation or fee cut fields, and
     /// returns an error when the PPLNS window is empty (bootstrap phase).
+    #[cfg(test)]
     fn build_expected_outputs(
         share_header: &ShareHeader,
         window_weights: &WindowWeights,
@@ -998,8 +1003,11 @@ impl ShareValidator for DefaultShareValidator {
         let current_time = time_provider.seconds_since_epoch();
         let share_timestamp = share.header.time as u64;
 
+        // B2: A share stamped ahead of local time is Recoverable, not permanently
+        // Invalid, so slight clock skew between nodes can never permanently split
+        // the share chain.
         if share_timestamp > current_time + MAX_FUTURE_TIME_SECS {
-            return Err(ValidationError::consensus(format!(
+            return Err(ValidationError::recoverable(format!(
                 "Share timestamp {share_timestamp} is more than {MAX_FUTURE_TIME_SECS} seconds ahead of local time {current_time}"
             )));
         }
@@ -1138,7 +1146,9 @@ mockall::mock! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounting::payout::sharechain_pplns::pplns_window::PPLNS_WINDOW_SHARES;
+    use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_DEPTH;
+    use crate::store::prune_blocks::prune_height_for_tip;
+
     use crate::shares::payee::Payee;
     use crate::shares::share_commitment::ShareCommitment;
     use crate::shares::witness_commitment::WitnessCommitment;
@@ -1161,6 +1171,24 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
     use std::time::SystemTime;
+
+    #[test]
+    fn cold_sync_pads_three_heights_and_never_requires_a_pruned_uncle() {
+        let tip = 300_000;
+        let first = tip - PAYOUT_DEPTH as u32 + 1;
+        assert!(!is_within_payout_depth(first - 4, tip));
+        assert!(is_within_payout_depth(first - 3, tip));
+        assert!(is_within_payout_depth(first - 2, tip));
+        assert!(is_within_payout_depth(first - 1, tip));
+        assert!(is_within_payout_depth(first, tip));
+        assert!(is_within_payout_depth(first + 1, tip));
+        assert!(is_within_payout_depth(first + 2, tip));
+        assert!(is_within_payout_depth(first + 3, tip));
+        let prune_depth = PRUNE_DEPTH as u32;
+        assert_eq!(prune_height_for_tip(prune_depth), 0);
+        assert_eq!(prune_height_for_tip(prune_depth + 1), 1);
+        assert!(first - 6 >= prune_height_for_tip(tip));
+    }
 
     fn validator() -> DefaultShareValidator {
         DefaultShareValidator::new(PoolDifficulty::default())
@@ -1383,17 +1411,43 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_uncles_valid() {
-        let mut chain_store_handle = ChainStoreHandle::default();
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .nonce(558)
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .build();
+        let parent_hash = parent.block_hash();
 
-        let uncle1 = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_G).build();
-        let uncle2 = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_2G).build();
-        let uncle3 = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_3G).build();
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
+
+        let uncle1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_G)
+            .build();
+        let uncle2 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_2G)
+            .build();
+        let uncle3 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_3G)
+            .build();
 
         // All uncles exist
         chain_store_handle
             .expect_share_block_exists()
             .returning(|_| true);
-        // Parent (all-zeros) at height 20 -> nephew at 21; uncles at 20 (depth 1).
         chain_store_handle
             .expect_get_block_metadata_batch()
             .returning(|hashes| {
@@ -1404,6 +1458,7 @@ mod tests {
             });
 
         let valid_share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
             .uncles(vec![
                 uncle1.block_hash(),
                 uncle2.block_hash(),
@@ -1495,12 +1550,32 @@ mod tests {
     /// waiting on data nothing will ever request.
     #[tokio::test]
     async fn test_validate_uncles_does_not_require_uncle_bodies() {
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .nonce(558)
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .build();
+        let parent_hash = parent.block_hash();
+
         let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
         chain_store_handle.expect_share_block_exists().never();
 
-        let uncle = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_G).build();
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_G)
+            .build();
         let uncle_hash = uncle.block_hash();
-        // Parent (all-zeros) at height 20 -> nephew at 21; uncle at 20.
         chain_store_handle
             .expect_get_block_metadata_batch()
             .returning(|hashes| {
@@ -1511,6 +1586,7 @@ mod tests {
             });
 
         let share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
             .uncles(vec![uncle_hash])
             .miner_pubkey(PUBKEY_2G)
             .build();
@@ -1605,19 +1681,83 @@ mod tests {
         assert!(error.to_string().contains("metadata not found"));
     }
 
+    #[test]
+    fn uncle_at_allowed_height_with_foreign_parent_fails_consensus() {
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .nonce(558)
+            .build();
+        let foreign = TestShareBlockBuilder::new().nonce(559).build();
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(foreign.block_hash().to_string())
+            .nonce(560)
+            .build();
+        let parent_hash = parent.block_hash();
+        let uncle_hash = uncle.block_hash();
+        let nephew = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
+            .uncles(vec![uncle_hash])
+            .build();
+        let mut store = ChainStoreHandle::default();
+        store.expect_get_block_metadata_batch().returning(move |_| {
+            Ok(vec![
+                (parent_hash, metadata_at_height(20)),
+                (uncle_hash, metadata_at_height(20)),
+            ])
+        });
+        store.expect_get_share_header().returning(move |hash| {
+            if *hash == parent_hash {
+                Ok(parent.header.clone())
+            } else if *hash == uncle_hash {
+                Ok(uncle.header.clone())
+            } else {
+                assert_eq!(*hash, fork.block_hash());
+                Ok(fork.header.clone())
+            }
+        });
+        let error = validator()
+            .validate_uncles(&nephew.header, &store)
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(
+            error
+                .to_string()
+                .contains("parent is not on nephew ancestry")
+        );
+    }
+
     #[tokio::test]
     async fn test_validate_uncles_allows_non_ancestor() {
-        let mut chain_store_handle = ChainStoreHandle::default();
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .nonce(558)
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .build();
+        let parent_hash = parent.block_hash();
 
-        let uncle = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_G).build();
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
+
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_G)
+            .build();
         let uncle_hash = uncle.block_hash();
 
         chain_store_handle
             .expect_share_block_exists()
             .returning(|_| true);
-        // Parent (all-zeros) at height 20 -> nephew at 21; uncle at 20 (depth 1).
-        // The parent is the genesis sentinel, so the nephew has no stored
-        // ancestors and the uncle is trivially not an ancestor.
         chain_store_handle
             .expect_get_block_metadata_batch()
             .returning(|hashes| {
@@ -1628,6 +1768,7 @@ mod tests {
             });
 
         let share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
             .uncles(vec![uncle_hash])
             .miner_pubkey(PUBKEY_2G)
             .build();
@@ -1719,15 +1860,48 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_uncles_allows_max_depth_boundary() {
-        let mut chain_store_handle = ChainStoreHandle::default();
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let lower = TestShareBlockBuilder::new()
+            .nonce(556)
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .build();
+        let middle = TestShareBlockBuilder::new()
+            .nonce(557)
+            .prev_share_blockhash(lower.block_hash().to_string())
+            .build();
+        let parent = TestShareBlockBuilder::new()
+            .nonce(558)
+            .prev_share_blockhash(middle.block_hash().to_string())
+            .build();
+        let parent_hash = parent.block_hash();
 
-        let uncle = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_G).build();
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(PUBKEY_G)
+            .build();
         let uncle_hash = uncle.block_hash();
+        let mut chain_store_handle = ChainStoreHandle::default();
+        chain_store_handle.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else if *hash == lower.block_hash() {
+                    Ok(lower.header.clone())
+                } else if *hash == middle.block_hash() {
+                    Ok(middle.header.clone())
+                } else if *hash == uncle_hash {
+                    Ok(uncle.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
 
         chain_store_handle
             .expect_share_block_exists()
             .returning(|_| true);
-        // Parent (all-zeros) at height 20 -> nephew at 21; uncle at 18 is
         // exactly MAX_UNCLES_DEPTH (3) heights below, the deepest allowed.
         chain_store_handle
             .expect_get_block_metadata_batch()
@@ -1742,6 +1916,7 @@ mod tests {
             });
 
         let valid_share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
             .uncles(vec![uncle_hash])
             .miner_pubkey(PUBKEY_G)
             .build();
@@ -1896,9 +2071,16 @@ mod tests {
 
         // parent (h:20) has two children, both at h:21, both listing the
         // uncle (h:20, the parent's sibling).
-        let parent = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_G).build();
+        let grandparent = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .prev_share_blockhash(grandparent.block_hash().to_string())
+            .miner_pubkey(PUBKEY_G)
+            .build();
         let parent_hash = parent.block_hash();
-        let uncle = TestShareBlockBuilder::new().miner_pubkey(PUBKEY_2G).build();
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(grandparent.block_hash().to_string())
+            .miner_pubkey(PUBKEY_2G)
+            .build();
         let uncle_hash = uncle.block_hash();
 
         chain_store_handle
@@ -1912,11 +2094,19 @@ mod tests {
                     .map(|hash| (*hash, metadata_at_height(20)))
                     .collect())
             });
-        // Ancestry walk: parent -> genesis sentinel.
+        // Ancestry walk: parent -> grandparent -> genesis sentinel.
         let parent_header = parent.header.clone();
         chain_store_handle
             .expect_get_share_header()
-            .returning(move |_| Ok(parent_header.clone()));
+            .returning(move |hash| {
+                if *hash == grandparent.block_hash() {
+                    Ok(grandparent.header.clone())
+                } else if *hash == uncle_hash {
+                    Ok(uncle.header.clone())
+                } else {
+                    Ok(parent_header.clone())
+                }
+            });
 
         let first_nephew = TestShareBlockBuilder::new()
             .prev_share_blockhash(parent_hash.to_string())
@@ -1986,7 +2176,9 @@ mod tests {
         chain_store_handle
             .expect_get_share_header()
             .returning(move |hash| {
-                if *hash == winning_nephew_hash {
+                if *hash == losing_nephew_hash {
+                    Ok(losing_nephew.header.clone())
+                } else if *hash == winning_nephew_hash {
                     Ok(winning_nephew_header.clone())
                 } else {
                     Ok(parent_header.clone())
@@ -2295,38 +2487,25 @@ mod tests {
         // Window weight 1,250,000: the payee has 1,000,000 of it, the dust
         // payee 1 (250 sats of 312,500,010, below 546), and the fallback the
         // rest, so the fallback is paid for 250,000.
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let fallback_clone = fallback.clone();
-        let payee_clone = payee.clone();
-        let dust_payee_clone = dust_payee.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Ok(WindowWeights {
-                    weights: HashMap::from([
-                        (fallback_clone.clone(), 249_999u128),
-                        (payee_clone.clone(), 1_000_000),
-                        (dust_payee_clone.clone(), 1),
-                    ]),
-                    contributions: HashMap::from([
-                        (
-                            payee_clone.clone(),
-                            HashMap::from([(fallback_clone.clone(), 1_000_000u128)]),
-                        ),
-                        (
-                            dust_payee_clone.clone(),
-                            HashMap::from([(fallback_clone.clone(), 1u128)]),
-                        ),
-                    ]),
-                    fallbacks: std::collections::HashSet::from([fallback_clone.clone()]),
-                })
-            });
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        let mut listed = vec![
+            Payee {
+                script: payee.script_pubkey(),
+                part: 3_435_973_837,
+            },
+            Payee {
+                script: dust_payee.script_pubkey(),
+                part: 3_436,
+            },
+        ];
+        listed.sort_by(|left, right| left.script.cmp(&right.script));
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            0,
+            &fallback,
+            125_000,
+            &listed,
+        );
 
         let validator = validator();
         validator
@@ -2338,7 +2517,7 @@ mod tests {
         let result = validator.validate_bitcoin_payout(
             &share_block,
             &ChainStoreHandle::default(),
-            Arc::new(RwLock::new(mock_window)),
+            Arc::new(RwLock::new(window)),
         );
         assert!(
             result.is_ok(),
@@ -2727,22 +2906,17 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        // Mock PplnsWindow returning matching 60/40 distribution
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        let addr_b_clone = address_b.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                let mut distribution = HashMap::with_capacity(2);
-                distribution.insert(addr_a_clone.clone(), 600u128);
-                distribution.insert(addr_b_clone.clone(), 400u128);
-                Ok(WindowWeights::without_lists(distribution))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(BlockHash::from_byte_array([42; 32]), 0, &address_b, 40, &[]);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            1,
+            &address_a,
+            60,
+            &[],
+        );
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());
         let result = validator.validate_bitcoin_payout(
@@ -2800,22 +2974,17 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        // Mock PplnsWindow returning 60/40 distribution
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        let addr_b_clone = address_b.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                let mut distribution = HashMap::with_capacity(2);
-                distribution.insert(addr_a_clone.clone(), 600u128);
-                distribution.insert(addr_b_clone.clone(), 400u128);
-                Ok(WindowWeights::without_lists(distribution))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(BlockHash::from_byte_array([42; 32]), 0, &address_b, 40, &[]);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            1,
+            &address_a,
+            60,
+            &[],
+        );
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         // The reconstructed coinbase will have different outputs (60/40)
         // from the 50/50 coinbase the block carries
@@ -2838,21 +3007,15 @@ mod tests {
             .build();
         share_block.header.bitcoin_height = 840_000;
 
-        // Mock PplnsWindow returning empty distribution
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(|_, _| Ok(WindowWeights::default()));
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let window = PplnsWindow::new(Network::Bitcoin);
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         let error = validator()
             .validate_bitcoin_payout(&share_block, &ChainStoreHandle::default(), pplns_window)
             .unwrap_err();
         assert!(
-            error.to_string().contains("empty distribution"),
+            error.to_string().contains("no confirmed entries"),
             "Expected empty distribution error, got: {error}"
         );
     }
@@ -2886,26 +3049,27 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(|_, _| {
-                Err(WindowError::ReadFailure(
-                    "prev_share_blockhash not found in PPLNS window".into(),
-                ))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(
+            BlockHash::from_byte_array([42; 32]),
+            0,
+            &make_test_address(1),
+            10,
+            &[],
+        );
+        let mut store = ChainStoreHandle::default();
+        store
+            .expect_get_share_header()
+            .once()
+            .returning(|_| Err(StoreError::NotFound("unknown anchor".into())));
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         let error = validator()
-            .validate_bitcoin_payout(&share_block, &ChainStoreHandle::default(), pplns_window)
+            .validate_bitcoin_payout(&share_block, &store, pplns_window)
             .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("prev_share_blockhash not found in PPLNS window"),
+            error.to_string().contains("unknown anchor"),
             "Expected PPLNS window miss error, got: {error}"
         );
         assert_eq!(
@@ -2925,25 +3089,14 @@ mod tests {
         share_block.header.bitcoin_height = 840_000;
 
         let anchor = share_block.header.prev_share_blockhash;
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Err(WindowError::InsufficientEntries {
-                    anchor,
-                    oldest_cached_height: 5_000,
-                    max_window_shares: PPLNS_WINDOW_SHARES,
-                })
-            });
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(anchor, 5000, &make_test_address(1), 10, &[]);
 
         let error = validator()
             .validate_bitcoin_payout(
                 &share_block,
                 &ChainStoreHandle::default(),
-                Arc::new(RwLock::new(mock_window)),
+                Arc::new(RwLock::new(window)),
             )
             .unwrap_err();
         assert_eq!(error.kind(), FailureKind::Unresolvable);
@@ -3025,24 +3178,19 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Ok(WindowWeights::without_lists(HashMap::from([(
-                    addr_a_clone.clone(),
-                    1000u128,
-                )])))
-            });
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            0,
+            &address_a,
+            100,
+            &[],
+        );
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
             &ChainStoreHandle::default(),
-            Arc::new(RwLock::new(mock_window)),
+            Arc::new(RwLock::new(window)),
         );
         assert!(
             result.is_ok(),
@@ -3082,24 +3230,19 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Ok(WindowWeights::without_lists(HashMap::from([(
-                    addr_a_clone.clone(),
-                    1000u128,
-                )])))
-            });
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            0,
+            &address_a,
+            100,
+            &[],
+        );
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
             &ChainStoreHandle::default(),
-            Arc::new(RwLock::new(mock_window)),
+            Arc::new(RwLock::new(window)),
         );
         assert!(
             result.is_ok(),
@@ -3141,20 +3284,16 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Ok(WindowWeights::without_lists(HashMap::from([(
-                    addr_a_clone.clone(),
-                    100u128,
-                )])))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            0,
+            &address_a,
+            100,
+            &[],
+        );
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         // The reconstructed coinbase will also have 1 sat to address_a,
         // so merkle roots should match and validation should pass
@@ -3240,21 +3379,9 @@ mod tests {
         share_block.header.bitcoin_header.merkle_root = coinbase_tx.compute_txid().into();
         share_block.bitcoin_coinbase = coinbase_tx;
 
-        let mut mock_window = PplnsWindow::default();
-        mock_window.expect_network().return_const(Network::Signet);
-        let miner_a_clone = miner_a.clone();
-        let miner_b_clone = miner_b.clone();
-        let miner_c_clone = miner_c.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                let mut distribution = HashMap::with_capacity(3);
-                distribution.insert(miner_a_clone.clone(), 500u128);
-                distribution.insert(miner_b_clone.clone(), 300u128);
-                distribution.insert(miner_c_clone.clone(), 200u128);
-                Ok(WindowWeights::without_lists(distribution))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let window = PplnsWindow::new(Network::Bitcoin);
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());
         let error = validator
@@ -3333,20 +3460,16 @@ mod tests {
             .collect();
 
         // Mock PplnsWindow returning 100% to address_a
-        let mut mock_window = PplnsWindow::default();
-        mock_window
-            .expect_network()
-            .return_const(bitcoin::Network::Signet);
-        let addr_a_clone = address_a.clone();
-        mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
-                Ok(WindowWeights::without_lists(HashMap::from([(
-                    addr_a_clone.clone(),
-                    1000u128,
-                )])))
-            });
-        let pplns_window = Arc::new(RwLock::new(mock_window));
+        let mut window = PplnsWindow::new(Network::Bitcoin);
+        window.push_test_share(
+            share_block.header.prev_share_blockhash,
+            0,
+            &address_a,
+            100,
+            &[],
+        );
+
+        let pplns_window = Arc::new(RwLock::new(window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());
         let result = validator.validate_bitcoin_payout(
@@ -3535,7 +3658,7 @@ mod tests {
     fn test_is_in_pplns_zone_within_pplns_depth() {
         // Block just inside PPLNS zone
         let tip = 300_000u32;
-        let pplns_boundary = tip - PAYOUT_DEPTH as u32;
+        let pplns_boundary = tip - PAYOUT_DEPTH as u32 - MAX_UNCLES_DEPTH as u32;
         assert!(is_within_payout_depth(pplns_boundary + 1, tip));
     }
 
@@ -3543,14 +3666,14 @@ mod tests {
     fn test_is_in_pplns_zone_at_boundary_is_prune_zone() {
         // Block exactly at boundary is NOT in PPLNS zone (prune zone)
         let tip = 300_000u32;
-        let pplns_boundary = tip - PAYOUT_DEPTH as u32;
+        let pplns_boundary = tip - PAYOUT_DEPTH as u32 - MAX_UNCLES_DEPTH as u32;
         assert!(!is_within_payout_depth(pplns_boundary, tip));
     }
 
     #[test]
     fn test_is_in_pplns_zone_below_boundary_is_prune_zone() {
         let tip = 300_000u32;
-        let pplns_boundary = tip - PAYOUT_DEPTH as u32;
+        let pplns_boundary = tip - PAYOUT_DEPTH as u32 - MAX_UNCLES_DEPTH as u32;
         assert!(!is_within_payout_depth(pplns_boundary - 1, tip));
     }
 
@@ -3627,5 +3750,109 @@ mod tests {
             result.unwrap_err().contains("disk failure"),
             "Expected database error to propagate"
         );
+    }
+
+    #[tokio::test]
+    async fn test_validate_uncles_independent_of_local_uncle_status() {
+        let fork = TestShareBlockBuilder::new().nonce(555).build();
+        let parent = TestShareBlockBuilder::new()
+            .nonce(558)
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .build();
+        let parent_hash = parent.block_hash();
+
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(fork.block_hash().to_string())
+            .miner_pubkey(crate::test_utils::PUBKEY_G)
+            .build();
+        let uncle_hash = uncle.block_hash();
+        let nephew = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
+            .uncles(vec![uncle_hash])
+            .miner_pubkey(crate::test_utils::PUBKEY_2G)
+            .build();
+
+        let mut store_header_valid = ChainStoreHandle::default();
+        store_header_valid.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
+        store_header_valid
+            .expect_share_block_exists()
+            .returning(|_| true);
+        store_header_valid
+            .expect_get_block_metadata_batch()
+            .returning(move |hashes| {
+                Ok(hashes
+                    .iter()
+                    .map(|hash| {
+                        let mut metadata = metadata_at_height(20);
+                        if *hash == uncle_hash {
+                            metadata.status = Status::HeaderValid;
+                        }
+                        (*hash, metadata)
+                    })
+                    .collect())
+            });
+        let before = validator().validate_uncles(&nephew.header, &store_header_valid);
+
+        let mut store_invalid = ChainStoreHandle::default();
+        store_invalid.expect_get_share_header().returning({
+            let fork = fork.clone();
+            let parent = parent.clone();
+            move |hash| {
+                if *hash == fork.block_hash() {
+                    Ok(fork.header.clone())
+                } else {
+                    Ok(parent.header.clone())
+                }
+            }
+        });
+        store_invalid
+            .expect_share_block_exists()
+            .returning(|_| true);
+        store_invalid
+            .expect_get_block_metadata_batch()
+            .returning(move |hashes| {
+                Ok(hashes
+                    .iter()
+                    .map(|hash| {
+                        let mut metadata = metadata_at_height(20);
+                        if *hash == uncle_hash {
+                            metadata.status = Status::Invalid;
+                        }
+                        (*hash, metadata)
+                    })
+                    .collect())
+            });
+        let after = validator().validate_uncles(&nephew.header, &store_invalid);
+
+        assert!(before.is_ok());
+        assert!(
+            after.is_ok(),
+            "nephew validity must not depend on local uncle status"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_timestamp_future_is_recoverable() {
+        let share = TestShareBlockBuilder::new()
+            .miner_pubkey(crate::test_utils::PUBKEY_2G)
+            .build();
+        let mut time_provider = TestTimeProvider::new(SystemTime::now());
+        let local_time = share.header.time as u64 - 86_400;
+        time_provider.set_time(bitcoin::absolute::Time::from_consensus(local_time as u32).unwrap());
+        let chain_store_handle = ChainStoreHandle::default();
+        let error = validator()
+            .validate_timestamp(&share, &chain_store_handle, &time_provider)
+            .unwrap_err();
+        assert!(matches!(error.kind, FailureKind::Recoverable));
     }
 }

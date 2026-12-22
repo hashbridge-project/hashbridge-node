@@ -7,7 +7,9 @@ use super::{ColumnFamily, Store, writer::StoreError};
 use crate::shares::payee::{Payee, decode_payees, encode_payees};
 use crate::shares::share_block::{MerkleBranches, ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::store::block_tx_metadata::ChainMembership;
-use crate::store::block_tx_metadata::Status::{BlockValid, HeaderValid, Invalid, Pending};
+use crate::store::block_tx_metadata::Status::{
+    AssumedValid, BlockValid, HeaderValid, Invalid, Pending,
+};
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
 use bitcoin::TxMerkleNode;
@@ -659,10 +661,20 @@ impl Store {
         blockhash: &BlockHash,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<(), StoreError> {
+        self.record_validation(blockhash, true, batch)
+    }
+
+    /// Never downgrade a proven full validation when the zone advances.
+    pub(crate) fn record_validation(
+        &self,
+        blockhash: &BlockHash,
+        full: bool,
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<(), StoreError> {
         let mut metadata = self.get_block_metadata(blockhash)?;
         match metadata.status {
-            HeaderValid => {
-                metadata.status = BlockValid;
+            HeaderValid | AssumedValid => {
+                metadata.status = if full { BlockValid } else { AssumedValid };
                 self.update_block_metadata(blockhash, &metadata, batch)?;
                 Ok(())
             }

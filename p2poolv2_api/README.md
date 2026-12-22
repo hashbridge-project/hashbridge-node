@@ -11,14 +11,48 @@ section of the configuration file.
 
 ## Authentication
 
-All REST endpoints are protected by optional HTTP Basic authentication.
-When `auth_user` and `auth_token` are set in the `[api]` config
-section, every request must include a valid `Authorization: Basic
-<base64(user:password)>` header. If no credentials are configured,
-all endpoints are accessible without authentication.
+Health and chain reads are public. All requests to `/metrics`, `/peers`
+and `/blocked_ips` require HTTP Basic authentication. Set both
+`auth_user` and `auth_token` in `[api]` to enable these routes. If either
+is absent, the server returns 401 even on loopback. Configure Prometheus
+with the matching username and password.
 
 Use the `p2poolv2_cli gen-auth` command to generate a salted HMAC
 token suitable for the config file.
+
+## Request limits
+
+All routes share a limit of 64 active handlers. Additional requests
+receive 503. Each client IP can burst to 100 requests and recovers one
+request every 50 ms (20 per second). An empty bucket returns 429.
+The node retains the 4096 most recently used IP buckets. A handler that
+exceeds 10 seconds returns 504. A pending database read keeps its slot
+until it finishes.
+
+By default the TCP peer determines the client IP. List the reverse proxies
+that may name the client in `[api].trusted_proxies`, as IP addresses or
+CIDRs:
+
+```toml
+[api]
+trusted_proxies = ["172.18.0.5"]
+```
+
+`trust_loopback_proxy = true` also trusts `127.0.0.0/8` and `::1/128`. A
+malformed entry, or a network covering every address, stops the config from
+loading.
+
+A trusted proxy must overwrite `X-Forwarded-For` or append the actual
+client address as the last entry. The node reads the header from the right
+and charges the first address that is not a trusted proxy, so entries a
+client puts in front have no effect. A malformed entry, or a chain of only
+trusted proxies, counts against the farthest trusted proxy reached. If the
+header is absent, the node uses `X-Real-IP`, which the proxy must overwrite
+or strip. Both headers are ignored from any other peer.
+
+List exact proxy addresses where possible. Every host in a trusted range
+can choose the address it is charged as. A whole Docker network includes
+its bridge gateway, the source address Docker may give outside clients.
 
 ## Endpoints
 
@@ -36,7 +70,12 @@ accounting: hubs mine over the hub link and run their own front end.
 
 ### GET /health
 
-Returns `"OK"`. Useful for liveness checks.
+Returns HTTP 200 and `{"ok":true,"reason":null}` when healthy.
+A header-validated fork that cannot be resolved and has retained a work
+lead over the confirmed tip for 30 seconds latches HTTP 503 with
+`{"ok":false,"reason":"unresolvable_heavier_fork"}` until restart. Both responses also include the compiled integer fields
+ruleset_version, max_payees and max_uncles so a hub can check its manifest.
+Investigate the competing chain before resuming mining.
 
 ### GET /metrics
 
@@ -162,7 +201,8 @@ Returns the list of currently connected peers.
 
 ## Error responses
 
-All endpoints return errors as JSON with an `error` field:
+Endpoint errors can include a JSON `error` field. Authentication and
+request limits can return a status code with an empty body.
 
 ```json
 {"error": "description of the problem"}

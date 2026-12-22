@@ -30,6 +30,7 @@ use tracing::{debug, error, warn};
 /// complete, validates ASERT difficulty, stores them, and sends them to
 /// the validation worker.
 pub async fn handle_share_block(
+    peer: Option<libp2p::PeerId>,
     share_block: ShareBlock,
     chain_store_handle: &ChainStoreHandle,
     validation_tx: ValidationSender,
@@ -41,21 +42,31 @@ pub async fn handle_share_block(
 
     let block_hash = share_block.block_hash();
 
-    // Notify the block fetcher unconditionally so it clears any
-    // in-flight request for this hash. This must happen regardless of
-    // whether the block is new, duplicate, or invalid -- otherwise
-    // the fetcher times out and retries forever.
-    let _ = block_fetcher_handle
-        .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
-        .await;
+    // For new network bodies the receiver samples provenance before
+    // completion. Invalid copies leave the genuine request retryable.
+    let stored = chain_store_handle.share_block_exists(&block_hash);
+    if stored || peer.is_none() {
+        let _ = block_fetcher_handle
+            .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+            .await;
+    }
 
-    // Block already stored: skip the add but re-trigger validation if
-    // the block has not been confirmed yet. This handles the case where
-    // the process restarted after storing a block but before validation
-    // completed.
-    if chain_store_handle.share_block_exists(&block_hash) {
-        if !chain_store_handle.is_block_confirmed(&block_hash) {
-            debug!("Share block {block_hash} in store but not confirmed, re-sending to validation");
+    // Block already stored: skip re-validation if it already reached a terminal
+    // verdict (BlockValid or Invalid) or is confirmed (B4). Only re-queue
+    // HeaderValid shares that have not been validated yet (e.g. after restart).
+    if stored {
+        let already_decided = chain_store_handle.is_block_confirmed(&block_hash)
+            || matches!(
+                chain_store_handle
+                    .get_block_metadata(&block_hash)
+                    .map(|m| m.status),
+                Ok(crate::store::block_tx_metadata::Status::BlockValid
+                    | crate::store::block_tx_metadata::Status::Invalid)
+            );
+        if !already_decided {
+            debug!(
+                "Share block {block_hash} in store with undecided status, re-sending to validation"
+            );
             if let Err(send_error) = validation_tx
                 .send(ValidationEvent::ValidateBlockHash(block_hash))
                 .await
@@ -63,7 +74,7 @@ pub async fn handle_share_block(
                 error!("Failed to re-send block to validation worker: {send_error}");
             }
         } else {
-            debug!("Share block {block_hash} already confirmed, skipping");
+            debug!("Share block {block_hash} already validated/confirmed, skipping");
         }
         return Ok(());
     }
@@ -110,6 +121,7 @@ pub async fn handle_share_block(
     let (result_tx, result_rx) = oneshot::channel();
     if let Err(send_error) = block_receiver_handle
         .send(BlockReceiverEvent::ShareBlockReceived {
+            peer,
             share_block,
             result_tx,
         })
@@ -205,6 +217,7 @@ mod tests {
         });
 
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -252,6 +265,7 @@ mod tests {
             _block_fetcher_rx,
         ) = test_handles();
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -285,6 +299,17 @@ mod tests {
             .expect_is_block_confirmed()
             .with(eq(block_hash))
             .returning(|_| false);
+        chain_store_handle
+            .expect_get_block_metadata()
+            .with(eq(block_hash))
+            .returning(|_| {
+                Ok(crate::store::block_tx_metadata::BlockMetadata {
+                    expected_height: Some(1),
+                    chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                    status: crate::store::block_tx_metadata::Status::HeaderValid,
+                    chain: crate::store::block_tx_metadata::ChainMembership::None,
+                })
+            });
 
         let mock_validator = MockDefaultShareValidator::default();
 
@@ -296,6 +321,7 @@ mod tests {
             _block_fetcher_rx,
         ) = test_handles();
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -315,6 +341,114 @@ mod tests {
                 panic!("Expected ValidateBlockHash, got ValidateShareBlock")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_handle_share_block_block_valid_duplicate_skips() {
+        let mut chain_store_handle = ChainStoreHandle::default();
+        let test_data = load_share_headers_test_data();
+        let header: ShareHeader =
+            serde_json::from_value(test_data["valid_header"].clone()).unwrap();
+        let share_block = empty_share_block_from_header(header);
+        let block_hash = share_block.block_hash();
+
+        chain_store_handle
+            .expect_share_block_exists()
+            .with(eq(block_hash))
+            .returning(|_| true);
+        chain_store_handle
+            .expect_is_block_confirmed()
+            .with(eq(block_hash))
+            .returning(|_| false);
+        chain_store_handle
+            .expect_get_block_metadata()
+            .with(eq(block_hash))
+            .returning(|_| {
+                Ok(crate::store::block_tx_metadata::BlockMetadata {
+                    expected_height: Some(1),
+                    chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                    status: crate::store::block_tx_metadata::Status::BlockValid,
+                    chain: crate::store::block_tx_metadata::ChainMembership::None,
+                })
+            });
+
+        let mock_validator = MockDefaultShareValidator::default();
+        let (
+            validation_tx,
+            mut validation_rx,
+            block_receiver_handle,
+            block_fetcher_handle,
+            _block_fetcher_rx,
+        ) = test_handles();
+        let result = handle_share_block(
+            None,
+            share_block,
+            &chain_store_handle,
+            validation_tx,
+            &block_receiver_handle,
+            &block_fetcher_handle,
+            &mock_validator,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            validation_rx.try_recv().is_err(),
+            "No validation event expected for already BlockValid duplicate"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_share_block_invalid_duplicate_skips() {
+        let mut chain_store_handle = ChainStoreHandle::default();
+        let test_data = load_share_headers_test_data();
+        let header: ShareHeader =
+            serde_json::from_value(test_data["valid_header"].clone()).unwrap();
+        let share_block = empty_share_block_from_header(header);
+        let block_hash = share_block.block_hash();
+
+        chain_store_handle
+            .expect_share_block_exists()
+            .with(eq(block_hash))
+            .returning(|_| true);
+        chain_store_handle
+            .expect_is_block_confirmed()
+            .with(eq(block_hash))
+            .returning(|_| false);
+        chain_store_handle
+            .expect_get_block_metadata()
+            .with(eq(block_hash))
+            .returning(|_| {
+                Ok(crate::store::block_tx_metadata::BlockMetadata {
+                    expected_height: Some(1),
+                    chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                    status: crate::store::block_tx_metadata::Status::Invalid,
+                    chain: crate::store::block_tx_metadata::ChainMembership::None,
+                })
+            });
+
+        let mock_validator = MockDefaultShareValidator::default();
+        let (
+            validation_tx,
+            mut validation_rx,
+            block_receiver_handle,
+            block_fetcher_handle,
+            _block_fetcher_rx,
+        ) = test_handles();
+        let result = handle_share_block(
+            None,
+            share_block,
+            &chain_store_handle,
+            validation_tx,
+            &block_receiver_handle,
+            &block_fetcher_handle,
+            &mock_validator,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            validation_rx.try_recv().is_err(),
+            "No validation event expected for already Invalid duplicate"
+        );
     }
 
     #[tokio::test]
@@ -349,6 +483,7 @@ mod tests {
             mut block_fetcher_rx,
         ) = test_handles();
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -428,6 +563,7 @@ mod tests {
         let (block_fetcher_handle, _block_fetcher_rx) = create_block_fetcher_channel();
 
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -486,6 +622,7 @@ mod tests {
         let (block_fetcher_handle, _block_fetcher_rx) = create_block_fetcher_channel();
 
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -542,6 +679,7 @@ mod tests {
         let (block_fetcher_handle, mut block_fetcher_rx) = create_block_fetcher_channel();
 
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,
@@ -604,6 +742,7 @@ mod tests {
             mut block_fetcher_rx,
         ) = test_handles();
         let result = handle_share_block(
+            None,
             share_block,
             &chain_store_handle,
             validation_tx,

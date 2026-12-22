@@ -76,16 +76,16 @@ fn validate_password(password: &str, stored_token: &str) -> bool {
         .into()
 }
 
-/// Authentication middleware that checks for valid Basic authentication
+/// Require Basic authentication on admin routes, even on a local listener.
+/// Missing or incomplete server credentials disable admin access.
 pub(crate) async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    // If no auth is configured, allow all requests
     let (Some(expected_user), Some(expected_token)) = (&state.auth_user, &state.auth_token) else {
-        return Ok(next.run(request).await);
+        return Err(StatusCode::UNAUTHORIZED);
     };
 
     // Get Authorization header

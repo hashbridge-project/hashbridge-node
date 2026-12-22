@@ -11,16 +11,34 @@ use bitcoin::blockdata::block::Block;
 use bitcoindrpc::BitcoindRpcClient;
 use tracing::{error, info};
 
-/// Submit block to bitcoind using the shared RPC client.
+/// Submit block to bitcoind with short retries so a transient RPC blip does not
+/// drop a found Bitcoin block (B7).
 pub async fn submit_block(block: &Block, bitcoindrpc_client: &BitcoindRpcClient) {
-    info!(
-        "Submitting block to bitcoind: {:?}",
-        block.header.block_hash()
-    );
-    match bitcoindrpc_client.submit_block(block).await {
-        Ok(_) => info!("Block submitted successfully"),
-        Err(e) => error!("Failed to submit block: {}", e),
+    let hash = block.header.block_hash();
+    info!("Submitting block to bitcoind: {:?}", hash);
+    let delays_ms = [100u64, 250, 500, 1000];
+    for attempt in 0..=delays_ms.len() {
+        match bitcoindrpc_client.submit_block(block).await {
+            Ok(_) => {
+                info!(
+                    "Block {hash} submitted successfully (attempt {})",
+                    attempt + 1
+                );
+                return;
+            }
+            Err(e) => {
+                error!(
+                    "Failed to submit block {hash} (attempt {}): {}",
+                    attempt + 1,
+                    e
+                );
+                if let Some(&delay) = delays_ms.get(attempt) {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+            }
+        }
     }
+    error!("ALERT: all submitblock attempts failed for found block {hash}");
 }
 
 /// Build full block from header, coinbase and blocktemplate

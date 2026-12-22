@@ -26,12 +26,7 @@ pub const PARTS_PER_SHARE: u64 = 1 << 32;
 /// Longest payee script: a P2WSH or P2TR output script.
 pub const MAX_PAYEE_SCRIPT_LENGTH: usize = 34;
 
-/// Most entries a payee list may have (TDR 05 section 5).
-///
-/// The same on every network, so the decoder and the body check, which have
-/// no network, use it directly. `PayeeLimits::for_network` is the one place
-/// the parameters are looked up by network; they move to `params.toml` later.
-pub const MAX_PAYEES: usize = 256;
+pub use crate::config::rules::MAX_PAYEES;
 
 /// Most payee outputs a coinbase keeps before the fold caps them (TDR 05 section 5).
 pub const MAX_OUTPUTS: usize = 500;
@@ -120,8 +115,15 @@ pub fn encode_payees<W: bitcoin::io::Write + ?Sized>(
 pub fn decode_payees<R: bitcoin::io::Read + ?Sized>(
     reader: &mut R,
 ) -> Result<Vec<Payee>, encode::Error> {
+    decode_with_limit(reader, MAX_PAYEES)
+}
+
+fn decode_with_limit<R: bitcoin::io::Read + ?Sized>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<Payee>, encode::Error> {
     let count = VarInt::consensus_decode(reader)?.0;
-    if count > MAX_PAYEES as u64 {
+    if count > limit as u64 {
         return Err(encode::Error::ParseFailed("payee list too long"));
     }
     let mut payees = Vec::with_capacity(count as usize);
@@ -166,9 +168,13 @@ fn is_payee_script(script: &ScriptBuf) -> bool {
 /// increasing by their bytes (sorted and unique), every part positive, and
 /// the parts summing to at most a whole share.
 pub fn check_payees(payees: &[Payee]) -> Result<(), PayeeListError> {
-    if payees.len() > MAX_PAYEES {
+    check_with_limit(payees, MAX_PAYEES)
+}
+
+fn check_with_limit(payees: &[Payee], limit: usize) -> Result<(), PayeeListError> {
+    if payees.len() > limit {
         return Err(PayeeListError(format!(
-            "Payee list has {} entries, more than {MAX_PAYEES}",
+            "Payee list has {} entries, more than {limit}",
             payees.len()
         )));
     }
@@ -354,7 +360,12 @@ mod tests {
 
         let error = check_payees(&payees).unwrap_err();
 
-        assert!(error.to_string().contains("more than 256"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("more than {MAX_PAYEES}")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -473,8 +484,13 @@ mod tests {
     }
 
     #[derive(Deserialize)]
+    struct DerivedList {
+        output: RootVector,
+    }
+
+    #[derive(Deserialize)]
     struct Vectors {
-        roots: Vec<RootVector>,
+        derive: Vec<DerivedList>,
         checks: Vec<CheckVector>,
     }
 
@@ -489,9 +505,9 @@ mod tests {
     #[test]
     fn test_payee_root_vectors() {
         let vectors = vectors();
-        assert_eq!(vectors.roots.len(), 60);
+        assert_eq!(vectors.derive.len(), 80);
 
-        for (index, vector) in vectors.roots.iter().enumerate() {
+        for (index, vector) in vectors.derive.iter().map(|case| &case.output).enumerate() {
             assert_eq!(
                 payee_root(&vector.list).to_string(),
                 vector.payee_root,
@@ -499,7 +515,7 @@ mod tests {
             );
             let mut encoded = Vec::new();
             encode_payees(&vector.list, &mut encoded).unwrap();
-            let decoded = decode_payees(&mut encoded.as_slice()).unwrap();
+            let decoded = decode_with_limit(&mut encoded.as_slice(), 256).unwrap();
             assert_eq!(decoded, vector.list, "root {index} round trip");
         }
     }
@@ -509,11 +525,11 @@ mod tests {
     #[test]
     fn test_check_payees_vectors() {
         let vectors = vectors();
-        assert_eq!(vectors.checks.len(), 19);
+        assert_eq!(vectors.checks.len(), 23);
 
         for (index, vector) in vectors.checks.iter().enumerate() {
-            assert_eq!(vector.input.max_payees, MAX_PAYEES, "check {index}");
-            let verdict = check_payees(&vector.input.list);
+            assert!(matches!(vector.input.max_payees, 16 | 256), "check {index}");
+            let verdict = check_with_limit(&vector.input.list, vector.input.max_payees);
             match &vector.output.error {
                 None => assert!(verdict.is_ok(), "check {index}: {verdict:?}"),
                 Some(error) => assert!(verdict.is_err(), "check {index}: the hub says {error}"),

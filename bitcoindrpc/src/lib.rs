@@ -127,6 +127,8 @@ impl BitcoindRpcClient {
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| BitcoindRpcError::Other(format!("Failed to create HTTP client: {e}")))?;
 
@@ -322,9 +324,22 @@ impl BitcoindRpcClient {
         // Prepare params for the RPC call
         let params = vec![serde_json::Value::String(block_hex)];
 
-        // Make the RPC request - submitblock returns null on success, or error string on failure
+        // Make the RPC request - submitblock returns null on success, "duplicate" /
+        // "duplicate-inconclusive" when bitcoind already has the block (e.g. on retry
+        // after a client-side timeout), or a rejection string on failure.
         let result: serde_json::Value = self.request("submitblock", params).await?;
-        Ok(result.to_string())
+        if result.is_null()
+            || matches!(
+                result.as_str(),
+                Some("duplicate" | "duplicate-inconclusive")
+            )
+        {
+            Ok(result.as_str().unwrap_or("null").to_string())
+        } else {
+            Err(BitcoindRpcError::Other(format!(
+                "submitblock rejected by bitcoind: {result}"
+            )))
+        }
     }
 }
 
@@ -737,5 +752,40 @@ mod tests {
         } else {
             panic!("Expected BitcoindRpcError::HttpError, got {result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_submit_block_duplicate_is_ok() {
+        let mock_server = MockServer::start().await;
+        let block = bitcoin::Block {
+            header: bitcoin::blockdata::block::Header {
+                version: bitcoin::blockdata::block::Version::from_consensus(1),
+                prev_blockhash: "5e9a183768460fbf56eab199a66057375b424bdca195e7ecc808374365a7ea67"
+                    .parse()
+                    .unwrap(),
+                merkle_root: "277c298e9f1254a59411cfc29f1a88ec6ee12cf4c955044d8bb8a7242cfed919"
+                    .parse()
+                    .unwrap(),
+                time: 1610000000,
+                bits: CompactTarget::from_consensus(503543726),
+                nonce: 12345,
+            },
+            txdata: vec![],
+        };
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "duplicate",
+                "error": null,
+                "id": 0
+            })))
+            .mount(&mock_server)
+            .await;
+        let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
+        let result = client.submit_block(&block).await;
+        assert!(
+            result.is_ok(),
+            "bitcoind already has the block; duplicate must not fail submission: {result:?}"
+        );
     }
 }

@@ -17,6 +17,7 @@ use p2poolv2_lib::config::{
 pub fn default_test_config() -> Config {
     Config {
         network: NetworkConfig {
+            rules: Default::default(),
             listen_address: "/ip4/127.0.0.1/tcp/6891".to_string(),
             dial_peers: vec![],
             max_pending_incoming: 10,
@@ -60,6 +61,8 @@ pub fn default_test_config() -> Config {
             auth_token: None,
             auth_password: None,
             cors_allowed: false,
+            trust_loopback_proxy: false,
+            trusted_proxies: Vec::new(),
         },
         hub_ipc: None,
     }

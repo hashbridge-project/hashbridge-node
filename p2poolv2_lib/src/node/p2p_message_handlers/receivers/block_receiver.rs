@@ -14,7 +14,9 @@ use crate::shares::validation::ShareValidator;
 use crate::store::block_tx_metadata::Status;
 use crate::store::prune_blocks::prune_height_for_tip;
 use crate::store::writer::StoreError;
+use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoin::BlockHash;
+use libp2p::PeerId;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ pub enum BlockReceiverEvent {
     /// A new share block arrived from a peer, after passing DoS
     /// validation (validate_share_header) in handle_share_block.
     ShareBlockReceived {
+        peer: Option<PeerId>,
         share_block: ShareBlock,
         result_tx: oneshot::Sender<Result<(), Box<dyn Error + Send + Sync>>>,
     },
@@ -54,6 +57,7 @@ pub fn create_block_receiver_channel() -> (BlockReceiverHandle, BlockReceiverRec
 /// A share block waiting in the pending set for its ancestors to reach
 /// HeaderValid in the store.
 struct PendingBlock {
+    gossip: Option<PeerId>,
     share_block: ShareBlock,
     approx_bytes: usize,
     received_at: std::time::Instant,
@@ -86,6 +90,8 @@ pub struct BlockReceiver {
     /// Prune height from the last successful candidate tip read, used when
     /// the tip cannot be read.
     last_prune_height: u32,
+    /// Clock used for pre-storage future-timestamp checks (B5).
+    time_provider: Arc<dyn TimeProvider + Send + Sync>,
 }
 
 impl BlockReceiver {
@@ -108,7 +114,18 @@ impl BlockReceiver {
             block_fetcher_handle,
             validation_tx,
             last_prune_height: 0,
+            time_provider: Arc::new(SystemTimeProvider),
         }
+    }
+
+    /// Override the admission clock for unit tests and simulated peers.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn with_time_provider(
+        mut self,
+        time_provider: Arc<dyn TimeProvider + Send + Sync>,
+    ) -> Self {
+        self.time_provider = time_provider;
+        self
     }
 
     /// Number of blocks currently in the pending set.
@@ -181,6 +198,7 @@ impl BlockReceiver {
         self.pending.insert(
             block_hash,
             PendingBlock {
+                gossip: None,
                 share_block,
                 approx_bytes,
                 received_at: std::time::Instant::now(),
@@ -318,6 +336,46 @@ impl BlockReceiver {
         &self,
         share_block: &ShareBlock,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        // B5: Refuse shares stamped beyond MAX_FUTURE_TIME_SECS ahead of local
+        // time before storing them (so future-stamped shares cannot enter RocksDB
+        // as HeaderValid and let attackers mine floor-target children on them).
+        let now_secs = self.time_provider.seconds_since_epoch();
+        let max_allowed_time =
+            now_secs.saturating_add(crate::shares::validation::MAX_FUTURE_TIME_SECS);
+        if u64::from(share_block.header.time) > max_allowed_time {
+            return Err(format!(
+                "Share {} timestamp {} is more than {}s ahead of local time {}",
+                share_block.block_hash(),
+                share_block.header.time,
+                crate::shares::validation::MAX_FUTURE_TIME_SECS,
+                now_secs
+            )
+            .into());
+        }
+        // B5: Refuse shares whose parent is already marked Invalid or stamped
+        // beyond MAX_FUTURE_TIME_SECS before storing or relaying them.
+        let parent_hash = share_block.header.prev_share_blockhash;
+        if !is_terminal_blockhash(&parent_hash) {
+            if matches!(
+                self.chain_store_handle
+                    .get_block_metadata(&parent_hash)
+                    .map(|m| m.status),
+                Ok(crate::store::block_tx_metadata::Status::Invalid)
+            ) {
+                return Err(format!("Parent share {parent_hash} is marked Invalid").into());
+            }
+            if let Ok(parent_header) = self.chain_store_handle.get_share_header(&parent_hash)
+                && u64::from(parent_header.time) > max_allowed_time
+            {
+                return Err(format!(
+                    "Parent share {parent_hash} timestamp {} is more than {}s ahead of local time {}",
+                    parent_header.time,
+                    crate::shares::validation::MAX_FUTURE_TIME_SECS,
+                    now_secs
+                )
+                .into());
+            }
+        }
         self.validate_asert(share_block)?;
         self.share_validator
             .validate_uncles(&share_block.header, &self.chain_store_handle)?;
@@ -334,23 +392,43 @@ impl BlockReceiver {
         &self,
         block_hash: &BlockHash,
         share_block: ShareBlock,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        match self
-            .chain_store_handle
-            .add_share_block_and_organise_header(share_block)
-            .await
-        {
-            Ok(_) => {}
-            Err(StoreError::BelowPruneHeight(_)) => {
-                debug!("Not storing block {block_hash}: below the prune target");
-                return Ok(());
+        gossip: Option<PeerId>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        if let Some(peer) = gossip {
+            if self
+                .chain_store_handle
+                .deep_fork(block_hash, &share_block.header.prev_share_blockhash)?
+            {
+                let _ = self
+                    .block_fetcher_handle
+                    .send(BlockFetcherEvent::DeepRefusal(peer))
+                    .await;
+                return Ok(false);
             }
-            Err(error) => {
-                error!("Failed to store and organise block {block_hash}: {error}");
-                return Err(error.into());
+            if !self
+                .chain_store_handle
+                .admit_gossip(share_block, peer)
+                .await?
+            {
+                return Ok(false);
+            }
+        } else {
+            match self
+                .chain_store_handle
+                .add_share_block_and_organise_header(share_block)
+                .await
+            {
+                Ok(_) => {}
+                Err(StoreError::BelowPruneHeight(_)) => {
+                    debug!("Not storing block {block_hash}: below the prune target");
+                    return Ok(false);
+                }
+                Err(error) => {
+                    error!("Failed to store and organise block {block_hash}: {error}");
+                    return Err(error.into());
+                }
             }
         }
-
         if let Err(error) = self
             .validation_tx
             .send(ValidationEvent::ValidateBlockHash(*block_hash))
@@ -361,7 +439,7 @@ impl BlockReceiver {
         }
 
         debug!("Committed and queued validation for block {block_hash}");
-        Ok(())
+        Ok(true)
     }
 
     /// Process an incoming share block.
@@ -380,6 +458,7 @@ impl BlockReceiver {
     async fn process_share_block(
         &mut self,
         share_block: ShareBlock,
+        peer: Option<PeerId>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let block_hash = share_block.block_hash();
 
@@ -403,12 +482,30 @@ impl BlockReceiver {
             Err(_) => None,
         };
 
-        // Notify block fetcher that we received this block so it can
-        // clear any in-flight request.
-        let _ = self
-            .block_fetcher_handle
-            .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
-            .await;
+        let gossip = if let Some(peer) = peer {
+            let (reply, answer) = oneshot::channel();
+            self.block_fetcher_handle
+                .send(BlockFetcherEvent::Received(block_hash, peer, reply))
+                .await?;
+            if answer.await? { None } else { Some(peer) }
+        } else {
+            let _ = self
+                .block_fetcher_handle
+                .send(BlockFetcherEvent::BlockRequestCompleted(block_hash))
+                .await;
+            None
+        };
+        if let Some(peer) = gossip
+            && self
+                .chain_store_handle
+                .deep_fork(&block_hash, &share_block.header.prev_share_blockhash)?
+        {
+            let _ = self
+                .block_fetcher_handle
+                .send(BlockFetcherEvent::DeepRefusal(peer))
+                .await;
+            return Ok(());
+        }
 
         let prune_height = self.current_prune_height();
         if known_height.is_some_and(|height| height < prune_height) {
@@ -417,8 +514,51 @@ impl BlockReceiver {
             return Ok(());
         }
         if !self.ancestry_ready(&share_block, prune_height) {
+            // Reserve half of the pending buffer for requested recovery.
+            // A single peer may consume at most one eighth of the buffer.
+            if let Some(owner) = gossip {
+                let charge = bitcoin::consensus::encode::serialize(&share_block).len() + 512;
+                let mut unrequested = charge;
+                let mut owned = charge;
+                for pending in self.pending.values() {
+                    if let Some(source) = pending.gossip {
+                        unrequested += pending.approx_bytes;
+                        if source == owner {
+                            owned += pending.approx_bytes;
+                        }
+                    }
+                }
+                if unrequested > MAX_PENDING_BYTES / 2
+                    || owned > MAX_PENDING_BYTES / 8
+                    || self.pending.len() >= MAX_PENDING_BLOCKS / 2
+                    || self.pending_bytes + charge > MAX_PENDING_BYTES
+                {
+                    return Ok(());
+                }
+            }
             debug!("Block {block_hash} has unready ancestors, buffering");
+            for uncle in &share_block.header.uncles {
+                if self
+                    .chain_store_handle
+                    .get_block_metadata(uncle)
+                    .is_ok_and(|meta| {
+                        meta.status == Status::HeaderValid
+                            && meta
+                                .expected_height
+                                .is_some_and(|height| height >= prune_height)
+                    })
+                    && !self.chain_store_handle.share_block_exists(uncle)
+                {
+                    let _ = self
+                        .block_fetcher_handle
+                        .send(BlockFetcherEvent::NeedUncle(*uncle))
+                        .await;
+                }
+            }
             self.add_to_pending(block_hash, share_block);
+            if let Some(pending) = self.pending.get_mut(&block_hash) {
+                pending.gossip = gossip;
+            }
             return Ok(());
         }
 
@@ -429,8 +569,12 @@ impl BlockReceiver {
             warn!("Dropping block {block_hash}: {error}");
             return Ok(());
         }
-        self.store_and_emit_validation(&block_hash, share_block)
-            .await?;
+        if !self
+            .store_and_emit_validation(&block_hash, share_block, gossip)
+            .await?
+        {
+            return Ok(());
+        }
 
         // Drive any pending descendants now unblocked by this commit.
         self.drive_descendants(block_hash).await
@@ -455,6 +599,7 @@ impl BlockReceiver {
             let Some(pending_block) = self.pending.get(&descendant_hash) else {
                 continue;
             };
+            let gossip = pending_block.gossip;
             let share_block = pending_block.share_block.clone();
 
             if !self.ancestry_ready(&share_block, prune_height) {
@@ -471,8 +616,12 @@ impl BlockReceiver {
             // remove_from_pending before storing so we don't keep a
             // duplicate copy in memory while the store write runs.
             self.remove_from_pending(&descendant_hash);
-            self.store_and_emit_validation(&descendant_hash, share_block)
-                .await?;
+            if !self
+                .store_and_emit_validation(&descendant_hash, share_block, gossip)
+                .await?
+            {
+                continue;
+            }
 
             if let Some(next_descendants) = self.descendants.get(&descendant_hash) {
                 queue.extend(next_descendants.iter().copied());
@@ -490,10 +639,11 @@ impl BlockReceiver {
         loop {
             match self.event_rx.recv().await {
                 Some(BlockReceiverEvent::ShareBlockReceived {
+                    peer,
                     share_block,
                     result_tx,
                 }) => {
-                    let result = self.process_share_block(share_block).await;
+                    let result = self.process_share_block(share_block, peer).await;
                     let _ = result_tx.send(result);
                 }
                 None => {
@@ -947,7 +1097,7 @@ mod tests {
             CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
         let child_hash = child_block.block_hash();
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
         assert_eq!(receiver.pending_count(), 0);
@@ -1001,7 +1151,7 @@ mod tests {
         let block = TestShareBlockBuilder::new().nonce(0xe9695791).build();
         let block_hash = block.block_hash();
 
-        let result = receiver.process_share_block(block).await;
+        let result = receiver.process_share_block(block, None).await;
 
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
         assert_eq!(receiver.pending_count(), 0);
@@ -1083,7 +1233,7 @@ mod tests {
         child_block.header.bits =
             CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
 
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
         assert!(validation_rx.try_recv().is_err());
@@ -1122,7 +1272,7 @@ mod tests {
             .build();
         let child_hash = child_block.block_hash();
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok());
 
         assert_eq!(receiver.pending_count(), 1);
@@ -1187,7 +1337,7 @@ mod tests {
                 .nonce(0xe9695791)
                 .build();
             hashes.insert(block.block_hash());
-            receiver.process_share_block(block).await.unwrap();
+            receiver.process_share_block(block, None).await.unwrap();
         }
 
         assert_eq!(
@@ -1232,7 +1382,7 @@ mod tests {
         );
 
         let block = TestShareBlockBuilder::new().nonce(0xe9695791).build();
-        let result = receiver.process_share_block(block).await;
+        let result = receiver.process_share_block(block, None).await;
         assert!(result.is_ok());
 
         assert!(block_fetcher_rx.try_recv().is_err());
@@ -1314,7 +1464,7 @@ mod tests {
             CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
         let child_hash = child_block.block_hash();
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
         let event = validation_rx.try_recv().unwrap();
@@ -1388,7 +1538,7 @@ mod tests {
         child_block.header.bits =
             CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok());
 
         // Block must NOT enter the store and validation must NOT be emitted.
@@ -1472,7 +1622,7 @@ mod tests {
             .build();
         child_block.header.bits = child_bits;
 
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok());
 
         // Block must NOT enter the store and validation must NOT be emitted.
@@ -1598,13 +1748,13 @@ mod tests {
 
         // Child arrives first -- parent is missing in store, so child
         // is buffered.
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok());
         assert_eq!(receiver.pending_count(), 1);
 
         // Parent arrives -- commits itself, then cascade commits the
         // buffered child.
-        let result = receiver.process_share_block(parent_block).await;
+        let result = receiver.process_share_block(parent_block, None).await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
         assert_eq!(receiver.pending_count(), 0);
@@ -1715,7 +1865,7 @@ mod tests {
         );
 
         // First arrival: parent not ready, block is buffered
-        let result = receiver.process_share_block(child_block).await;
+        let result = receiver.process_share_block(child_block, None).await;
         assert!(result.is_ok());
         assert_eq!(receiver.pending_count(), 1);
 
@@ -1728,7 +1878,7 @@ mod tests {
 
         // Second arrival (via GetData response after headers synced parent).
         // Parent is now HeaderValid. Block should be processed, not dropped.
-        let result = receiver.process_share_block(child_block_clone).await;
+        let result = receiver.process_share_block(child_block_clone, None).await;
         assert!(result.is_ok(), "Expected Ok, got: {}", result.unwrap_err());
 
         // BlockRequestCompleted must be sent to clear the fetcher's in-flight state
@@ -1784,6 +1934,7 @@ mod tests {
         let (result_tx, result_rx) = oneshot::channel();
         event_tx
             .send(BlockReceiverEvent::ShareBlockReceived {
+                peer: None,
                 share_block: child_block,
                 result_tx,
             })
@@ -1839,5 +1990,250 @@ mod tests {
         assert!(removed.is_some());
         assert_eq!(receiver.pending.len(), MAX_PENDING_BLOCKS - 1);
         assert_eq!(receiver.pending_order.len(), MAX_PENDING_BLOCKS - 1);
+    }
+
+    #[tokio::test]
+    async fn test_validate_before_store_refuses_far_future_share_and_child() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let future_time = now_secs.saturating_add(86_400);
+        let parent_hash = BlockHash::from_byte_array([0x89; 32]);
+        let mut parent_header = TestShareBlockBuilder::new()
+            .nonce(0xe9695790)
+            .build()
+            .header;
+        parent_header.time = future_time;
+
+        let mut mock_store = ChainStoreHandle::default();
+        mock_store
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(0)));
+        mock_store
+            .expect_all_block_and_uncle_data_available()
+            .returning(|_, _| Ok(true));
+        mock_store
+            .expect_get_block_metadata()
+            .returning(move |hash| {
+                if hash == &parent_hash {
+                    Ok(BlockMetadata {
+                        expected_height: Some(0),
+                        chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                        status: Status::HeaderValid,
+                        chain: ChainMembership::Candidate,
+                    })
+                } else {
+                    Err(StoreError::NotFound("not found".to_string()))
+                }
+            });
+        mock_store
+            .expect_get_share_header()
+            .returning(move |_| Ok(parent_header.clone()));
+
+        let mock_validator = MockDefaultShareValidator::default();
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _block_fetcher_rx) =
+            block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, mut validation_rx) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(mock_validator),
+            mock_store,
+            block_fetcher_handle,
+            validation_tx,
+        );
+
+        // 1. A child with normal timestamp building on a far-future HeaderValid parent is refused.
+        let mut child_block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
+            .nonce(0xe9695791)
+            .build();
+        child_block.header.bits =
+            CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
+        let _ = receiver.process_share_block(child_block, None).await;
+        assert!(
+            validation_rx.try_recv().is_err(),
+            "child of far-future HeaderValid parent must not be stored"
+        );
+
+        // 2. A share stamped far in the future itself is refused before storage.
+        let mut future_share = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent_hash.to_string())
+            .nonce(0xe9695792)
+            .build();
+        future_share.header.time = future_time;
+        let _ = receiver.process_share_block(future_share, None).await;
+        assert!(
+            validation_rx.try_recv().is_err(),
+            "far-future share must not be stored"
+        );
+    }
+
+    /// W3: A node whose local clock runs >120 s slow refuses a valid share timed
+    /// at sender's now without storing or marking it Invalid. When a child built
+    /// on that share arrives, BlockReceiver buffers the child in pending (while
+    /// the P2P handler requests the missing parent via GetHeaders/FetchBlocks,
+    /// covered by `test_handle_request_share_block_missing_parent_sends_getheaders`).
+    /// Once the local clock is corrected and the missing parent arrives, both
+    /// the share and its buffered descendant are stored and queued for validation.
+    #[tokio::test]
+    async fn test_slow_clock_refuses_future_share_then_recovers_via_missing_parent_fetch() {
+        use crate::utils::time_provider::{TestTimeProvider, TimeProvider};
+        use std::sync::Mutex;
+
+        let sender_now: u32 = 1_750_000_000;
+        let mut clock = TestTimeProvider::new(std::time::UNIX_EPOCH);
+        // Node clock is 300 s behind sender_now (> MAX_FUTURE_TIME_SECS = 120 s).
+        clock.set_since_epoch(u64::from(sender_now - 300));
+
+        let genesis_hash = BlockHash::from_byte_array([0x11; 32]);
+        let mut genesis_header = TestShareBlockBuilder::new().nonce(1).build().header;
+        genesis_header.time = sender_now - 400;
+
+        let mut share_a = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis_hash.to_string())
+            .nonce(2)
+            .build();
+        share_a.header.time = sender_now;
+        share_a.header.bits =
+            CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
+        let hash_a = share_a.block_hash();
+
+        let mut share_b = TestShareBlockBuilder::new()
+            .prev_share_blockhash(hash_a.to_string())
+            .nonce(3)
+            .build();
+        share_b.header.time = sender_now + 10;
+        share_b.header.bits =
+            CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
+        let hash_b = share_b.block_hash();
+
+        let stored_blocks: Arc<Mutex<HashMap<BlockHash, (ShareBlock, u32)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stored_for_avail = stored_blocks.clone();
+        let stored_for_meta = stored_blocks.clone();
+        let stored_for_hdr = stored_blocks.clone();
+        let stored_for_add = stored_blocks.clone();
+        let genesis_hdr_clone = genesis_header.clone();
+
+        let mut mock_store = ChainStoreHandle::default();
+        mock_store
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(0)));
+        mock_store
+            .expect_all_block_and_uncle_data_available()
+            .returning(move |hashes, _| {
+                let map = stored_for_avail.lock().unwrap();
+                Ok(hashes
+                    .iter()
+                    .all(|h| *h == genesis_hash || map.contains_key(h)))
+            });
+        mock_store
+            .expect_get_block_metadata()
+            .returning(move |hash| {
+                if *hash == genesis_hash {
+                    return Ok(BlockMetadata {
+                        expected_height: Some(0),
+                        chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                        status: Status::BlockValid,
+                        chain: ChainMembership::Confirmed,
+                    });
+                }
+                let map = stored_for_meta.lock().unwrap();
+                if let Some((_, height)) = map.get(hash) {
+                    Ok(BlockMetadata {
+                        expected_height: Some(*height),
+                        chain_work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                        status: Status::HeaderValid,
+                        chain: ChainMembership::Candidate,
+                    })
+                } else {
+                    Err(StoreError::NotFound("not found".to_string()))
+                }
+            });
+        mock_store.expect_get_share_header().returning(move |hash| {
+            if *hash == genesis_hash {
+                return Ok(genesis_hdr_clone.clone());
+            }
+            let map = stored_for_hdr.lock().unwrap();
+            map.get(hash)
+                .map(|(b, _)| b.header.clone())
+                .ok_or_else(|| StoreError::NotFound("not found".to_string()))
+        });
+        mock_store
+            .expect_add_share_block_and_organise_header()
+            .returning(move |block| {
+                let mut map = stored_for_add.lock().unwrap();
+                let h = if block.header.prev_share_blockhash == genesis_hash {
+                    1
+                } else {
+                    2
+                };
+                map.insert(block.block_hash(), (block, h));
+                Ok(None)
+            });
+
+        let mut mock_validator = MockDefaultShareValidator::default();
+        mock_validator
+            .expect_validate_uncles()
+            .returning(|_, _| Ok(()));
+        let mut pool_difficulty = PoolDifficulty::default();
+        pool_difficulty
+            .expect_calculate_target_clamped()
+            .returning(|_, _| {
+                CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET)
+            });
+        mock_validator
+            .expect_pool_difficulty()
+            .return_const(pool_difficulty);
+
+        let (_, event_rx) = create_block_receiver_channel();
+        let (block_fetcher_handle, _block_fetcher_rx) =
+            block_fetcher::create_block_fetcher_channel();
+        let (validation_tx, mut validation_rx) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            event_rx,
+            Arc::new(mock_validator),
+            mock_store,
+            block_fetcher_handle,
+            validation_tx,
+        )
+        .with_time_provider(Arc::new(clock.clone()));
+
+        // Step 1: With clock 300 s slow, share_a is refused (dropped with warning) and NOT stored.
+        let _ = receiver.process_share_block(share_a.clone(), None).await;
+        assert!(
+            !stored_blocks.lock().unwrap().contains_key(&hash_a),
+            "slow clock must refuse share_a before store"
+        );
+        assert!(validation_rx.try_recv().is_err());
+
+        // Step 2: Child share_b arrives while share_a is absent; share_b stays
+        // buffered in pending (and never stored if share_a is never fetched again).
+        receiver
+            .process_share_block(share_b.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(receiver.pending_count(), 1);
+        assert!(
+            !stored_blocks.lock().unwrap().contains_key(&hash_b),
+            "share_b must not be stored while share_a is missing"
+        );
+        assert!(validation_rx.try_recv().is_err());
+
+        // Step 3: Local clock is corrected to sender_now; re-delivering share_a
+        // stores BOTH share_a and its buffered descendant share_b.
+        clock.set_since_epoch(u64::from(sender_now));
+        receiver.process_share_block(share_a, None).await.unwrap();
+        assert_eq!(receiver.pending_count(), 0);
+        assert!(stored_blocks.lock().unwrap().contains_key(&hash_a));
+        assert!(stored_blocks.lock().unwrap().contains_key(&hash_b));
+
+        let mut queued = Vec::new();
+        while let Ok(ValidationEvent::ValidateBlockHash(h)) = validation_rx.try_recv() {
+            queued.push(h);
+        }
+        assert_eq!(queued, vec![hash_a, hash_b]);
     }
 }

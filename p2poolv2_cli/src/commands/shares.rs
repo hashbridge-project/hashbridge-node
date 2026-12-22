@@ -42,6 +42,8 @@ mod tests {
             auth_token: None,
             auth_password: None,
             cors_allowed: false,
+            trust_loopback_proxy: false,
+            trusted_proxies: Vec::new(),
         }
     }
 

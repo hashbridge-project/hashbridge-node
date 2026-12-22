@@ -15,6 +15,4 @@ pub mod pplns_window;
 mod script_keys;
 
 pub use payout::Payout;
-#[cfg(test)]
-pub use pplns_window::MockPplnsWindow;
 pub use pplns_window::PplnsWindow;

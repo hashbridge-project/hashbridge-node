@@ -27,7 +27,7 @@ mod u256 {
         pub struct U256(4);
     }
 }
-use u256::U256;
+pub(crate) use u256::U256;
 
 /// A trait for implementing a payout distribution.
 ///
@@ -137,7 +137,7 @@ pub(crate) fn include_address_and_cut(
 /// integer truncation is always assigned to the same deterministic address.
 /// Each amount is `floor(total * weight / total_weight)`, the product taken in
 /// 256 bits; the total weight saturates at `u128::MAX`.
-pub(crate) fn append_proportional_distribution(
+pub fn append_proportional_distribution(
     address_difficulty_map: &HashMap<Address, u128>,
     total_amount: bitcoin::Amount,
     distribution: &mut Vec<OutputPair>,
@@ -154,9 +154,7 @@ pub(crate) fn append_proportional_distribution(
     }
 
     let mut sorted_entries: Vec<(&Address, &u128)> = address_difficulty_map.iter().collect();
-    sorted_entries.sort_by(|(address_a, _), (address_b, _)| {
-        address_a.to_string().cmp(&address_b.to_string())
-    });
+    sorted_entries.sort_by_cached_key(|(address, _)| address.to_string());
 
     let mut distributed_amount = bitcoin::Amount::ZERO;
     let entry_count = sorted_entries.len();
@@ -180,38 +178,208 @@ pub(crate) fn append_proportional_distribution(
     Ok(())
 }
 
-/// Appends the share chain window's outputs (TDR 05 section 3): the ADR-004
-/// split of `append_proportional_distribution`, then the dust fold and output
-/// cap.
+/// Appends the share chain window's outputs (TDR 05 section 3 + ADR-0007):
+/// the ADR-004 split of `append_proportional_distribution`, followed by
+/// iterative payee folding and a final post-fold output cap.
 ///
 /// Only scripts the window pays as payees, never as a share's fallback, can
-/// fold. Taken in ascending (amount, script) order, a script folds when its
+/// fold. Taken in ascending (amount, script) order, a payee folds when its
 /// amount is below `dust_sats`, or while more than `max_outputs` outputs
-/// remain; each fold leaves one fewer. A folded script's weight moves to the
-/// fallbacks it came through, and the split runs once more over the rest.
-/// Which scripts fold is decided on the first split alone: there is no
-/// second fold.
+/// remain; each fold moves its weight to the fallbacks it came through.
+/// Folding repeats until no payee-only output remains to fold (a fold that
+/// activates a zero-prefold fallback can keep the count above `max_outputs`).
+/// If distinct remaining outputs still exceed `max_outputs` once every
+/// foldable payee has folded, the smallest outputs by (amount, script) are
+/// dropped down to `max_outputs` and their weight redistributes proportionally.
+///
+/// Because folding conserves total weight, the iterative fold maintains floor
+/// amounts and the last-address remainder incrementally in O(log N) per fold
+/// instead of recomputing the full split on each pass, then runs the exact
+/// proportional split once on the converged weights.
 ///
 /// The producer and the validator both build their outputs here, so they
 /// fold alike. The cuts already in `distribution` are kept.
-pub(crate) fn append_window_distribution(
+pub fn append_window_distribution(
     window_weights: &WindowWeights,
     total_amount: Amount,
     limits: &PayeeLimits,
     distribution: &mut Vec<OutputPair>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let cut_count = distribution.len();
-    append_proportional_distribution(&window_weights.weights, total_amount, distribution)?;
-    let folded = scripts_to_fold(&distribution[cut_count..], window_weights, limits);
-    if folded.is_empty() {
-        return Ok(());
+    let mut final_weights = window_weights.weights.clone();
+    let total_difficulty = final_weights
+        .values()
+        .fold(0u128, |total, difficulty| total.saturating_add(*difficulty));
+    if total_difficulty == 0 {
+        return append_proportional_distribution(&final_weights, total_amount, distribution);
     }
-    distribution.truncate(cut_count);
-    append_proportional_distribution(
-        &weights_after_folding(window_weights, &folded),
-        total_amount,
-        distribution,
-    )
+
+    // Fast incremental fold when total_difficulty has not saturated u128::MAX.
+    // Falls back to full-split passes only if a synthetic input does not
+    // conserve total_difficulty across contributions.
+    let mut need_exact_loop = total_difficulty == u128::MAX;
+    if !need_exact_loop {
+        let total_sats = total_amount.to_sat();
+        let total_sats_u256 = U256::from(total_sats);
+        let total_diff_u256 = U256::from(total_difficulty);
+        let floor_of =
+            |w: u128| -> u64 { (total_sats_u256 * U256::from(w) / total_diff_u256).as_u64() };
+
+        let mut addr_strings: HashMap<Address, String> =
+            HashMap::with_capacity(final_weights.len());
+        let mut active_order: std::collections::BTreeMap<String, Address> =
+            std::collections::BTreeMap::new();
+        let mut payees: std::collections::BTreeSet<(u64, ScriptBuf, Address)> =
+            std::collections::BTreeSet::new();
+        let mut sum_floors: u64 = 0;
+
+        for (addr, &w) in &final_weights {
+            let f = floor_of(w);
+            sum_floors = sum_floors.saturating_add(f);
+            let s = addr.to_string();
+            addr_strings.insert(addr.clone(), s.clone());
+            active_order.insert(s, addr.clone());
+            if !window_weights.fallbacks.contains(addr) {
+                payees.insert((f, addr.script_pubkey(), addr.clone()));
+            }
+        }
+
+        loop {
+            if payees.is_empty() {
+                break;
+            }
+            let last_addr = active_order.values().next_back().cloned();
+            let rem = total_sats.saturating_sub(sum_floors);
+            let mut last_payee_entry: Option<(u64, u64, ScriptBuf, Address)> = None;
+            if let Some(ref la) = last_addr
+                && !window_weights.fallbacks.contains(la)
+                && let Some(&w) = final_weights.get(la)
+            {
+                let base = floor_of(w);
+                let spk = la.script_pubkey();
+                if payees.remove(&(base, spk.clone(), la.clone())) {
+                    last_payee_entry = Some((base.saturating_add(rem), base, spk, la.clone()));
+                }
+            }
+
+            let mut remaining = active_order.len();
+            let mut folded_this_pass: Vec<Address> = Vec::new();
+            loop {
+                let take_last = match (payees.first(), last_payee_entry.as_ref()) {
+                    (Some((p_amt, p_spk, _)), Some((l_amt, _, l_spk, _))) => {
+                        (*l_amt, l_spk) < (*p_amt, p_spk)
+                    }
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (None, None) => break,
+                };
+                if take_last {
+                    let (l_amt, _, _, _) = last_payee_entry.as_ref().unwrap();
+                    if *l_amt < limits.dust_sats || remaining > limits.max_outputs {
+                        let (_, _, _, addr) = last_payee_entry.take().unwrap();
+                        folded_this_pass.push(addr);
+                        remaining -= 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let (p_amt, _, _) = payees.first().unwrap();
+                    if *p_amt < limits.dust_sats || remaining > limits.max_outputs {
+                        let (_, _, addr) = payees.pop_first().unwrap();
+                        folded_this_pass.push(addr);
+                        remaining -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Some((_, base, spk, addr)) = last_payee_entry {
+                payees.insert((base, spk, addr));
+            }
+            if folded_this_pass.is_empty() {
+                break;
+            }
+            for addr in folded_this_pass {
+                let w_p = final_weights.remove(&addr).unwrap_or(0);
+                sum_floors = sum_floors.saturating_sub(floor_of(w_p));
+                if let Some(s) = addr_strings.get(&addr) {
+                    active_order.remove(s);
+                }
+                let mut moved: u128 = 0;
+                for (fallback, &weight) in window_weights
+                    .contributions
+                    .get(&addr)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, weight)| **weight > 0)
+                {
+                    moved = moved.saturating_add(weight);
+                    if let Some(existing) = final_weights.get_mut(fallback) {
+                        sum_floors = sum_floors.saturating_sub(floor_of(*existing));
+                        *existing = existing.saturating_add(weight);
+                        sum_floors = sum_floors.saturating_add(floor_of(*existing));
+                    } else {
+                        final_weights.insert(fallback.clone(), weight);
+                        sum_floors = sum_floors.saturating_add(floor_of(weight));
+                        let s = addr_strings
+                            .entry(fallback.clone())
+                            .or_insert_with(|| fallback.to_string())
+                            .clone();
+                        active_order.insert(s, fallback.clone());
+                    }
+                }
+                if moved != w_p {
+                    need_exact_loop = true;
+                    break;
+                }
+            }
+            if need_exact_loop {
+                break;
+            }
+        }
+    }
+
+    if need_exact_loop {
+        final_weights = window_weights.weights.clone();
+        append_proportional_distribution(&final_weights, total_amount, distribution)?;
+        loop {
+            let folded = scripts_to_fold(&distribution[cut_count..], window_weights, limits);
+            if folded.is_empty() {
+                break;
+            }
+            distribution.truncate(cut_count);
+            apply_folding(&mut final_weights, window_weights, &folded);
+            append_proportional_distribution(&final_weights, total_amount, distribution)?;
+        }
+    } else {
+        append_proportional_distribution(&final_weights, total_amount, distribution)?;
+    }
+
+    // B1: Cap the final post-fold output set to `limits.max_outputs`.
+    // Only reached after every non-fallback payee beyond the cap has folded
+    // into its fallback; if distinct fallback scripts alone still exceed
+    // `max_outputs`, deterministically drop the smallest outputs by
+    // (amount, script) and redistribute proportionally.
+    if distribution.len() - cut_count > limits.max_outputs {
+        let excess = (distribution.len() - cut_count) - limits.max_outputs;
+        let mut ranked: Vec<(Amount, ScriptBuf, Address)> = distribution[cut_count..]
+            .iter()
+            .map(|output| {
+                (
+                    output.amount,
+                    output.address.script_pubkey(),
+                    output.address.clone(),
+                )
+            })
+            .collect();
+        ranked.sort_by(|first, second| (first.0, &first.1).cmp(&(second.0, &second.1)));
+        for (_, _, address) in ranked.into_iter().take(excess) {
+            final_weights.remove(&address);
+        }
+        distribution.truncate(cut_count);
+        append_proportional_distribution(&final_weights, total_amount, distribution)?;
+    }
+    Ok(())
 }
 
 /// The payee-only outputs to fold: ascending by (amount, script), those below
@@ -245,13 +413,12 @@ fn scripts_to_fold(
     folded
 }
 
-/// The window's weights with each folded script's weight moved to the
-/// fallbacks it came through. The total weight is unchanged.
-fn weights_after_folding(
+/// Move each folded payee's weight into the fallbacks it came through.
+fn apply_folding(
+    weights: &mut HashMap<Address, u128>,
     window_weights: &WindowWeights,
     folded: &[Address],
-) -> HashMap<Address, u128> {
-    let mut weights = window_weights.weights.clone();
+) {
     for address in folded {
         weights.remove(address);
         for (fallback, weight) in window_weights
@@ -265,7 +432,6 @@ fn weights_after_folding(
             *fallback_weight = fallback_weight.saturating_add(*weight);
         }
     }
-    weights
 }
 
 #[cfg(test)]
@@ -502,5 +668,142 @@ mod tests {
 
         assert!(distribution.is_empty());
         assert_eq!(remaining_amount, total_amount);
+    }
+
+    fn b1_test_address(kind: u8, index: u16) -> Address {
+        let script = ScriptBuf::from(vec![0x51u8, kind, (index >> 8) as u8, index as u8]);
+        Address::p2wsh(&script, bitcoin::Network::Bitcoin)
+    }
+
+    #[test]
+    fn test_window_distribution_caps_outputs_when_folded_payees_bring_in_fallbacks() {
+        let limits = PayeeLimits::for_network(bitcoin::Network::Bitcoin);
+        let honest = b1_test_address(0, 0);
+        let mut weights = HashMap::from([(honest.clone(), 1_203_600u128)]);
+        let mut contributions = HashMap::new();
+        let mut fallbacks = HashSet::from([honest]);
+        for index in 0..600u16 {
+            let fallback = b1_test_address(1, index);
+            for kind in [2u8, 3] {
+                let payee = b1_test_address(kind, index);
+                weights.insert(payee.clone(), 5u128);
+                contributions.insert(payee, HashMap::from([(fallback.clone(), 5u128)]));
+            }
+            fallbacks.insert(fallback);
+        }
+        let window_weights = WindowWeights {
+            weights,
+            contributions,
+            fallbacks,
+        };
+
+        let mut outputs = Vec::new();
+        append_window_distribution(
+            &window_weights,
+            Amount::from_sat(312_500_000),
+            &limits,
+            &mut outputs,
+        )
+        .unwrap();
+        assert!(
+            outputs.len() <= limits.max_outputs,
+            "{} outputs exceeds max_outputs {}",
+            outputs.len(),
+            limits.max_outputs
+        );
+        let total: u64 = outputs.iter().map(|o| o.amount.to_sat()).sum();
+        assert_eq!(total, 312_500_000);
+    }
+
+    #[test]
+    fn test_window_distribution_caps_direct_fallbacks_deterministically() {
+        let limits = PayeeLimits {
+            max_payees: 256,
+            max_outputs: 2,
+            dust_sats: 0,
+        };
+        let a1 = b1_test_address(1, 1);
+        let a2 = b1_test_address(1, 2);
+        let a3 = b1_test_address(1, 3);
+        let window_weights = WindowWeights {
+            weights: HashMap::from([(a1.clone(), 100), (a2.clone(), 200), (a3.clone(), 300)]),
+            contributions: HashMap::new(),
+            fallbacks: HashSet::from([a1, a2.clone(), a3.clone()]),
+        };
+        let mut outputs = Vec::new();
+        append_window_distribution(
+            &window_weights,
+            Amount::from_sat(600_000),
+            &limits,
+            &mut outputs,
+        )
+        .unwrap();
+        assert_eq!(outputs.len(), 2);
+        let paid: HashMap<Address, u64> = outputs
+            .into_iter()
+            .map(|o| (o.address, o.amount.to_sat()))
+            .collect();
+        assert_eq!(paid.get(&a2), Some(&240_000));
+        assert_eq!(paid.get(&a3), Some(&360_000));
+    }
+
+    fn v1_regtest_address(kind: u8, index: u16) -> Address {
+        let mut bytes = vec![0x00u8, 0x14, kind];
+        bytes.extend_from_slice(&index.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 17]);
+        Address::from_script(&ScriptBuf::from(bytes), bitcoin::Network::Regtest).unwrap()
+    }
+
+    #[test]
+    fn test_window_distribution_adversarial_501_output_fold_matches_shared_checksum() {
+        let limits = PayeeLimits::for_network(bitcoin::Network::Bitcoin);
+        for (hubs, expected_checksum) in [(39u16, 7_686_167_536u64), (40, 7_804_605_452)] {
+            let mut weights = HashMap::new();
+            let mut contributions = HashMap::new();
+            let mut fallbacks = HashSet::new();
+            for hub in 0..hubs {
+                let address = v1_regtest_address(1, hub);
+                weights.insert(address.clone(), 288_000_000u128);
+                fallbacks.insert(address);
+            }
+            let top_up = v1_regtest_address(5, 0);
+            weights.insert(top_up.clone(), 10_000_000u128);
+            fallbacks.insert(top_up.clone());
+            for pair in 0..230u16 {
+                let own = v1_regtest_address(2, pair);
+                let half = 400_000u128 + 10 * u128::from(pair);
+                let smaller = v1_regtest_address(3, pair);
+                let larger = v1_regtest_address(4, pair);
+                weights.insert(smaller.clone(), half);
+                contributions.insert(smaller, HashMap::from([(own.clone(), half)]));
+                weights.insert(larger.clone(), half + 20_000);
+                contributions.insert(
+                    larger,
+                    HashMap::from([(own.clone(), half), (top_up.clone(), 20_000u128)]),
+                );
+                fallbacks.insert(own);
+            }
+            let ww = WindowWeights {
+                weights,
+                contributions,
+                fallbacks,
+            };
+            let mut outputs = Vec::new();
+            append_window_distribution(&ww, Amount::from_sat(312_500_000), &limits, &mut outputs)
+                .unwrap();
+            assert!(outputs.len() <= limits.max_outputs);
+            let mut by_script: Vec<(Vec<u8>, u64)> = outputs
+                .iter()
+                .map(|o| (o.address.script_pubkey().to_bytes(), o.amount.to_sat()))
+                .collect();
+            by_script.sort();
+            let checksum = by_script
+                .iter()
+                .enumerate()
+                .fold(0u64, |sum, (rank, (_, value))| {
+                    sum.wrapping_add(value.wrapping_mul(rank as u64 + 1))
+                });
+            assert_eq!(checksum, expected_checksum);
+        }
     }
 }

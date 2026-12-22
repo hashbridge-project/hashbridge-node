@@ -1,5 +1,5 @@
-**The architecture files are overview. The goal is make it easier
-for new comers to the code base and readers to quickly understand
+**The architecture files are LLM generated. The goal is make it easier
+for new comers to the code base and other LLMs to quickly understand
 the design and remain consistent with the design choices.**
 
 # Store Architecture: ChainStoreHandle, StoreHandle, and StoreWriter

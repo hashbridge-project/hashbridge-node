@@ -5,6 +5,7 @@
 use crate::api::auth::auth_middleware;
 use crate::api::endpoints;
 use crate::api::error::ApiError;
+use crate::api::limits::{RequestLimits, guard, store_read};
 use axum::{
     Extension, Json, Router,
     extract::{FromRef, Request, State},
@@ -13,13 +14,18 @@ use axum::{
     response::Response,
     routing::{delete, get, post},
 };
+use p2poolv2_lib::config::rules::{MAX_PAYEES, MAX_UNCLES, RULESET_VERSION};
 use p2poolv2_lib::node::actor::NodeHandle;
+use p2poolv2_lib::node::connection_tracker::PeerInfoResponse;
 use p2poolv2_lib::stratum::work::tracker::{JobTracker, parse_coinbase};
 use p2poolv2_lib::{
-    accounting::stats::metrics::MetricsHandle, config::ApiConfig,
-    shares::chain::chain_store_handle::ChainStoreHandle, store::found_block::FoundBlock,
+    accounting::stats::metrics::MetricsHandle,
+    config::{ApiConfig, TrustedProxies},
+    shares::chain::chain_store_handle::ChainStoreHandle,
+    store::found_block::FoundBlock,
 };
 use serde::Deserialize;
+use std::io::ErrorKind;
 use std::time::Duration;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::oneshot;
@@ -53,8 +59,11 @@ impl FromRef<AppState> for AppConfig {
     }
 }
 
-/// Build the axum router: REST routes, all behind the auth middleware.
-fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
+/// Share one admission budget across public reads and authenticated operations.
+fn build_router(app_state: Arc<AppState>, trusted_proxies: TrustedProxies) -> Router {
+    let limits = RequestLimits::new(trusted_proxies);
+    let metrics_limits = limits.clone();
+    let app_config = app_state.app_config.clone();
     async fn log_req(req: Request, next: Next) -> Result<Response, StatusCode> {
         let method = req.method().clone();
         let uri = req.uri().clone();
@@ -77,10 +86,9 @@ fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
         Ok(res)
     }
 
-    let authenticated_routes = Router::new()
-        .route("/health", get(health_check))
-        .route("/metrics", get(metrics))
-        .route("/peers", get(peers))
+    // Public read-only routes needed by Docker health checks, seed discovery,
+    // and miner auditors (no peer-blocking or internal peer list exposed).
+    let public_read_routes = Router::new()
         .route("/chain_info", get(endpoints::chain_info::chain_info))
         .route("/shares", get(endpoints::shares::shares))
         .route("/candidates", get(endpoints::candidates::candidates))
@@ -90,6 +98,17 @@ fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
             "/share_headers",
             get(endpoints::share_headers::share_headers),
         )
+        .layer(middleware::from_fn(store_read))
+        .route("/health", get(health_check));
+
+    // Admin routes are inaccessible without configured Basic credentials.
+    let admin_routes = Router::new()
+        .route(
+            "/metrics",
+            get(move |state| metrics(state, metrics_limits.shed_total()))
+                .layer(middleware::from_fn(store_read)),
+        )
+        .route("/peers", get(peers))
         .route("/blocked_ips", get(get_blocked_ips))
         .route("/blocked_ips", post(block_ip))
         .route("/blocked_ips", delete(unblock_ip))
@@ -98,16 +117,22 @@ fn build_router(app_state: Arc<AppState>, app_config: AppConfig) -> Router {
             auth_middleware,
         ));
 
-    let mut router = authenticated_routes.layer(middleware::from_fn(log_req));
+    let mut router = public_read_routes
+        .merge(admin_routes)
+        .layer(middleware::from_fn(log_req));
 
     if app_config.cors_allowed {
         router = router.layer(CorsLayer::permissive())
     }
 
-    router.layer(Extension(app_config)).with_state(app_state)
+    router
+        .layer(Extension(app_config))
+        .layer(middleware::from_fn_with_state(limits, guard))
+        .with_state(app_state)
 }
 
-/// Start the API server and return a shutdown channel and the actual bound port.
+/// Start the API with socket peer information for rate limiting and return
+/// a shutdown channel and the actual bound port.
 #[allow(clippy::too_many_arguments)] // wiring constructor: each parameter is a distinct collaborator, a params struct would only move the list
 pub async fn start_api_server(
     config: ApiConfig,
@@ -125,7 +150,7 @@ pub async fn start_api_server(
     };
 
     let app_state = Arc::new(AppState {
-        app_config: app_config.clone(),
+        app_config,
         chain_store_handle,
         metrics_handle,
         tracker_handle,
@@ -139,7 +164,9 @@ pub async fn start_api_server(
         std::net::IpAddr::V4(config.hostname.parse().unwrap()),
         config.port,
     );
-    let app = build_router(app_state, app_config);
+    let trusted_proxies = TrustedProxies::new(&config.trusted_proxies, config.trust_loopback_proxy)
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+    let app = build_router(app_state, trusted_proxies);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -153,13 +180,16 @@ pub async fn start_api_server(
     );
 
     tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-                info!("API server shutdown signal received");
-            })
-            .await
-            .map_err(|e| ApiError::ServerError(e.to_string()))?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+            info!("API server shutdown signal received");
+        })
+        .await
+        .map_err(|e| ApiError::ServerError(e.to_string()))?;
 
         info!("API server stopped");
         Ok::<(), ApiError>(())
@@ -167,23 +197,52 @@ pub async fn start_api_server(
     Ok((shutdown_tx, actual_port))
 }
 
-async fn health_check() -> String {
-    "OK".into()
+async fn health_check(State(state): State<Arc<AppState>>) -> (StatusCode, Json<serde_json::Value>) {
+    let stalled = state.chain_store_handle.unresolvable_heavier_fork();
+    let status = if stalled {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": !stalled,
+            "reason": stalled.then_some("unresolvable_heavier_fork"),
+            "ruleset_version": RULESET_VERSION,
+            "max_payees": MAX_PAYEES,
+            "max_uncles": MAX_UNCLES,
+        })),
+    )
 }
 
-/// Returns pool metrics in grafana exposition format
-///
-/// The exposition also includes parsed coinbase outputs for showing
-/// the current coinbase payout distribution
 /// How long `/metrics` waits for the node's P2P health snapshot. The node
 /// answers from its event loop, which never blocks, so this only trips if the
 /// node has stopped; the scrape then omits the P2P series rather than hang.
 const P2P_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 
-async fn metrics(State(state): State<Arc<AppState>>) -> String {
+/// Expose the per-listener saturation counter alongside pool and node metrics.
+async fn metrics(State(state): State<Arc<AppState>>, shed_total: u64) -> String {
     //  Get base metrics
     let pool_metrics = state.metrics_handle.get_metrics().await;
     let mut exposition = pool_metrics.get_exposition();
+    exposition.push_str(&format!(
+        "# TYPE p2pool_api_requests_shed_total counter\np2pool_api_requests_shed_total {shed_total}\n"
+    ));
+    let payout = state.chain_store_handle.payout_metrics();
+    exposition.push_str(&format!(
+        "# TYPE p2pool_pplns_folded_scripts gauge\n\
+        p2pool_pplns_folded_scripts {}\n\
+        # TYPE p2pool_pplns_folded_weight gauge\n\
+        p2pool_pplns_folded_weight {}\n\
+        # TYPE p2pool_pplns_dropped_scripts gauge\n\
+        p2pool_pplns_dropped_scripts {}\n\
+        # TYPE p2pool_pplns_dropped_weight gauge\n\
+        p2pool_pplns_dropped_weight {}\n",
+        payout.folded_scripts, payout.folded_weight, payout.dropped_scripts, payout.dropped_weight
+    ));
+    let stalled = u8::from(state.chain_store_handle.unresolvable_heavier_fork());
+    exposition.push_str(&format!("# TYPE p2pool_unresolvable_heavier_fork_total counter\np2pool_unresolvable_heavier_fork_total {stalled}\n"));
 
     if let Some(coinbase_distribution) = parse_coinbase::get_distribution(
         &state.tracker_handle,
@@ -289,10 +348,6 @@ fn work_to_f64(work: bitcoin::Work) -> f64 {
         .fold(0.0_f64, |acc, &byte| acc * 256.0 + byte as f64)
 }
 
-/// Response type for the /peers endpoint.
-///
-use p2poolv2_lib::node::connection_tracker::PeerInfoResponse;
-
 /// Returns enriched info for all connected peers including IP, direction,
 /// and connection duration.
 async fn peers(
@@ -361,7 +416,24 @@ async fn unblock_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::State;
+    use axum::extract::{ConnectInfo, State};
+    use base64::Engine;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::{Amount, Network, TxOut};
+    use p2poolv2_lib::accounting::stats::metrics;
+    use p2poolv2_lib::shares::share_block::ShareBlock;
+    use p2poolv2_lib::stratum::work::block_template::BlockTemplate;
+    use p2poolv2_lib::stratum::work::coinbase::parse_address;
+    use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
+    use p2poolv2_lib::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const TEST_PEER: ConnectInfo<SocketAddr> =
+        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234));
 
     #[test]
     fn test_work_to_f64() {
@@ -377,19 +449,6 @@ mod tests {
         assert_eq!(work_to_f64(larger), 65536.0);
         assert!(work_to_f64(larger) > work_to_f64(bitcoin::Work::from_le_bytes(le)));
     }
-
-    use base64::Engine;
-    use bitcoin::blockdata::constants::genesis_block;
-    use bitcoin::{Amount, Network, TxOut};
-    use p2poolv2_lib::accounting::stats::metrics;
-    use p2poolv2_lib::shares::share_block::ShareBlock;
-    use p2poolv2_lib::stratum::work::block_template::BlockTemplate;
-    use p2poolv2_lib::stratum::work::coinbase::parse_address;
-    use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
-    use p2poolv2_lib::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
-    use std::collections::HashMap;
-    use std::str::FromStr;
-    use std::sync::Arc;
 
     /// Helper to build an AppState with the given NodeHandle for endpoint tests.
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
@@ -417,7 +476,10 @@ mod tests {
         let node_handle = NodeHandle::new_for_test();
         let (state, _temp_dir) = build_test_state(node_handle).await;
 
-        let exposition = metrics(State(state)).await;
+        let exposition = metrics(State(state), 7).await;
+        assert!(exposition.contains(
+            "# TYPE p2pool_api_requests_shed_total counter\np2pool_api_requests_shed_total 7\n"
+        ));
 
         assert!(exposition.contains("# TYPE p2p_connected_peers gauge\np2p_connected_peers 0\n"));
         assert!(exposition.contains("p2p_connections_closed_unresponsive_total 0\n"));
@@ -490,7 +552,7 @@ mod tests {
             .unwrap();
         state.chain_store_handle.organise_block().await.unwrap();
 
-        let exposition = metrics(State(state)).await;
+        let exposition = metrics(State(state), 0).await;
 
         assert!(exposition.contains("bitcoin_blocks_found_total 1\n"));
         assert!(exposition.contains(&format!(
@@ -640,7 +702,7 @@ mod tests {
             auth_token: None,
         });
 
-        let response_body = metrics(State(state)).await;
+        let response_body = metrics(State(state), 0).await;
 
         println!("{response_body}");
 
@@ -687,13 +749,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_rest_with_valid_auth_header_succeeds() {
-        use tower::ServiceExt;
-
         let (state, _temp_dir, base64_credentials) = build_auth_test_state().await;
-        let app = build_router(state.clone(), state.app_config.clone());
+        let app = build_router(state, TrustedProxies::default()).layer(Extension(TEST_PEER));
 
         let request = http::Request::builder()
-            .uri("/health")
+            .uri("/peers")
             .header("Authorization", format!("Basic {base64_credentials}"))
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .unwrap();
@@ -704,13 +764,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_rest_without_auth_header_returns_401() {
-        use tower::ServiceExt;
-
         let (state, _temp_dir, _base64_credentials) = build_auth_test_state().await;
-        let app = build_router(state.clone(), state.app_config.clone());
+        let app = build_router(state, TrustedProxies::default()).layer(Extension(TEST_PEER));
 
-        let request = http::Request::builder()
+        // Public health check remains accessible without credentials.
+        let health_req = http::Request::builder()
             .uri("/health")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let health_res = app.clone().oneshot(health_req).await.unwrap();
+        assert_eq!(health_res.status(), http::StatusCode::OK);
+
+        // Admin routes require Basic auth.
+        let request = http::Request::builder()
+            .uri("/blocked_ips")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .unwrap();
 
@@ -720,14 +787,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_rest_with_token_param_returns_401() {
-        use tower::ServiceExt;
-
         let (state, _temp_dir, base64_credentials) = build_auth_test_state().await;
-        let app = build_router(state.clone(), state.app_config.clone());
+        let app = build_router(state, TrustedProxies::default()).layer(Extension(TEST_PEER));
 
-        // Token query param should NOT authenticate REST routes
+        // Token query param should NOT authenticate admin REST routes
         let request = http::Request::builder()
-            .uri(format!("/health?token={base64_credentials}"))
+            .uri(format!("/blocked_ips?token={base64_credentials}"))
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .unwrap();
 
@@ -737,8 +802,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cors_headers_present_when_enabled() {
-        use tower::ServiceExt;
-
         let node_handle = NodeHandle::new_for_test();
         let (chain_store_handle, _temp_dir) =
             p2poolv2_lib::test_utils::setup_test_chain_store_handle(true).await;
@@ -759,7 +822,7 @@ mod tests {
             auth_token: None,
         });
 
-        let app = build_router(state.clone(), state.app_config.clone());
+        let app = build_router(state, TrustedProxies::default()).layer(Extension(TEST_PEER));
 
         let request = http::Request::builder()
             .uri("/health")

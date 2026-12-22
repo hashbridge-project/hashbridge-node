@@ -22,6 +22,7 @@ test-utils = ["dep:rand", "dep:tempfile", "p2poolv2_config/test-utils"]
 sim = ["dep:rand"]
 
 [dependencies]
+hashbrown = { version = "0.17.1", default-features = false }
 # Optional test utilities dependencies
 rand = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
@@ -52,6 +53,8 @@ ciborium = { workspace = true }
 uint = { workspace = true }
 
 [dev-dependencies]
+# Integration tests link the real library and use its shared share builders.
+p2poolv2_lib = { workspace = true }
 bitcoindrpc = { path = "../bitcoindrpc", features = ["test-utils"] }
 p2poolv2_config = { path = "../p2poolv2_config", features = ["test-utils"] }
 tempfile.workspace = true
@@ -69,6 +72,13 @@ criterion.workspace = true
 name = "pplns_window"
 harness = false
 required-features = ["test-utils"]
+
+[[bin]]
+name = "window_gate"
+path = "tools/window_gate.rs"
+required-features = ["test-utils"]
+test = false
+bench = false
 
 [[bench]]
 name = "sum_u64"

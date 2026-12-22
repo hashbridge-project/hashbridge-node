@@ -74,12 +74,18 @@ level = "info"
 [api]
 hostname = "127.0.0.1"
 port = 46884
-# Optional authentication credentials
+# Required for /metrics, /peers and /blocked_ips. Public reads need no credentials.
 # auth_user = "admin"
-# auth_token is of the format salt:password-hmac. Use can p2poolv2_cli gen-auth to generate a token.
+# Generate a salt$hmac token with p2poolv2_cli gen-auth.
 # auth_token = "your_secret_token"
 # auth_password is the raw password for p2poolv2_cli client auth only. Do not set on server config.
 # auth_password = "your_password"
+# Enable only behind a loopback proxy that sanitizes client IP headers.
+# trust_loopback_proxy = false
+# Other proxies (IP addresses or CIDRs) allowed to set client IP headers.
+# Prefer the exact proxy address: every host in a listed range can choose the
+# address it is rate limited as.
+# trusted_proxies = ["172.18.0.5", "fd00::5/128"]
 # Enable permissive CORS (careful with this; allows any origin)
 # cors_allowed = false
 

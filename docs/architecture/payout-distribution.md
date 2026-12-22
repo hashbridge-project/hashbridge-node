@@ -1,5 +1,5 @@
-**The architecture files are overview. The goal is make it easier
-for new comers to the code base and readers to quickly understand
+**The architecture files are LLM generated. The goal is make it easier
+for new comers to the code base and other LLMs to quickly understand
 the design and remain consistent with the design choices.**
 
 # Payout Distribution
@@ -33,13 +33,19 @@ gone.
    that string, `amount * weight / total` truncated (the product in 256
    bits, the total saturating at `u128::MAX`), and the last address gets
    the remainder.
-6. **Fold:** over the split's outputs whose script is never a fallback in
-   the window, ascending by (amount, script bytes): fold a script when its
-   amount is below `dust_sats` or while more than `max_outputs` outputs
-   remain (each fold leaves one fewer). A folded script's weight moves to
-   the fallbacks it came through, and rule 5 runs once more. There is no
-   second fold. `max_outputs` is 500 and `dust_sats` 10,000 on mainnet and
-   546 on the test networks (`PayeeLimits::for_network`,
+6. **Fold and post-fold cap:** over the split's outputs whose script is
+   never a fallback in the window, ascending by (amount, script bytes):
+   fold a script when its amount is below `dust_sats` or while more than
+   `max_outputs` outputs remain (each fold moves that script's weight to
+   the fallbacks it came through). Because folding can activate a fallback
+   that previously had zero weight, folding repeats until no foldable
+   payee remains to fold (implemented incrementally in O(log N) per fold
+   because folding conserves total weight, followed by one exact rule 5
+   split). If distinct remaining outputs still exceed `max_outputs` once
+   every foldable payee has folded, drop the smallest excess outputs by
+   (amount, script bytes) and run rule 5 once more on the remaining
+   `<= max_outputs` scripts. `max_outputs` is 500 and `dust_sats` 10,000
+   on mainnet and 546 on the test networks (`PayeeLimits::for_network`,
    `shares/payee.rs`).
 
 ## Invariants
@@ -52,9 +58,10 @@ gone.
   The list is in the share body, committed by the header's `payee_root`;
   the window reads it from the `PayeeLists` column family. A list the
   window needs and the store lacks is an error, never an empty list.
-- **Fallbacks never fold.** The cap bounds payees only, so a coinbase can
-  have more than `max_outputs` outputs when the window has that many
-  fallbacks.
+- **Output count is strictly bounded by `max_outputs`.** Payees fold into
+  their fallbacks first until no foldable payee remains to fold; only if
+  distinct remaining fallback scripts alone exceed `max_outputs` are the
+  smallest fallbacks dropped down to `max_outputs` (ADR-0007).
 - **No fallback payee.** An empty window, zero total weight, an unresolved
   anchor or a store error is an `Err`. There is no node-local fallback
   address to pay instead (the old `bootstrap_address` key is gone).
@@ -76,7 +83,7 @@ these move with it.
 
 | Quantity | Value | Where |
 |---|---|---|
-| Window cache | `N + W + W/100` | `PplnsWindow::cache_capacity` |
+| Window cache | `N + W + W/14` | `PplnsWindow::cache_capacity` |
 | Full-validation zone | `PAYOUT_DEPTH` | `is_in_pplns_zone` |
 | Body retention | `2 * PAYOUT_DEPTH` | `PRUNE_DEPTH` |
 

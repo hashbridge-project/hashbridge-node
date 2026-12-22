@@ -38,6 +38,8 @@ use crate::pool_difficulty::MockPoolDifficulty;
 #[cfg(test)]
 use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
 use crate::shares::share_commitment::ShareCommitment;
+#[cfg(all(feature = "sim", feature = "test-utils"))]
+use crate::shares::validation::is_within_payout_depth;
 #[cfg(test)]
 use crate::shares::witness_commitment::WitnessCommitment;
 #[cfg(test)]
@@ -182,6 +184,56 @@ pub async fn build_confirmed_test_chain(
         blocks.push(block);
     }
     blocks
+}
+
+/// Install a linear candidate chain, with bodies only for the heights
+/// selected by the actual missing-data scan. Stop at the first full tier.
+#[cfg(all(feature = "sim", feature = "test-utils"))]
+pub async fn cold_sync_test_chain(chain: &ChainStoreHandle, tip: u32) -> Vec<ShareBlock> {
+    let genesis = genesis_for_tests();
+    chain.init_or_setup_genesis(genesis.clone()).await.unwrap();
+    let mut blocks = Vec::with_capacity(tip as usize + 1);
+    blocks.push(genesis);
+    for height in 1..=tip {
+        let block = TestShareBlockBuilder::new()
+            .prev_share_blockhash(blocks[height as usize - 1].block_hash().to_string())
+            .time(1_700_000_000 + height)
+            .build();
+        chain.organise_header(block.header.clone()).await.unwrap();
+        blocks.push(block);
+    }
+    let requested = chain.get_candidate_blocks_missing_data(None).unwrap();
+    for hash in requested {
+        let height = chain
+            .get_block_metadata(&hash)
+            .unwrap()
+            .expected_height
+            .unwrap();
+        chain
+            .add_share_block(blocks[height as usize].clone())
+            .await
+            .unwrap();
+        if !is_within_payout_depth(height, tip) {
+            chain.mark_assumed_valid(hash).await.unwrap();
+        }
+    }
+    chain.organise_block().await.unwrap();
+    blocks
+}
+
+/// Build a linked, timestamp-ordered header fixture without writing bodies.
+#[cfg(test)]
+pub fn linked_test_headers(parent: &ShareHeader, count: usize) -> Vec<ShareHeader> {
+    let mut headers = Vec::with_capacity(count);
+    let mut previous = parent.block_hash();
+    for offset in 1..=count {
+        let mut header = parent.clone();
+        header.prev_share_blockhash = previous;
+        header.time = parent.time + offset as u32;
+        previous = header.block_hash();
+        headers.push(header);
+    }
+    headers
 }
 
 /// Build a share header with a specific miner pubkey and work level.

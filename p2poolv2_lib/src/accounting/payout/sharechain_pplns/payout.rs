@@ -9,17 +9,15 @@
 //! distributes payouts proportionally by weight, with the dust fold and
 //! output cap (TDR 05).
 
+use super::pplns_window::cached_outputs;
 use crate::accounting::OutputPair;
-use crate::accounting::payout::payout_distribution::{
-    PayoutDistribution, append_window_distribution,
-};
+use crate::accounting::payout::payout_distribution::PayoutDistribution;
 use crate::accounting::payout::sharechain_pplns::pplns_window::PplnsWindow;
 #[cfg(test)]
 #[mockall_double::double]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 #[cfg(not(test))]
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
-use crate::shares::payee::PayeeLimits;
 use bitcoin::{Amount, BlockHash};
 use std::error::Error;
 use std::sync::{Arc, RwLock};
@@ -29,7 +27,7 @@ use std::sync::{Arc, RwLock};
 /// Holds a shared PplnsWindow behind Arc<RwLock<>> so the same window
 /// can be read concurrently by the validation worker while the notify
 /// task writes updates. Each call to fill_distribution_from_shares
-/// acquires a write lock to update the window and compute the distribution.
+/// updates the window on misses and folds a snapshot outside the lock.
 pub struct Payout {
     pplns_window: Arc<RwLock<PplnsWindow>>,
 }
@@ -85,29 +83,14 @@ impl PayoutDistribution for Payout {
             return Ok(());
         }
 
-        // expect will stop start_notify task in main
-        let mut window = self
-            .pplns_window
-            .write()
-            .expect("PPLNS window lock poisoned on write");
-        window.update(chain_store_handle)?;
-
-        if window.is_empty() {
-            return Err(format!(
-                "PPLNS window has no confirmed entries, cannot build a payout for anchor {anchor}"
-            )
-            .into());
-        }
-
-        let window_weights = window.get_distribution_from_start_hash(anchor, chain_store_handle)?;
-
-        append_window_distribution(
-            &window_weights,
-            remaining_total_amount,
-            &PayeeLimits::for_network(window.network()),
-            distribution,
+        let outputs = cached_outputs(
+            &self.pplns_window,
+            chain_store_handle,
+            anchor,
+            remaining_total_amount.to_sat(),
+            true,
         )?;
-
+        distribution.extend_from_slice(&outputs);
         Ok(())
     }
 }
