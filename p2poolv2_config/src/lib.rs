@@ -73,7 +73,7 @@ pub struct StratumConfig<State = Raw> {
     pub fee_address: Option<String>,
     /// The fee basis points
     pub fee: Option<u16>,
-    /// The network can be "main", "testnet4" or "signet
+    /// The network can be "main", "bitcoin", "mainnet", "testnet4", "signet", or "regtest"
     #[serde(deserialize_with = "deserialize_network")]
     pub network: bitcoin::Network,
     /// The version mask to use for version-rolling
@@ -167,13 +167,16 @@ impl StratumConfig<Raw> {
 }
 
 /// Helper function to deserialize the network from the config file.
-/// Possible values are: main, test, testnet4, signet, regtest
+/// Possible values are: main, bitcoin, mainnet, test, testnet4, signet, regtest
 fn deserialize_network<'de, D>(deserializer: D) -> Result<bitcoin::Network, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let network_string: String = serde::Deserialize::deserialize(deserializer)?;
-    bitcoin::Network::from_core_arg(&network_string).map_err(serde::de::Error::custom)
+    match network_string.as_str() {
+        "bitcoin" | "mainnet" => Ok(bitcoin::Network::Bitcoin),
+        _ => bitcoin::Network::from_core_arg(&network_string).map_err(serde::de::Error::custom),
+    }
 }
 
 fn deserialize_version_mask<'de, D>(deserializer: D) -> Result<i32, D::Error>
@@ -1570,5 +1573,112 @@ mod tests {
         );
         assert_eq!(config.network.target_outbound_peers, 12);
         assert_eq!(config.network.max_known_peers, 128);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_main() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"main\"");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Bitcoin);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_bitcoin_alias() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"bitcoin\"");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Bitcoin);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_mainnet_alias() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"mainnet\"");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Bitcoin);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_testnet4() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"testnet4\"");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Testnet4);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_signet() {
+        let raw_config = include_str!("../../config.sample.toml");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(raw_config, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Signet);
+    }
+
+    #[test]
+    fn deserialize_network_accepts_regtest() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"regtest\"");
+        let loaded: Config = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(loaded.stratum.network, bitcoin::Network::Regtest);
+    }
+
+    #[test]
+    fn deserialize_network_rejects_unknown_network() {
+        let raw_config = include_str!("../../config.sample.toml")
+            .replace("network = \"signet\"", "network = \"unknownnet\"");
+        let result: Result<Config, _> = config::Config::builder()
+            .add_source(config::File::from_str(
+                &raw_config,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize();
+        assert_err!(result);
     }
 }

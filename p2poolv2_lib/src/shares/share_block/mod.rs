@@ -700,7 +700,7 @@ mod tests {
         );
         assert_eq!(
             hash(bitcoin::Network::Bitcoin),
-            "96d8f631cdb469dfcb18cf606e9c4dde0f6f998a6b0dbdcbe0010207c9bd3cf2"
+            "ffa78e3d63e6fcc8f45749ba56eb63f4d52b87bc749bb0be21969a4bb9c4f6b8"
         );
     }
 

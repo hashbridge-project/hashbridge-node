@@ -82,8 +82,8 @@ const SIGNET_GENESIS_DATA: GenesisData = GenesisData {
     timestamp: launch_time(1776855600),
 };
 
-// Testnet4 block hash 0000000000a57b6dd9b7340a2e2cbb7069a0ccdf28f3db69070ea89d7287444b,
-// mined on previousblockhash 0000000000652fb23ade2b38f96257dc2b7d2cb487cc2344cac2d2546e5ceec5.
+// Testnet4 block hash 000000000000000216cf4048741d60335f27012c271df95ce43eb97a79357a40 (height 157012),
+// mined on previousblockhash 0000000000b96287e13f59f89a74eaf9d744cb8decef9813ab22e8f382293506.
 const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("testnet4.dat"),
@@ -96,7 +96,7 @@ const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
 const MAINNET_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("main.dat"),
-    bitcoin_height: 920527,
+    bitcoin_height: 949196,
     timestamp: launch_time(1776855600),
 };
 
@@ -193,6 +193,7 @@ mod tests {
                 .unwrap()
         );
         assert!(block.check_merkle_root());
+        assert_eq!(block.bip34_block_height().unwrap(), genesis.bitcoin_height);
     }
 
     #[test]
