@@ -14,7 +14,8 @@ pub mod preflight;
 pub mod signal;
 
 use bitcoindrpc::BitcoindRpcClient;
-use p2poolv2_api::start_api_server;
+use p2poolv2_api::api::error::ApiError;
+use p2poolv2_api::api::server::start_tracked_api_server;
 use p2poolv2_lib::accounting::payout::sharechain_pplns;
 use p2poolv2_lib::accounting::stats::metrics;
 use p2poolv2_lib::config::Config;
@@ -28,18 +29,22 @@ use p2poolv2_lib::shares::validation;
 use p2poolv2_lib::store::Store;
 use p2poolv2_lib::store::writer::{StoreHandle, StoreWriter, write_channel};
 use p2poolv2_lib::stratum::emission::Emission;
+use p2poolv2_lib::stratum::work::block_submit::{BlockSender, run_submitter};
 use p2poolv2_lib::stratum::work::gbt::start_gbt;
 use p2poolv2_lib::stratum::work::notify::start_notify;
 use p2poolv2_lib::stratum::work::prepared_notify::PreparedNotifyParams;
 use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
 use p2poolv2_lib::stratum::zmq_listener::{ZmqListener, ZmqListenerTrait};
 use signal::{ShutdownReason, setup_signal_handler};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, trace};
+use tokio::task::JoinSet;
+use tracing::{debug, error, info, warn};
 
 /// Interval in seconds to poll for new block templates since the last zmq event signal
 const GBT_POLL_INTERVAL: u64 = 10;
@@ -68,56 +73,107 @@ pub struct NodeRunner {
     stopping_rx: tokio::sync::oneshot::Receiver<()>,
     node_handle: NodeHandle,
     api_shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    api: JoinHandle<Result<(), ApiError>>,
+    actor: JoinHandle<()>,
+    writer: thread::JoinHandle<()>,
+    writer_done: oneshot::Receiver<()>,
+    blocks: BlockSender,
+    pruning: JoinHandle<()>,
+    producers: JoinSet<Result<(), String>>,
+    submitter: JoinSet<std::io::Result<()>>,
 }
 
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl NodeRunner {
-    /// Run the node event loop until shutdown. Returns an appropriate exit code.
-    pub async fn run(self) -> ExitCode {
+    /// Supervise producers, then stop admission before draining durable work.
+    pub async fn run(mut self) -> ExitCode {
         let mut exit_receiver = self.exit_sender.subscribe();
-
-        let exit_sender = self.exit_sender;
-        let node_handle = self.node_handle;
-        let api_shutdown_tx = self.api_shutdown_tx;
-
-        let stop_all = async move |reason: ShutdownReason| -> ShutdownReason {
-            info!("Node shutting down...");
-
-            if let Err(e) = node_handle.shutdown().await {
-                error!("Failed to shutdown node: {e}");
+        let early = *exit_receiver.borrow_and_update();
+        let mut api_stopped = false;
+        let mut writer_stopped = false;
+        let mut reason = if early != ShutdownReason::None {
+            early
+        } else {
+            tokio::select! {
+                _ = self.stopping_rx => ShutdownReason::Error,
+                _ = exit_receiver.changed() => *exit_receiver.borrow(),
+                result = self.producers.join_next() => {
+                    error!("Node producer stopped: {result:?}");
+                    ShutdownReason::Error
+                }
+                result = self.submitter.join_next(), if !self.submitter.is_empty() => {
+                    error!("Block submitter stopped: {result:?}");
+                    ShutdownReason::Error
+                }
+                _ = &mut self.writer_done => {
+                    writer_stopped = true;
+                    error!("Store writer stopped unexpectedly");
+                    ShutdownReason::Error
+                }
+                result = &mut self.api => {
+                    api_stopped = true;
+                    error!("API server stopped: {result:?}");
+                    ShutdownReason::Error
+                }
             }
-
-            let _ = api_shutdown_tx.send(());
-            let _ = exit_sender.send(reason);
-            reason
         };
 
-        // Check if shutdown was already requested before we started waiting
-        let early_reason = *exit_receiver.borrow();
-        if early_reason != ShutdownReason::None {
-            stop_all(early_reason).await;
-            trace!("Waiting signal handlers");
-            self.sig_handle.await.unwrap();
-            return if early_reason == ShutdownReason::Signal {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
+        info!("Node shutting down");
+        self.exit_sender.send_replace(reason);
+        self.producers.shutdown().await;
+        self.pruning.abort();
+        let _ = self.pruning.await;
+        drop(self.blocks);
+        match tokio::time::timeout(DRAIN_TIMEOUT, self.submitter.join_next()).await {
+            Ok(None | Some(Ok(Ok(())))) => {}
+            Ok(result) => {
+                error!("Block submitter failed during drain: {result:?}");
+                reason = ShutdownReason::Error;
+            }
+            Err(_) => {
+                warn!("Block drain timed out, retained spool will replay on restart");
+                self.submitter.shutdown().await;
+            }
         }
 
-        let shutdown_reason = tokio::select! {
-            _ = self.stopping_rx => {
-                stop_all(ShutdownReason::Error).await
-            },
-            _ = exit_receiver.changed() => {
-                let reason = *exit_receiver.borrow();
-                stop_all(reason).await
-            },
-        };
+        if !matches!(
+            tokio::time::timeout(DRAIN_TIMEOUT, self.node_handle.shutdown()).await,
+            Ok(Ok(()))
+        ) {
+            error!("Node shutdown failed or timed out");
+            reason = ShutdownReason::Error;
+            self.actor.abort();
+        }
+        if self.actor.await.is_err() {
+            reason = ShutdownReason::Error;
+        }
 
-        trace!("Waiting signal handlers");
-        self.sig_handle.await.unwrap();
-
-        if shutdown_reason == ShutdownReason::Signal {
+        // The API holds a StoreHandle. Release it before waiting for the
+        // writer to observe the last sender closing and drain its queue.
+        let _ = self.api_shutdown_tx.send(());
+        if !api_stopped
+            && !matches!(
+                tokio::time::timeout(DRAIN_TIMEOUT, &mut self.api).await,
+                Ok(Ok(Ok(())))
+            )
+        {
+            error!("API shutdown failed or timed out");
+            self.api.abort();
+            reason = ShutdownReason::Error;
+        }
+        let drained = writer_stopped
+            || tokio::time::timeout(DRAIN_TIMEOUT, self.writer_done)
+                .await
+                .is_ok();
+        if !drained || self.writer.join().is_err() {
+            error!("Store writer failed or timed out during drain");
+            reason = ShutdownReason::Error;
+        }
+        if self.sig_handle.await.is_err() {
+            reason = ShutdownReason::Error;
+        }
+        if reason == ShutdownReason::Signal {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -131,31 +187,44 @@ impl NodeRunner {
 /// `NodeHandles::emissions_tx` and `NodeHandles::template_rx` before
 /// calling `NodeRunner::run()`.
 pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), ExitCode> {
+    let stratum_config = config.validate().map_err(|error| {
+        error!("Invalid node configuration: {error}");
+        ExitCode::FAILURE
+    })?;
     let exit_sender = watch::Sender::new(ShutdownReason::None);
     let sig_handle = setup_signal_handler(exit_sender.clone());
 
-    let genesis = ShareBlock::build_genesis_for_network(config.stratum.network).unwrap();
-    let store = Arc::new(Store::new(config.store.path.clone(), false).unwrap());
+    let genesis =
+        ShareBlock::build_genesis_for_network(config.stratum.network).map_err(|error| {
+            error!("Invalid network genesis: {error}");
+            ExitCode::FAILURE
+        })?;
+    let genesis_hash = genesis.block_hash();
+    let store = Arc::new(
+        Store::new(config.store.path.clone(), false).map_err(|error| {
+            error!("Cannot open store at {}: {error}", config.store.path);
+            ExitCode::FAILURE
+        })?,
+    );
 
     let (write_tx, write_rx) = write_channel();
     let store_writer = StoreWriter::new(store.clone(), write_rx);
-    let exit_sender_store = exit_sender.clone();
-    let exit_receiver_store = exit_sender.subscribe();
-    tokio::task::spawn_blocking(move || {
-        store_writer.run();
-        if *exit_receiver_store.borrow() == ShutdownReason::None {
-            tracing::error!("Store writer stopped unexpectedly");
-            let _ = exit_sender_store.send(ShutdownReason::Error);
-        }
-    });
+    let (writer_finished, writer_done) = oneshot::channel();
+    let writer = thread::Builder::new()
+        .name("store-writer".into())
+        .spawn(move || {
+            store_writer.run();
+            let _ = writer_finished.send(());
+        })
+        .map_err(|error| {
+            error!("Cannot start store writer: {error}");
+            ExitCode::FAILURE
+        })?;
 
     let store_handle = StoreHandle::new(store.clone(), write_tx);
     let chain_store_handle = ChainStoreHandle::new(store_handle, config.stratum.network);
 
-    if let Err(e) = chain_store_handle
-        .init_or_setup_genesis(genesis.clone())
-        .await
-    {
+    if let Err(e) = chain_store_handle.init_or_setup_genesis(genesis).await {
         error!("Failed to initialise chain at {}: {e}", config.store.path);
         return Err(ExitCode::FAILURE);
     }
@@ -189,13 +258,8 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     }
 
-    background_tasks::start_block_body_pruning(
-        chain_store_handle.clone(),
-        exit_sender.clone(),
-        exit_sender.subscribe(),
-    );
-
-    let stratum_config = config.stratum.clone().parse().unwrap();
+    let mut producers = JoinSet::new();
+    let mut submitter = JoinSet::new();
     let bitcoinrpc_config = config.bitcoinrpc.clone();
 
     let (notify_tx, notify_rx) = mpsc::channel(NOTIFY_CHANNEL_CAPACITY);
@@ -205,15 +269,13 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     let zmq_trigger_rx = match ZmqListener.start(&stratum_config.zmqpubhashblock) {
         Ok(rx) => rx,
         Err(e) => {
-            error!("Failed to set up ZMQ publisher: {e}");
-            return Err(ExitCode::FAILURE);
+            warn!("Failed to set up ZMQ publisher, using polling: {e}");
+            mpsc::channel(1).1
         }
     };
 
-    let exit_sender_gbt = exit_sender.clone();
-    let exit_receiver_gbt = exit_sender.subscribe();
-    tokio::spawn(async move {
-        if let Err(e) = start_gbt(
+    producers.spawn(async move {
+        start_gbt(
             bitcoinrpc_config,
             notify_tx_for_gbt,
             GBT_POLL_INTERVAL,
@@ -221,25 +283,22 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             zmq_trigger_rx,
         )
         .await
-            && *exit_receiver_gbt.borrow() == ShutdownReason::None
-        {
-            tracing::error!("Failed to fetch block template. Shutting down. \n {e}");
-            let _ = exit_sender_gbt.send(ShutdownReason::Error);
-        }
+        .map_err(|error| error.to_string())
     });
 
     let (template_tx, template_rx) = watch::channel(None);
 
     let chain_store_handle_for_notify = chain_store_handle.clone();
     let pool_difficulty_for_notify =
-        PoolDifficulty::build(&chain_store_handle).expect("Failed to build pool difficulty");
+        PoolDifficulty::build(&chain_store_handle).map_err(|error| {
+            error!("Failed to build pool difficulty: {error}");
+            ExitCode::FAILURE
+        })?;
 
     let cloned_stratum_config = stratum_config.clone();
     let payout = sharechain_pplns::Payout::new(stratum_config.network);
     let shared_pplns_window = payout.shared_pplns_window();
-    let exit_sender_notify = exit_sender.clone();
-    let exit_receiver_notify = exit_sender.subscribe();
-    tokio::spawn(async move {
+    producers.spawn(async move {
         info!("Starting the work notifier...");
         start_notify(
             notify_rx,
@@ -250,16 +309,13 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             pool_difficulty_for_notify,
         )
         .await;
-        if *exit_receiver_notify.borrow() == ShutdownReason::None {
-            error!("Notifier stopped unexpectedly");
-            let _ = exit_sender_notify.send(ShutdownReason::Error);
-        }
+        Err("Work notifier stopped".into())
     });
 
     let (emissions_tx, emissions_rx) = mpsc::channel::<Emission>(EMISSIONS_BUFFER_SIZE);
     let metrics_handle = metrics::start_metrics();
 
-    let (node_handle, stopping_rx) = match NodeHandle::new(
+    let (node_handle, stopping_rx, actor) = match NodeHandle::new_tracked(
         config.clone(),
         chain_store_handle.clone(),
         emissions_rx,
@@ -278,22 +334,21 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
 
     info!("Node started");
 
+    // Replay even if the operator disabled the hub listener after a crash.
+    let bitcoindrpc_client = BitcoindRpcClient::new(
+        &config.bitcoinrpc.url,
+        &config.bitcoinrpc.username,
+        &config.bitcoinrpc.password,
+    )
+    .map_err(|e| {
+        error!("Failed to create the bitcoind client for the hub link: {e}");
+        ExitCode::FAILURE
+    })?;
+    let (blocks, receiver) = BlockSender::channel();
+    let spool = Path::new(&config.store.path).join("block_spool");
+    submitter.spawn(run_submitter(spool, bitcoindrpc_client, receiver));
     if let Some(hub_ipc) = config.hub_ipc.clone() {
-        let genesis = ShareBlock::build_genesis_for_network(stratum_config.network)
-            .map_err(|e| {
-                error!("Failed to build genesis for the hub link: {e}");
-                ExitCode::FAILURE
-            })?
-            .block_hash();
-        let bitcoindrpc_client = BitcoindRpcClient::new(
-            &config.bitcoinrpc.url,
-            &config.bitcoinrpc.username,
-            &config.bitcoinrpc.password,
-        )
-        .map_err(|e| {
-            error!("Failed to create the bitcoind client for the hub link: {e}");
-            ExitCode::FAILURE
-        })?;
+        let genesis = genesis_hash;
         if !hub_ipc.wait_for_chain_sync {
             info!("Hub IPC does not wait for share chain sync: hubs get work at once");
         }
@@ -317,20 +372,19 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
             tracker: tracker_handle.clone(),
             template_rx: template_rx.clone(),
             emissions_tx: emissions_tx.clone(),
-            bitcoindrpc_client,
+            jobs: Default::default(),
+            blocks: blocks.clone(),
             chain_sync,
             median_time_past,
         };
-        let exit_sender_hub_ipc = exit_sender.clone();
-        tokio::spawn(async move {
-            if let Err(e) = hub_ipc::server::serve(&hub_ipc.listen, ctx).await {
-                error!("Hub IPC stopped: {e}");
-                let _ = exit_sender_hub_ipc.send(ShutdownReason::Error);
-            }
+        producers.spawn(async move {
+            hub_ipc::server::serve(&hub_ipc.listen, ctx)
+                .await
+                .map_err(|error| format!("Hub IPC stopped: {error}"))
         });
     }
 
-    let api_shutdown_tx = match start_api_server(
+    let (api_shutdown_tx, _port, api) = match start_tracked_api_server(
         config.api.clone(),
         chain_store_handle.clone(),
         metrics_handle.clone(),
@@ -341,7 +395,7 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     )
     .await
     {
-        Ok((shutdown_tx, _port)) => shutdown_tx,
+        Ok(result) => result,
         Err(e) => {
             error!("Error starting API server: {e}");
             return Err(ExitCode::FAILURE);
@@ -358,7 +412,20 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         shutdown_tx: exit_sender.clone(),
     };
 
+    let pruning = background_tasks::start_block_body_pruning(
+        chain_store_handle,
+        exit_sender.clone(),
+        exit_sender.subscribe(),
+    );
     let runner = NodeRunner {
+        blocks,
+        writer_done,
+        api,
+        actor,
+        writer,
+        pruning,
+        producers,
+        submitter,
         exit_sender,
         sig_handle,
         stopping_rx,
@@ -367,4 +434,43 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     };
 
     Ok((handles, runner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2poolv2_lib::config::HubIpcConfig;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+
+    #[tokio::test]
+    async fn shutdown_drains_writer_and_releases_store() {
+        let server = MockServer::start().await;
+        Mock::given(body_partial_json(
+            serde_json::json!({"method": "getblockchaininfo"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "result": { "initialblockdownload": false }, "error": null
+        })))
+        .mount(&server)
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chain").to_str().unwrap().to_owned();
+        let mut config = Config::load("../config.sample.toml")
+            .unwrap()
+            .with_bitcoinrpc_url(server.uri())
+            .with_store_path(path.clone())
+            .with_listen_address("/ip4/127.0.0.1/tcp/0".into())
+            .with_api_hostname("localhost".into())
+            .with_api_port(0);
+        config.network.node_key_file = None;
+        config.hub_ipc = Some(HubIpcConfig {
+            listen: "tcp://127.0.0.1:0".into(),
+            token: "test".into(),
+            wait_for_chain_sync: false,
+        });
+        let (handles, runner) = build_node(config).await.unwrap();
+        handles.shutdown_tx.send_replace(ShutdownReason::Signal);
+        assert_eq!(runner.run().await, ExitCode::SUCCESS);
+        assert!(Store::new(path, false).is_ok());
+    }
 }

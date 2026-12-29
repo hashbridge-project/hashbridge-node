@@ -7,12 +7,14 @@ use crate::shares::payee::Payee;
 use crate::shares::share_commitment::ShareCommitment;
 use bitcoin::BlockHash;
 use dashmap::DashMap;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 pub mod parse_coinbase;
 
 const MAX_JOB_AGE_SECS: u64 = 15 * 60; // 15 minutes
+const MAX_SHARES_PER_JOB: usize = 4096;
 const EXPECTED_SHARES_PER_JOB: usize = 4; // new jobs are created every 10s. Target share period 3s.
 
 /// The job id sent to miners.
@@ -53,14 +55,27 @@ pub struct JobDetails {
     pub template_merkle_branches: Vec<bitcoin::TxMerkleNode>,
 }
 
-/// Lock-free job tracker using DashMap for concurrent access.
+/// Distinguish replay from concurrent job expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShareRecordError {
+    Duplicate,
+    Expired,
+}
+
+/// The job's DashMap entry guards both indexes together. Replays do not
+/// refresh their position in the FIFO.
+#[derive(Debug)]
+struct RecentShares {
+    hashes: HashSet<BlockHash>,
+    order: VecDeque<BlockHash>,
+}
+
+/// Job tracker using DashMap for concurrent access.
 #[derive(Debug)]
 pub struct JobTracker {
     job_details: DashMap<JobId, JobDetails>,
     /// Tracks submitted share hashes per job for duplicate detection (internal only).
-    /// Vec is used instead because each job accumulates very few shares (~3),
-    /// making linear scan faster than hash lookups with far less memory overhead.
-    job_shares: DashMap<JobId, Vec<BlockHash>>,
+    job_shares: DashMap<JobId, RecentShares>,
     latest_job_id: AtomicU64,
 }
 
@@ -107,8 +122,13 @@ impl JobTracker {
                 template_merkle_branches,
             },
         );
-        self.job_shares
-            .insert(job_id, Vec::with_capacity(EXPECTED_SHARES_PER_JOB));
+        self.job_shares.insert(
+            job_id,
+            RecentShares {
+                hashes: HashSet::with_capacity(EXPECTED_SHARES_PER_JOB),
+                order: VecDeque::with_capacity(EXPECTED_SHARES_PER_JOB),
+            },
+        );
         job_id
     }
 
@@ -120,6 +140,11 @@ impl JobTracker {
     /// Get the latest job id without incrementing
     pub fn get_latest_job_id(&self) -> JobId {
         JobId(self.latest_job_id.load(Ordering::SeqCst))
+    }
+
+    /// Check liveness without copying the job or its payee list.
+    pub fn contains_job(&self, job_id: JobId) -> bool {
+        self.job_details.contains_key(&job_id)
     }
 
     /// Get job details by job id
@@ -162,17 +187,32 @@ impl JobTracker {
     }
 
     /// Add a share to shares tracker for duplicate detection.
-    /// Returns true if share is newly inserted, false if job not found or share already exists.
+    /// Returns false for a missing job or a recently recorded share.
     pub fn add_share(&self, job_id: JobId, blockhash: BlockHash) -> bool {
-        let Some(mut shares) = self.job_shares.get_mut(&job_id) else {
-            return false;
-        };
-        if !shares.contains(&blockhash) {
-            shares.push(blockhash);
-            true
-        } else {
-            false
+        self.record_share(job_id, blockhash).is_ok()
+    }
+
+    /// Keep the most recent distinct qualifying hashes. Capacity limits
+    /// replay detection, never admission of a new share.
+    pub(crate) fn record_share(
+        &self,
+        job_id: JobId,
+        blockhash: BlockHash,
+    ) -> Result<(), ShareRecordError> {
+        let mut shares = self
+            .job_shares
+            .get_mut(&job_id)
+            .ok_or(ShareRecordError::Expired)?;
+        if !shares.hashes.insert(blockhash) {
+            return Err(ShareRecordError::Duplicate);
         }
+        if shares.order.len() == MAX_SHARES_PER_JOB
+            && let Some(oldest) = shares.order.pop_front()
+        {
+            shares.hashes.remove(&oldest);
+        }
+        shares.order.push_back(blockhash);
+        Ok(())
     }
 }
 
@@ -208,6 +248,39 @@ pub fn start_tracker_actor() -> Arc<JobTracker> {
 mod tests {
     use super::*;
     use crate::test_utils::{TEST_COINBASE_NSECS, create_test_commitment};
+    use bitcoin::hashes::Hash;
+
+    #[test]
+    fn full_job_admits_a_new_share_and_evicts_only_the_oldest() {
+        let tracker = JobTracker::new();
+        let job = JobId(1);
+        let (hashes, order) = (0..MAX_SHARES_PER_JOB)
+            .map(|index| BlockHash::hash(&index.to_le_bytes()))
+            .map(|hash| (hash, hash))
+            .unzip();
+        tracker
+            .job_shares
+            .insert(job, RecentShares { hashes, order });
+        let oldest = BlockHash::hash(&0usize.to_le_bytes());
+        let second = BlockHash::hash(&1usize.to_le_bytes());
+        let incoming = BlockHash::all_zeros();
+        assert_eq!(
+            tracker.record_share(job, oldest),
+            Err(ShareRecordError::Duplicate)
+        );
+        assert_eq!(tracker.record_share(job, incoming), Ok(()));
+        assert_eq!(
+            tracker.record_share(job, incoming),
+            Err(ShareRecordError::Duplicate)
+        );
+        let shares = tracker.job_shares.get(&job).unwrap();
+        assert_eq!(shares.hashes.len(), MAX_SHARES_PER_JOB);
+        assert_eq!(shares.order.len(), MAX_SHARES_PER_JOB);
+        assert!(!shares.hashes.contains(&oldest));
+        assert!(shares.hashes.contains(&second));
+        assert_eq!(shares.order.front(), Some(&second));
+        assert_eq!(shares.order.back(), Some(&incoming));
+    }
 
     #[test]
     fn test_job_id_generation() {

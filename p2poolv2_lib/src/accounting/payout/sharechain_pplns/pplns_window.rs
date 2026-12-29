@@ -508,7 +508,8 @@ impl PplnsWindow {
     }
 
     /// Walk backward from start_hash through parent pointers until
-    /// finding a block whose parent is in the confirmed entries.
+    /// finding a confirmed parent or covering the full payout depth.
+    /// A complete side-branch window never needs the confirmed suffix.
     /// Returns the collected headers (newest-to-oldest) and the
     /// index of the confirmed entry point the walk lands on.
     ///
@@ -534,20 +535,36 @@ impl PplnsWindow {
         const INITIAL_CAPACITY: usize = 8;
         let mut candidate_headers = Vec::with_capacity(INITIAL_CAPACITY);
         let mut current_hash = start_hash;
-        let mut confirmed_index = None;
-
-        while confirmed_index.is_none() {
+        // Enough history both to cover the payout and to be past the
+        // young-chain maturity exception even for a tiny test window.
+        let limit = self
+            .maturity_skip
+            .saturating_add(self.max_window_shares.max(self.maturity_skip));
+        let mut confirmed_positions = None;
+        while candidate_headers.len() < limit {
             let header = chain_store_handle.get_share_header(&current_hash)?;
             let parent_hash = header.prev_share_blockhash;
             candidate_headers.push((current_hash, header));
             current_hash = parent_hash;
-            confirmed_index = self.find_start_index(current_hash);
+            // Avoid a full cache scan per step on long forks. Shallow
+            // forks need no extra allocation.
+            let position = if candidate_headers.len() <= INITIAL_CAPACITY {
+                self.find_start_index(current_hash)
+            } else {
+                let positions = confirmed_positions.get_or_insert_with(|| {
+                    self.confirmed_entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| (entry.blockhash, index))
+                        .collect::<HashMap<_, _>>()
+                });
+                positions.get(&current_hash).copied()
+            };
+            if let Some(index) = position {
+                return Ok((candidate_headers, index));
+            }
         }
-
-        match confirmed_index {
-            Some(index) => Ok((candidate_headers, index)),
-            None => Err("walk ended without reaching a confirmed ancestor".into()),
-        }
+        Ok((candidate_headers, self.confirmed_entries.len()))
     }
 
     /// Convert collected candidate headers into ConfirmedEntry values
@@ -609,7 +626,13 @@ impl PplnsWindow {
         candidate_entries: &[ConfirmedEntry],
         confirmed_start_index: usize,
     ) -> usize {
-        self.confirmed_entries[confirmed_start_index].height as usize + candidate_entries.len() + 1
+        // A walk ending at the depth limit skips the entire confirmed
+        // cache. Its length alone guarantees the full maturity skip.
+        self.confirmed_entries
+            .get(confirmed_start_index)
+            .map_or(0, |entry| entry.height as usize)
+            + candidate_entries.len()
+            + 1
     }
 
     /// Number of shares, counted down from the anchor, that are not yet
@@ -1112,8 +1135,8 @@ impl PplnsWindow {
         }
 
         let uncle_headers = chain_store_handle.get_share_headers(uncle_hashes)?;
-        if uncle_headers.is_empty() {
-            return Ok(HashMap::new());
+        if uncle_headers.len() != uncle_hashes.len() {
+            return Err("Missing uncle header in payout window".into());
         }
         let found_hashes: Vec<BlockHash> = uncle_headers
             .iter()
@@ -1380,6 +1403,29 @@ mod tests {
 
     /// Network used for test difficulty calculations.
     const TEST_NETWORK: bitcoin::Network = bitcoin::Network::Signet;
+
+    #[test]
+    fn candidate_walk_stops_at_full_payout_depth() {
+        let window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 1, 1);
+        let first = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        let last = build_test_header(&first.block_hash().to_string(), PUBKEY_2G, 2);
+        let anchor = last.block_hash();
+        let mut store = MockChainStoreHandle::new();
+        store
+            .expect_get_share_header()
+            .times(2)
+            .returning(move |hash| {
+                if *hash == anchor {
+                    Ok(last.clone())
+                } else {
+                    assert_eq!(*hash, first.block_hash());
+                    Ok(first.clone())
+                }
+            });
+        let (headers, index) = window.collect_candidate_headers(anchor, &store).unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(index, window.confirmed_entries.len());
+    }
 
     /// Create a ConfirmedEntry from a ShareHeader with no uncles and no
     /// payee list.

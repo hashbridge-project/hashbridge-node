@@ -82,11 +82,7 @@ impl Store {
         if is_terminal_blockhash(parent_blockhash) {
             return Ok(0);
         }
-        let parent_metadata = self.get_block_metadata(parent_blockhash).map_err(|error| {
-            StoreError::NotFound(format!(
-                "Parent {parent_blockhash} metadata not found for block height: {error}",
-            ))
-        })?;
+        let parent_metadata = self.get_block_metadata(parent_blockhash)?;
         parent_metadata
             .expected_height
             .map(|height| height + 1)
@@ -367,10 +363,8 @@ impl Store {
         let results = self.db.multi_get_cf(keys);
         let mut share_headers = Vec::with_capacity(blockhashes.len());
         for (blockhash, result) in blockhashes.iter().zip(results) {
-            if let Ok(Some(data)) = result
-                && let Ok(header) = encode::deserialize::<ShareHeader>(&data)
-            {
-                share_headers.push((*blockhash, header));
+            if let Some(data) = result? {
+                share_headers.push((*blockhash, encode::deserialize(&data)?));
             }
         }
         Ok(share_headers)
@@ -411,87 +405,118 @@ impl Store {
         Ok(found_shares)
     }
 
-    /// Set the height for the blockhash, storing it in a vector of blockhashes for that height
-    /// We are fine with Vector instead of HashSet as we are not going to have a lot of blockhashes at the same height
-    /// Uses merge operator for atomic append without read-modify-write
+    /// A point lookup keeps reorganisation of known headers independent of
+    /// sibling count. A legacy vector is consulted only on a miss.
+    pub(super) fn height_contains(
+        &self,
+        height: u32,
+        blockhash: &BlockHash,
+    ) -> Result<bool, StoreError> {
+        let family = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
+        let key = Self::height_member_key(height, blockhash)?;
+        if self.db.get_cf(&family, &key)?.is_some() {
+            return Ok(true);
+        }
+        match self.db.get_cf(&family, &key[..6])? {
+            Some(bytes) => Ok(encode::deserialize::<Vec<BlockHash>>(&bytes)?.contains(blockhash)),
+            None => Ok(false),
+        }
+    }
+
+    /// Legacy height prefix followed by the member hash.
+    fn height_member_key(height: u32, blockhash: &BlockHash) -> Result<Vec<u8>, StoreError> {
+        let mut key = Vec::with_capacity(38);
+        key.extend_from_slice(b"h:");
+        key.extend_from_slice(&height.to_be_bytes());
+        blockhash.consensus_encode(&mut key)?;
+        Ok(key)
+    }
+
+    /// Store a fixed-size key per height and hash. This bounds each write
+    /// without imposing a consensus limit on the number of siblings.
     pub fn set_height_to_blockhash(
         &self,
         blockhash: &BlockHash,
         height: u32,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<(), StoreError> {
-        let column_family = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
-        let mut key = b"h:".to_vec();
-        let height_bytes = height.to_be_bytes();
-        key.extend_from_slice(&height_bytes);
-
-        // Serialize the single BlockHash to merge
-        let mut serialized = Vec::new();
-        blockhash.consensus_encode(&mut serialized)?;
-
-        // Use merge operator to atomically append
-        batch.merge_cf(&column_family, key, serialized);
+        let family = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
+        batch.put_cf(&family, Self::height_member_key(height, blockhash)?, []);
         Ok(())
     }
 
-    /// Get the blockhashes for a specific height
+    /// Get the blockhashes for a specific height.
     pub fn get_blockhashes_for_height(&self, height: u32) -> Vec<BlockHash> {
-        let column_family = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
-        let mut key = b"h:".to_vec();
-        let height_bytes = height.to_be_bytes();
-        key.extend_from_slice(&height_bytes);
-
-        match self.db.get_cf::<&[u8]>(&column_family, key.as_ref()) {
-            Ok(Some(blockhashes)) => encode::deserialize(&blockhashes).unwrap_or_default(),
-            Ok(None) | Err(_) => vec![],
-        }
+        self.get_blockhashes_for_height_range(height, height)
+            .pop()
+            .map(|(_, hashes)| hashes)
+            .unwrap_or_default()
     }
 
-    /// Get all blockhashes for a range of heights in a single iterator pass.
-    ///
-    /// Uses a RocksDB range iterator on the BlockHeight CF instead of
-    /// per-height point reads. Returns (height, blockhashes) pairs sorted
-    /// by height. Heights with no entries are omitted.
+    /// Best-effort range for display callers. Consensus and pruning use
+    /// read_height_range so corruption cannot masquerade as an empty height.
     pub fn get_blockhashes_for_height_range(
         &self,
         from_height: u32,
         to_height: u32,
     ) -> Vec<(u32, Vec<BlockHash>)> {
+        self.read_height_range(from_height, to_height)
+            .unwrap_or_else(|error| {
+                tracing::warn!("Failed to read height index: {error}");
+                Vec::new()
+            })
+    }
+
+    /// Stream the inclusive range, combining legacy vectors with individual
+    /// hash keys. Only overlap with the legacy row needs deduplication.
+    pub(super) fn read_height_range(
+        &self,
+        from_height: u32,
+        to_height: u32,
+    ) -> Result<Vec<(u32, Vec<BlockHash>)>, StoreError> {
         if from_height > to_height {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-
-        let block_height_cf = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
-
-        let mut lower_key = b"h:".to_vec();
-        lower_key.extend_from_slice(&from_height.to_be_bytes());
-
-        let mut upper_key = b"h:".to_vec();
-        upper_key.extend_from_slice(&to_height.saturating_add(1).to_be_bytes());
-
-        let mut read_opts = rocksdb::ReadOptions::default();
-        read_opts.set_iterate_lower_bound(lower_key.clone());
-        read_opts.set_iterate_upper_bound(upper_key);
-
-        let iter = self.db.iterator_cf_opt(
-            &block_height_cf,
-            read_opts,
-            rocksdb::IteratorMode::From(&lower_key, rocksdb::Direction::Forward),
-        );
-
-        let capacity = (to_height - from_height + 1) as usize;
-        let mut results = Vec::with_capacity(capacity);
-
-        for item in iter.flatten() {
-            let (key, value) = item;
-            let height = u32::from_be_bytes(key[2..6].try_into().unwrap());
-            let blockhashes: Vec<BlockHash> = encode::deserialize(&value).unwrap_or_default();
-            if !blockhashes.is_empty() {
-                results.push((height, blockhashes));
+        let family = self.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
+        let mut lower = b"h:".to_vec();
+        lower.extend_from_slice(&from_height.to_be_bytes());
+        let mut upper = b"h:".to_vec();
+        upper.extend_from_slice(&to_height.to_be_bytes());
+        upper.extend_from_slice(&[0xff; 33]);
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_lower_bound(lower);
+        options.set_iterate_upper_bound(upper);
+        let mut results: Vec<(u32, Vec<BlockHash>)> =
+            Vec::with_capacity((to_height - from_height).min(4095) as usize + 1);
+        let mut legacy = HashSet::<BlockHash>::with_capacity(0);
+        for row in self
+            .db
+            .iterator_cf_opt(&family, options, rocksdb::IteratorMode::Start)
+        {
+            let (key, value) = row?;
+            let height_bytes = key
+                .get(2..6)
+                .ok_or_else(|| StoreError::Database("Short height key".into()))?;
+            let height = u32::from_be_bytes(height_bytes.try_into().expect("four height bytes"));
+            if results
+                .last()
+                .is_none_or(|(previous, _)| *previous != height)
+            {
+                results.push((height, Vec::with_capacity(2)));
+                legacy.clear();
+            }
+            let hashes = &mut results.last_mut().expect("height was inserted").1;
+            if key.len() == 6 {
+                *hashes = encode::deserialize(&value)?;
+                legacy.extend(hashes.iter().copied());
+            } else {
+                let hash = encode::deserialize(&key[6..])?;
+                if !legacy.contains(&hash) {
+                    hashes.push(hash);
+                }
             }
         }
-
-        results
+        Ok(results)
     }
 
     /// Get the shares for a specific height
@@ -513,7 +538,7 @@ impl Store {
         })
     }
 
-    /// Get the block metadata for a blockhash
+    /// Return NotFound only for a missing row. Preserve read and decode errors.
     pub fn get_block_metadata(&self, blockhash: &BlockHash) -> Result<BlockMetadata, StoreError> {
         let block_metadata_cf = self.db.cf_handle(&ColumnFamily::BlockMetadata).unwrap();
         let metadata_key = consensus::serialize(blockhash);
@@ -525,7 +550,8 @@ impl Store {
                     "Error deserializing block metadata: {e}"
                 ))),
             },
-            Ok(None) | Err(_) => Err(StoreError::NotFound(format!(
+            Err(error) => Err(error.into()),
+            Ok(None) => Err(StoreError::NotFound(format!(
                 "No metadata found for blockhash: {blockhash}"
             ))),
         }
@@ -614,7 +640,7 @@ impl Store {
     /// state is tracked independently of chain membership. Errors if the block
     /// has no metadata.
     ///
-    /// When the block was on the candidate chain, invalidating it also
+    /// When the block was indexed on the candidate chain, invalidating it also
     /// reorgs the candidate chain: the block and its candidate descendants
     /// leave the chain and the best surviving branch is rebuilt from the
     /// block's parent (see `reorg_candidate_after_invalidation`).
@@ -632,7 +658,7 @@ impl Store {
         if metadata.chain == ChainMembership::Confirmed {
             return Ok(());
         }
-        let was_candidate = metadata.chain == ChainMembership::Candidate;
+        let was_candidate = self.is_indexed_candidate(blockhash, &metadata)?;
         metadata.status = Invalid;
         metadata.chain = ChainMembership::None;
         self.update_block_metadata(blockhash, &metadata, batch)?;
@@ -715,6 +741,22 @@ mod tests {
     use bitcoin::Work;
     use bitcoin::hashes::Hash;
     use tempfile::tempdir;
+
+    #[test]
+    fn corrupt_header_is_not_omitted_by_batch_reads() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let hash = TestShareBlockBuilder::new().build().block_hash();
+        let family = store.db.cf_handle(&ColumnFamily::Header).unwrap();
+        store
+            .db
+            .put_cf(&family, consensus::serialize(&hash), [1])
+            .unwrap();
+        assert!(matches!(
+            store.get_share_headers(&[hash]),
+            Err(StoreError::Serialization(_))
+        ));
+    }
 
     /// mark_invalid downgrades a not-yet-validated (HeaderValid) block.
     #[test]

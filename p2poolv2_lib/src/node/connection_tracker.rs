@@ -86,7 +86,7 @@ fn extract_ip_from_multiaddr(address: &Multiaddr) -> Option<IpAddr> {
     for protocol in address.iter() {
         match protocol {
             libp2p::multiaddr::Protocol::Ip4(ip) => return Some(IpAddr::V4(ip)),
-            libp2p::multiaddr::Protocol::Ip6(ip) => return Some(IpAddr::V6(ip)),
+            libp2p::multiaddr::Protocol::Ip6(ip) => return Some(IpAddr::V6(ip).to_canonical()),
             _ => {}
         }
     }
@@ -103,6 +103,9 @@ pub(crate) struct ConnectionTracker {
     /// this lets the reconnector see a dial peer as connected however it is
     /// connected, including over an inbound connection it opened to us.
     dial_peer_ids: HashMap<Multiaddr, PeerId>,
+    /// Only statically configured peers may keep a dial identity across
+    /// disconnects. Otherwise churn in the dynamic table grows this map.
+    pinned_dials: HashSet<Multiaddr>,
     /// Reachable listening multiaddr learned for each connected peer (from
     /// outbound dial address or libp2p identify listen_addrs), used for PEX.
     reachable_peer_addresses: HashMap<PeerId, Multiaddr>,
@@ -134,16 +137,26 @@ impl ConnectionTracker {
         Self {
             connected_peers: HashMap::with_capacity(16),
             dial_peer_ids: HashMap::with_capacity(16),
+            pinned_dials: HashSet::with_capacity(0),
             reachable_peer_addresses: HashMap::with_capacity(16),
             outbound_dns_connections: HashMap::with_capacity(16),
             resolved_dns_ips: HashMap::with_capacity(16),
             peer_listen_addrs: HashMap::with_capacity(16),
-            blocked_ips,
+            blocked_ips: blocked_ips
+                .into_iter()
+                .map(|ip| ip.to_canonical())
+                .collect(),
             ping_failures: HashMap::with_capacity(16),
             connections_total: 0,
             ping_failures_total: 0,
             connections_closed_unresponsive_total: 0,
         }
+    }
+
+    /// Remember configured addresses to recognize their inbound reconnects.
+    pub(crate) fn with_pinned_dials(mut self, addresses: HashSet<Multiaddr>) -> Self {
+        self.pinned_dials = addresses;
+        self
     }
 
     /// Process a new connection. Returns Block if the IP is blocked,
@@ -204,6 +217,9 @@ impl ConnectionTracker {
     /// it again on every close).
     pub(crate) fn handle_closed(&mut self, peer_id: &PeerId, remaining_connections: u32) {
         if remaining_connections == 0 {
+            self.dial_peer_ids.retain(|address, tracked| {
+                tracked != peer_id || self.pinned_dials.contains(address)
+            });
             self.connected_peers.remove(peer_id);
             self.reachable_peer_addresses.remove(peer_id);
             self.resolved_dns_ips.remove(peer_id);
@@ -242,7 +258,7 @@ impl ConnectionTracker {
         &mut self,
         peer_id: &PeerId,
         connection_id: ConnectionId,
-        resolved_ips: Vec<IpAddr>,
+        mut resolved_ips: Vec<IpAddr>,
     ) -> ResolvedDnsAction {
         if self.outbound_dns_connections.get(&connection_id) != Some(peer_id) {
             return ResolvedDnsAction::Ignored;
@@ -252,11 +268,15 @@ impl ConnectionTracker {
             return ResolvedDnsAction::Ignored;
         }
 
+        for ip in &mut resolved_ips {
+            *ip = ip.to_canonical();
+        }
         if let Some(blocked_ip) = resolved_ips
             .iter()
             .copied()
             .find(|ip| self.blocked_ips.contains(ip))
         {
+            self.dial_peer_ids.retain(|_, tracked| tracked != peer_id);
             self.connected_peers.remove(peer_id);
             self.reachable_peer_addresses.remove(peer_id);
             self.resolved_dns_ips.remove(peer_id);
@@ -445,12 +465,12 @@ impl ConnectionTracker {
 
     /// Add an IP to the blocklist.
     pub(crate) fn block_ip(&mut self, ip: IpAddr) {
-        self.blocked_ips.insert(ip);
+        self.blocked_ips.insert(ip.to_canonical());
     }
 
     /// Remove an IP from the blocklist.
     pub(crate) fn unblock_ip(&mut self, ip: IpAddr) {
-        self.blocked_ips.remove(&ip);
+        self.blocked_ips.remove(&ip.to_canonical());
     }
 
     /// Return all blocked IPs.
@@ -536,6 +556,16 @@ mod tests {
     }
 
     #[test]
+    fn mapped_ipv6_obeys_ipv4_blocklist() {
+        let mut tracker = ConnectionTracker::new(HashSet::from(["1.2.3.4".parse().unwrap()]));
+        let endpoint = make_dialer_endpoint("/ip6/::ffff:1.2.3.4/tcp/46884");
+        assert!(matches!(
+            tracker.handle_established(PeerId::random(), &endpoint),
+            ConnectionAction::Block
+        ));
+    }
+
+    #[test]
     fn test_block_connection_from_blocked_ip() {
         let blocked: HashSet<IpAddr> = ["1.2.3.4"]
             .iter()
@@ -582,6 +612,7 @@ mod tests {
         tracker.handle_closed(&peer_id, 0);
         assert_eq!(tracker.connected_peers.len(), 0);
         assert_eq!(tracker.connected_dial_addresses().len(), 0);
+        assert!(tracker.dial_peer_ids.is_empty());
     }
 
     /// Closing one of two connections to a peer released its dial
@@ -609,7 +640,8 @@ mod tests {
     /// must not open a second, outbound connection to it.
     #[test]
     fn test_dial_peer_connected_inbound_counts_as_connected() {
-        let mut tracker = ConnectionTracker::new(HashSet::new());
+        let mut tracker = ConnectionTracker::new(HashSet::new())
+            .with_pinned_dials(HashSet::from(["/ip4/1.2.3.4/tcp/46884".parse().unwrap()]));
         let peer_id = PeerId::random();
         let dial_endpoint = make_dialer_endpoint("/ip4/1.2.3.4/tcp/46884");
 

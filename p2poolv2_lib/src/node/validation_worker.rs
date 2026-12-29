@@ -176,8 +176,8 @@ impl ValidationWorker {
 /// from peers are only broadcast when the chain is current,
 /// suppressing relay of historic blocks during initial sync or catchup.
 ///
-/// `outcome` waits on a locally mined block's verdict. A failure here
-/// answers it; a block that passes hands it to the organise worker, which
+/// `outcome` waits on a locally mined block's verdict. Only a final failure
+/// rejects it. Forwarded blocks hand it to the organise worker, which
 /// decides the block (`OrganiseEvent::ReportOutcome`).
 ///
 /// Duplicate validation of already-confirmed blocks is handled by
@@ -221,7 +221,7 @@ async fn validate_and_emit(
         Ok(result) => result,
         Err(error_message) => {
             error!("Error checking for pplns zone: {error_message}");
-            report_outcome(outcome, Err(error_message));
+            report_outcome(outcome, Err(format!("pending: {error_message}")));
             return;
         }
     };
@@ -233,9 +233,9 @@ async fn validate_and_emit(
     };
 
     if let Err(validation_error) = validation_result {
-        report_outcome(outcome, Err(validation_error.to_string()));
         match validation_error.kind() {
             FailureKind::Consensus => {
+                report_outcome(outcome, Err(validation_error.to_string()));
                 // Every dependency this check needed was present, so the block
                 // is genuinely invalid. Report it: left alone it keeps its
                 // HeaderValid status on the candidate chain and blocks
@@ -261,19 +261,24 @@ async fn validate_and_emit(
                         .iter()
                         .any(|hash| !chain_store_handle.share_block_exists(hash))
                 {
+                    forward_outcome(&organise_tx, block_hash, outcome).await;
                     let _ = organise_tx
                         .send(OrganiseEvent::Block {
                             share_block,
                             content_validated: false,
                         })
                         .await;
+                } else {
+                    report_outcome(outcome, Err(format!("pending: {validation_error}")));
                 }
                 warn!("Share block {block_hash} cannot be validated yet: {validation_error}");
             }
             FailureKind::StoreAccess => {
+                report_outcome(outcome, Err(format!("pending: {validation_error}")));
                 error!("Store error validating share block {block_hash}: {validation_error}");
             }
             FailureKind::Unresolvable => {
+                report_outcome(outcome, Err(validation_error.to_string()));
                 // Data the check needs is gone rather than late, so a retry
                 // cannot decide it. The block keeps its HeaderValid status and
                 // no verdict is recorded: another node may well judge it valid.
@@ -285,13 +290,7 @@ async fn validate_and_emit(
 
     debug!("Share block {block_hash} validated successfully");
 
-    if let Some(outcome) = outcome
-        && let Err(send_error) = organise_tx
-            .send(OrganiseEvent::ReportOutcome(block_hash, outcome))
-            .await
-    {
-        error!("Failed to hand the verdict on {block_hash} to organise worker: {send_error}");
-    }
+    forward_outcome(&organise_tx, block_hash, outcome).await;
     if let Err(send_error) = organise_tx
         .send(OrganiseEvent::Block {
             share_block: share_block.clone(),
@@ -320,6 +319,21 @@ async fn validate_and_emit(
         }
     } else {
         debug!("Skipping broadcast for {block_hash} - chain not current");
+    }
+}
+
+/// Register the waiter before the block can receive its final verdict.
+async fn forward_outcome(
+    organise_tx: &OrganiseSender,
+    block_hash: BlockHash,
+    outcome: Option<ShareOutcomeSender>,
+) {
+    if let Some(outcome) = outcome
+        && let Err(send_error) = organise_tx
+            .send(OrganiseEvent::ReportOutcome(block_hash, outcome))
+            .await
+    {
+        error!("Failed to hand the verdict on {block_hash} to organise worker: {send_error}");
     }
 }
 
@@ -715,10 +729,50 @@ mod tests {
         assert!(swarm_rx.recv().await.is_none(), "No SwarmSend expected");
     }
 
-    /// A locally mined share that fails here answers the producer waiting
-    /// on it with the failure, whatever its kind.
     #[tokio::test]
-    async fn test_failure_answers_the_waiting_producer() {
+    async fn recoverable_forwards_waiter_before_buffered_block() {
+        let uncle = TestShareBlockBuilder::new().build().block_hash();
+        let share = TestShareBlockBuilder::new().uncles(vec![uncle]).build();
+        let hash = share.block_hash();
+        let mut chain = MockChainStoreHandle::new();
+        chain
+            .expect_get_block_metadata()
+            .returning(|_| Ok(pplns_zone_metadata()));
+        chain
+            .expect_get_candidate_tip_height()
+            .returning(|| Ok(Some(1)));
+        chain.expect_share_block_exists().returning(|_| false);
+        let (organise, mut events) = organise_worker::create_organise_channel();
+        let (swarm, _receiver) = mpsc::channel(1);
+        let (sender, verdict) = oneshot::channel();
+        validate_and_emit(
+            hash,
+            Some(share),
+            Some(sender),
+            validator_failing_with(ValidationError::recoverable("missing uncle")),
+            chain,
+            organise,
+            swarm,
+        )
+        .await;
+        let Some(OrganiseEvent::ReportOutcome(reported, waiter)) = events.recv().await else {
+            panic!("missing waiter")
+        };
+        assert_eq!(reported, hash);
+        assert!(matches!(
+            events.recv().await,
+            Some(OrganiseEvent::Block {
+                content_validated: false,
+                ..
+            })
+        ));
+        waiter.send(Ok(())).unwrap();
+        assert_eq!(verdict.await.unwrap(), Ok(()));
+    }
+
+    /// Missing data without a buffered block is not a rejection.
+    #[tokio::test]
+    async fn recoverable_without_queue_reports_pending() {
         let share_block = TestShareBlockBuilder::new().build();
         let block_hash = share_block.block_hash();
 
@@ -747,7 +801,7 @@ mod tests {
 
         assert_eq!(
             outcome_rx.await.unwrap(),
-            Err("uncle not found in store".to_string())
+            Err("pending: uncle not found in store".to_string())
         );
     }
 

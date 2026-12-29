@@ -8,7 +8,11 @@ use crate::stratum::work::notify::{NotifyCmd, NotifySender};
 use bitcoin::hashes::{Hash, sha256d};
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient};
 use std::sync::Arc;
-use tracing::{debug, error, instrument};
+use tokio::time::{self, Duration, Instant, MissedTickBehavior};
+use tracing::{error, instrument, warn};
+
+const STALE_AFTER: Duration = Duration::from_secs(60);
+const FATAL_AFTER: Duration = Duration::from_secs(180);
 
 #[cfg(test)]
 const GBT_NO_TRANSACTIONS_FIXTURE: &str =
@@ -92,7 +96,7 @@ async fn get_block_template(
     }
 }
 
-/// Start a task to fetch block templates from bitcoind
+/// Run the supervised template poller. Loss of ZMQ leaves periodic polling active.
 ///
 /// Listen to zmqpubhashblock from bitcoind.
 /// Otherwise, poll for new block templates every poll_interval seconds.
@@ -118,72 +122,47 @@ pub async fn start_gbt(
         }
     };
 
-    // Print network difficulty at startup
-    if let Ok(difficulty) = bitcoind.get_difficulty().await {
-        debug!("Bitcoin network difficulty: {}", difficulty);
-    }
-
-    tokio::spawn(async move {
-        // first tick will happen instantly
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
-        // avoid spamming if it is taking longer than [poll_internal]
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
+    let mut interval = time::interval(Duration::from_secs(poll_interval));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut zmq_open = true;
+    let mut last_success = Instant::now();
+    let mut expired = false;
+    loop {
+        let deadline = last_success + if expired { FATAL_AFTER } else { STALE_AFTER };
+        let refresh = async {
             tokio::select! {
-                _ = interval.tick() => {
-                    match get_block_template(&bitcoind, network).await {
-                        Ok(template) => {
-                            if result_tx
-                                .send(NotifyCmd::SendToAll {
-                                    template: Arc::new(template),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                error!("Failed to send block template to channel");
-                            }
-                        }
-                        Err(e) => {
-                            error!("Error polling block template: {}", e);
-                        }
+                _ = interval.tick() => {}
+                signal = zmq_trigger_rx.recv(), if zmq_open => {
+                    if signal.is_none() {
+                        warn!("ZMQ closed, continuing with periodic GBT polling");
+                        zmq_open = false;
                     }
-                }
-                result = zmq_trigger_rx.recv() => {
-                    match result {
-                        Some(_) => {
-                            debug!("Received ZMQ block notification");
-                            match get_block_template(&bitcoind, network).await {
-                                Ok(template) => {
-                                    if result_tx
-                                        .send(NotifyCmd::SendToAll {
-                                            template: Arc::new(template),
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        error!("Failed to send block template to channel");
-                                    }
-                                    interval.reset();
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "Error getting block template after ZMQ notification: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            debug!("ZMQ channel closed, stopping GBT task");
-                            break;
-                        }
-                    }
+                    interval.reset();
                 }
             }
-        }
-    });
-    Ok(())
+            get_block_template(&bitcoind, network).await
+        };
+        let command = match time::timeout_at(deadline, refresh).await {
+            Ok(Ok(template)) if Instant::now() < deadline => {
+                last_success = Instant::now();
+                expired = false;
+                NotifyCmd::SendToAll {
+                    template: Arc::new(template),
+                }
+            }
+            Ok(Err(error)) if Instant::now() < deadline => {
+                error!("Failed to refresh block template: {error}");
+                continue;
+            }
+            _ if !expired => {
+                error!("Block template expired, withholding work");
+                expired = true;
+                NotifyCmd::Expire
+            }
+            _ => return Err("Persistent block template outage".into()),
+        };
+        time::timeout(Duration::from_secs(10), result_tx.send(command)).await??;
+    }
 }
 
 #[cfg(test)]
@@ -402,8 +381,33 @@ mod gbt_server_tests {
     use bitcoindrpc::test_utils::{mock_method, setup_mock_bitcoin_rpc};
     use tokio::sync::mpsc;
 
+    #[tokio::test(start_paused = true)]
+    async fn outage_expires_work_then_stops_poller() {
+        let (_server, config) = setup_mock_bitcoin_rpc().await;
+        let (_signals, receiver) = mpsc::channel(1);
+        let (sender, mut commands) = mpsc::channel(1);
+        let task = tokio::spawn(start_gbt(
+            config,
+            sender,
+            10,
+            bitcoin::Network::Signet,
+            receiver,
+        ));
+        tokio::task::yield_now().await;
+        time::advance(STALE_AFTER).await;
+        assert!(matches!(commands.recv().await, Some(NotifyCmd::Expire)));
+        time::advance(FATAL_AFTER).await;
+        assert!(
+            task.await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("Persistent block template outage")
+        );
+    }
+
     #[tokio::test]
-    async fn test_start_gbt_trigger_from_timeout() {
+    async fn polling_survives_zmq_closure() {
         // Mock bitcoind RPC
         let template = GBT_NO_TRANSACTIONS_FIXTURE;
 
@@ -427,22 +431,19 @@ mod gbt_server_tests {
         )
         .await;
 
-        let (_zmq_trigger_tx, zmq_trigger_rx) = mpsc::channel(1);
+        let (zmq_trigger_tx, zmq_trigger_rx) = mpsc::channel(1);
 
         // Setup channel for receiving templates
         let (template_tx, mut template_rx) = mpsc::channel(10);
 
         // Start GBT server
-        let result = start_gbt(
+        let task = tokio::spawn(start_gbt(
             bitcoinrpc_config,
             template_tx,
             1,
             bitcoin::Network::Signet,
             zmq_trigger_rx,
-        )
-        .await;
-
-        assert!(result.is_ok());
+        ));
 
         // We should receive a template after a second, but we wait for 2 seconds to ensure it is received
         let timeout =
@@ -454,6 +455,16 @@ mod gbt_server_tests {
             panic!("Expected SendToAll");
         };
         assert_eq!(template.height, 108);
+        drop(zmq_trigger_tx);
+        assert!(matches!(
+            time::timeout(Duration::from_secs(3), template_rx.recv()).await,
+            Ok(Some(NotifyCmd::SendToAll { .. }))
+        ));
+        assert!(matches!(
+            time::timeout(Duration::from_secs(3), template_rx.recv()).await,
+            Ok(Some(NotifyCmd::SendToAll { .. }))
+        ));
+        task.abort();
     }
 
     #[tokio::test]
@@ -487,19 +498,15 @@ mod gbt_server_tests {
         let (template_tx, mut template_rx) = mpsc::channel(10);
 
         // Start GBT server
-        let result = start_gbt(
+        let task = tokio::spawn(start_gbt(
             bitcoinrpc_config,
             template_tx,
             60,
             bitcoin::Network::Signet,
             zmq_trigger_rx,
-        )
-        .await;
+        ));
 
-        println!("Result: {result:?}");
-
-        assert!(result.is_ok());
-
+        assert!(!task.is_finished());
         // send message from ZMQ server
         zmq_trigger_tx.send(()).await.unwrap();
 

@@ -425,6 +425,26 @@ impl Encodable for Message {
     }
 }
 
+// Logarithmic locators fit comfortably even on a u32-height chain.
+const MAX_LOCATOR_HASHES: usize = 128;
+const MAX_INVENTORY_HASHES: usize = MAX_SHARE_HEADER_BATCH_LENGTH;
+
+/// Bound work before allocating the vector or querying the store.
+fn decode_hashes<R: Read + ?Sized>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<BlockHash>, encode::Error> {
+    let count = VarInt::consensus_decode(reader)?.0;
+    if count > limit as u64 {
+        return Err(encode::Error::ParseFailed("Too many block hashes"));
+    }
+    let mut hashes = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        hashes.push(BlockHash::consensus_decode(reader)?);
+    }
+    Ok(hashes)
+}
+
 impl Decodable for Message {
     fn consensus_decode<R: Read + ?Sized>(r: &mut R) -> Result<Self, encode::Error> {
         use message_discriminants::*;
@@ -433,11 +453,11 @@ impl Decodable for Message {
             INVENTORY => Ok(Message::Inventory(InventoryMessage::consensus_decode(r)?)),
             NOT_FOUND => Ok(Message::NotFound(GetData::consensus_decode(r)?)),
             GET_SHARE_HEADERS => Ok(Message::GetShareHeaders(
-                Vec::<BlockHash>::consensus_decode(r)?,
+                decode_hashes(r, MAX_LOCATOR_HASHES)?,
                 BlockHash::consensus_decode(r)?,
             )),
             GET_SHARE_BLOCKS => Ok(Message::GetShareBlocks(
-                Vec::<BlockHash>::consensus_decode(r)?,
+                decode_hashes(r, MAX_LOCATOR_HASHES)?,
                 BlockHash::consensus_decode(r)?,
             )),
             SHARE_HEADERS => Ok(Message::ShareHeaders(ShareHeaderBatch::consensus_decode(
@@ -553,9 +573,10 @@ impl Decodable for InventoryMessage {
         use inventory_discriminants::*;
         let disc = u8::consensus_decode(r)?;
         match disc {
-            BLOCK_HASHES => Ok(InventoryMessage::BlockHashes(
-                Vec::<BlockHash>::consensus_decode(r)?,
-            )),
+            BLOCK_HASHES => Ok(InventoryMessage::BlockHashes(decode_hashes(
+                r,
+                MAX_INVENTORY_HASHES,
+            )?)),
             _ => Err(encode::Error::ParseFailed(
                 "Invalid InventoryMessage discriminant",
             )),
@@ -600,6 +621,33 @@ mod tests {
     use crate::test_utils::TestShareBlockBuilder;
     use bitcoin::consensus::encode;
     use std::str::FromStr;
+
+    #[test]
+    fn rejects_oversized_inventory_before_reading_hashes() {
+        let mut bytes = vec![
+            message_discriminants::INVENTORY,
+            inventory_discriminants::BLOCK_HASHES,
+        ];
+        VarInt::from(MAX_INVENTORY_HASHES + 1)
+            .consensus_encode(&mut bytes)
+            .unwrap();
+        assert!(matches!(
+            Message::consensus_decode(&mut &bytes[..]),
+            Err(encode::Error::ParseFailed("Too many block hashes"))
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_locator_before_reading_hashes() {
+        let mut bytes = vec![message_discriminants::GET_SHARE_HEADERS];
+        VarInt::from(MAX_LOCATOR_HASHES + 1)
+            .consensus_encode(&mut bytes)
+            .unwrap();
+        assert!(matches!(
+            Message::consensus_decode(&mut &bytes[..]),
+            Err(encode::Error::ParseFailed("Too many block hashes"))
+        ));
+    }
 
     #[test]
     fn test_raw_message_roundtrip() {

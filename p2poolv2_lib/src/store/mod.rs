@@ -63,15 +63,18 @@ fn blockhash_list_merge(
         None => Vec::new(),
     };
 
+    // Preserve insertion order while deduplicating legacy operands in
+    // linear time. New sibling and height edges have individual keys.
+    let mut seen: HashSet<_> = blockhashes.iter().copied().collect();
     for op in operands {
         for hash in parse_blockhash_bytes(op)? {
-            if !blockhashes.contains(&hash) {
+            if seen.insert(hash) {
                 blockhashes.push(hash);
             }
         }
     }
 
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(9 + 32 * blockhashes.len());
     blockhashes.consensus_encode(&mut result).ok()?;
     Some(result)
 }
@@ -276,13 +279,15 @@ impl Store {
 
         let locator_height = match self.get_block_metadata(blockhash) {
             Ok(metadata) => metadata.expected_height.unwrap_or(0),
-            Err(_) => 0,
+            Err(StoreError::NotFound(_)) => 0,
+            Err(error) => return Err(error),
         };
         let start_height = locator_height.saturating_sub(MAX_UNCLES_DEPTH as u32) + 1;
 
         let top_confirmed_height = match self.get_top_confirmed_height() {
             Ok(height) => height,
-            Err(_) => return Ok(blockhashes),
+            Err(StoreError::NotFound(_)) => return Ok(blockhashes),
+            Err(error) => return Err(error),
         };
         if start_height > top_confirmed_height {
             return Ok(blockhashes);
@@ -295,7 +300,7 @@ impl Store {
                 .max(min_end_height),
             top_confirmed_height,
         );
-        let height_entries = self.get_blockhashes_for_height_range(start_height, end_height);
+        let height_entries = self.read_height_range(start_height, end_height)?;
         let mut excluded_invalid: HashSet<BlockHash> = HashSet::with_capacity(16);
 
         for (height, raw_hashes) in height_entries {
@@ -667,6 +672,56 @@ mod tests {
             multiplied_compact_target_as_work(0x01e0377ae, 1)
                 + multiplied_compact_target_as_work(0x01e0377ae, 2)
                 + multiplied_compact_target_as_work(0x01e0377ae, 3)
+        );
+    }
+
+    #[test]
+    fn individual_edges_deduplicate_and_preserve_legacy_siblings() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let parent = BlockHash::from_byte_array([1; 32]);
+        let first = BlockHash::from_byte_array([2; 32]);
+        let second = BlockHash::from_byte_array([3; 32]);
+        let heights = store.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
+        let children = store.db.cf_handle(&ColumnFamily::BlockIndex).unwrap();
+        let mut parent_key = consensus::serialize(&parent);
+        parent_key.extend_from_slice(b"_bi");
+        let height_key = b"h:\x00\x00\x00\x07";
+        let legacy = consensus::serialize(&vec![first]);
+        store.db.put_cf(&heights, height_key, &legacy).unwrap();
+        store.db.put_cf(&children, &parent_key, &legacy).unwrap();
+        let mut batch = Store::get_write_batch();
+        store
+            .update_block_index(&parent, &first, &mut batch)
+            .unwrap();
+        store
+            .update_block_index(&parent, &second, &mut batch)
+            .unwrap();
+        store
+            .update_block_index(&parent, &second, &mut batch)
+            .unwrap();
+        store
+            .set_height_to_blockhash(&first, 7, &mut batch)
+            .unwrap();
+        store
+            .set_height_to_blockhash(&second, 7, &mut batch)
+            .unwrap();
+        store
+            .set_height_to_blockhash(&second, 7, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert_eq!(
+            store.get_children_blockhashes(&parent).unwrap().unwrap(),
+            vec![first, second]
+        );
+        assert_eq!(store.get_blockhashes_for_height(7), vec![first, second]);
+        assert_eq!(
+            store.db.get_cf(&heights, height_key).unwrap().unwrap(),
+            legacy
+        );
+        assert_eq!(
+            store.db.get_cf(&children, parent_key).unwrap().unwrap(),
+            legacy
         );
     }
 

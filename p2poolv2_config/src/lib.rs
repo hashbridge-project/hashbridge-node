@@ -97,7 +97,11 @@ pub struct StratumConfig<State = Raw> {
 impl StratumConfig<Raw> {
     /// Parse and validate addresses, converting from Raw to Parsed state
     pub fn parse(self) -> Result<StratumConfig<Parsed>, ConfigError> {
-        if self.pool_signature.clone().unwrap_or("".to_string()).len() > MAX_POOL_SIGNATURE_LENGTH {
+        if self
+            .pool_signature
+            .as_ref()
+            .is_some_and(|signature| signature.len() > MAX_POOL_SIGNATURE_LENGTH)
+        {
             return Err(ConfigError {
                 message: format!("Pool signature length is limited to {MAX_POOL_SIGNATURE_LENGTH}"),
             });
@@ -336,13 +340,22 @@ pub struct ApiConfig {
     pub trusted_proxies: Vec<String>,
 }
 
-/// Reject malformed entries when the config loads.
+/// Validate and store proxies in the same address family as API clients.
 fn deserialize_trusted_proxies<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let entries: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
-    TrustedProxies::new(&entries, false).map_err(serde::de::Error::custom)?;
+    let mut entries: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
+    for entry in &mut entries {
+        let network = parse_trusted_proxy(entry).map_err(serde::de::Error::custom)?;
+        if entry.contains(':') && network.addr().is_ipv4() {
+            *entry = if entry.contains('/') {
+                network.to_string()
+            } else {
+                network.addr().to_string()
+            };
+        }
+    }
     Ok(entries)
 }
 
@@ -377,7 +390,8 @@ impl TrustedProxies {
     }
 }
 
-/// Parse one trusted proxy. A network covering every address is refused:
+/// Convert IPv4-mapped proxies to IPv4, removing the 96 mapping bits
+/// from CIDR prefixes. A network covering every address is refused:
 /// clients could then choose the address they are charged as.
 fn parse_trusted_proxy(entry: &str) -> Result<IpNet, ConfigError> {
     let network = entry
@@ -387,6 +401,12 @@ fn parse_trusted_proxy(entry: &str) -> Result<IpNet, ConfigError> {
         .map_err(|_| ConfigError {
             message: format!("Invalid trusted proxy '{entry}': expected an IP address or CIDR"),
         })?;
+    let address = network.addr().to_canonical();
+    let network = if address != network.addr() {
+        IpNet::new_assert(address, network.prefix_len().saturating_sub(96))
+    } else {
+        network
+    };
     if network.prefix_len() == 0 {
         return Err(ConfigError {
             message: format!("Invalid trusted proxy '{entry}': it trusts every address"),
@@ -536,8 +556,31 @@ impl Config {
             .add_source(p2pool_env_source())
             .build()?
             .try_deserialize()?;
-        loaded.network.rules.check_build()?;
+        loaded.validate()?;
         Ok(loaded)
+    }
+
+    /// Validate startup invariants after loading or programmatic overrides.
+    pub fn validate(&self) -> Result<StratumConfig<Parsed>, config::ConfigError> {
+        self.network.rules.check_build()?;
+        if self.hub_ipc.is_some()
+            && self.stratum.pool_signature.as_ref().map(String::len) != Some(36)
+        {
+            return Err(config::ConfigError::Message(
+                "stratum.pool_signature must be exactly 36 bytes when hub_ipc is enabled".into(),
+            ));
+        }
+        for entry in &self.network.blocked_ips {
+            entry.parse::<IpAddr>().map_err(|error| {
+                config::ConfigError::Message(format!(
+                    "invalid network.blocked_ips entry {entry}: {error}"
+                ))
+            })?;
+        }
+        self.stratum
+            .clone()
+            .parse()
+            .map_err(|error| config::ConfigError::Message(error.to_string()))
     }
 
     pub fn with_listen_address(mut self, listen_address: String) -> Self {
@@ -671,6 +714,39 @@ mod tests {
     use super::*;
     use temp_env::with_var;
     use tokio_test::assert_err;
+
+    #[test]
+    fn rejects_invalid_blocked_ip() {
+        let mut config = Config::load("../config.sample.toml").unwrap();
+        config.network.blocked_ips = vec!["bad-ip".into()];
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("network.blocked_ips")
+        );
+    }
+
+    #[test]
+    fn hub_requires_exact_pool_signature_bytes() {
+        let mut config = load_with_hub_ipc(
+            "signature",
+            "listen = \"tcp://127.0.0.1:7070\"\ntoken = \"secret\"\n",
+        );
+        config.stratum.pool_signature = None;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("stratum.pool_signature")
+        );
+        config.stratum.pool_signature = Some("x".repeat(35));
+        assert!(config.validate().is_err());
+        config.stratum.pool_signature = Some("x".repeat(36));
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn test_config_builder() {
@@ -1023,7 +1099,7 @@ mod tests {
             .unwrap()
             .replace(
                 "[api]\n",
-                "[api]\ntrusted_proxies = [\"172.18.0.5\", \"10.0.0.0/8\"]\n",
+                "[api]\ntrusted_proxies = [\"::ffff:172.18.0.5\", \"::ffff:10.0.0.0/104\"]\n",
             );
         std::fs::write(&path, contents).unwrap();
 
@@ -1060,6 +1136,19 @@ mod tests {
         assert!(proxies.contains(IpAddr::from([172, 18, 0, 5])));
         assert!(!proxies.contains(IpAddr::from([172, 18, 0, 6])));
         assert!(!proxies.contains(IpAddr::from([127, 0, 0, 1])));
+    }
+
+    #[test]
+    fn mapped_trusted_proxies_match_canonical_clients() {
+        let proxies = TrustedProxies::new(
+            &["::ffff:172.18.0.5".into(), "::ffff:10.0.0.0/104".into()],
+            false,
+        )
+        .unwrap();
+        assert!(proxies.contains(IpAddr::from([172, 18, 0, 5])));
+        assert!(!proxies.contains(IpAddr::from([172, 18, 0, 6])));
+        assert!(proxies.contains(IpAddr::from([10, 255, 255, 255])));
+        assert!(!proxies.contains(IpAddr::from([11, 0, 0, 0])));
     }
 
     #[test]
@@ -1115,6 +1204,8 @@ mod tests {
     fn trusted_proxy_network_covering_every_address_is_rejected() {
         assert_err!(TrustedProxies::new(&["0.0.0.0/0".to_string()], false));
         assert_err!(TrustedProxies::new(&["::/0".to_string()], false));
+        assert_err!(TrustedProxies::new(&["::ffff:0.0.0.0/96".into()], false));
+        assert_err!(TrustedProxies::new(&["::ffff:0.0.0.0/95".into()], false));
     }
 
     /// Booleans are coerced from strings the same way integers are.

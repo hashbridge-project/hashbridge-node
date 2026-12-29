@@ -266,9 +266,11 @@ impl Node {
             }
         }
 
+        let mut pinned_dials = HashSet::with_capacity(config.network.dial_peers.len());
         for peer_addr in &config.network.dial_peers {
             match peer_addr.parse::<Multiaddr>() {
                 Ok(remote) => {
+                    pinned_dials.insert(remote.clone());
                     if let Err(e) = swarm.dial(remote) {
                         debug!("Failed to dial {}: {}", peer_addr, e);
                     } else {
@@ -302,15 +304,8 @@ impl Node {
             .network
             .blocked_ips
             .iter()
-            .filter_map(|ip_str| {
-                ip_str
-                    .parse::<IpAddr>()
-                    .map_err(|error| {
-                        warn!("Invalid blocked IP '{}' in config: {}", ip_str, error);
-                    })
-                    .ok()
-            })
-            .collect();
+            .map(|entry| entry.parse::<IpAddr>().map(|ip| ip.to_canonical()))
+            .collect::<Result<_, _>>()?;
 
         if !blocked_ips.is_empty() {
             info!("Loaded {} blocked IPs from config", blocked_ips.len());
@@ -363,7 +358,7 @@ impl Node {
             chain_store_handle,
             request_response_handler,
             peer_reconnector,
-            connection_tracker: ConnectionTracker::new(blocked_ips),
+            connection_tracker: ConnectionTracker::new(blocked_ips).with_pinned_dials(pinned_dials),
             pex_enabled: config.network.pex_enabled,
             allow_private_pex,
             dns_seeds: config.network.dns_seeds,

@@ -136,7 +136,8 @@ pub(crate) fn include_address_and_cut(
 /// Entries are sorted by address string to ensure the remainder from
 /// integer truncation is always assigned to the same deterministic address.
 /// Each amount is `floor(total * weight / total_weight)`, the product taken in
-/// 256 bits; the total weight saturates at `u128::MAX`.
+/// 256 bits. The denominator also uses 256 bits: summing at most usize::MAX
+/// u128 weights fits exactly, so the floors cannot exceed the available sats.
 pub fn append_proportional_distribution(
     address_difficulty_map: &HashMap<Address, u128>,
     total_amount: bitcoin::Amount,
@@ -144,8 +145,10 @@ pub fn append_proportional_distribution(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let total_difficulty = address_difficulty_map
         .values()
-        .fold(0u128, |total, difficulty| total.saturating_add(*difficulty));
-    if total_difficulty == 0 {
+        .fold(U256::zero(), |total, difficulty| {
+            total + U256::from(*difficulty)
+        });
+    if total_difficulty.is_zero() {
         return Err(
             "Invalid total difficulty (0) when computing proportional payout"
                 .to_string()
@@ -165,7 +168,7 @@ pub fn append_proportional_distribution(
             // Last address gets remainder from truncation
             total_amount - distributed_amount
         } else {
-            let amount_sats = total_sats * U256::from(*difficulty) / U256::from(total_difficulty);
+            let amount_sats = total_sats * U256::from(*difficulty) / total_difficulty;
             bitcoin::Amount::from_sat(amount_sats.as_u64())
         };
 
@@ -564,6 +567,20 @@ mod tests {
         assert_eq!(outputs.len(), 3);
         assert_eq!(outputs[0].address, donation);
         assert!(outputs[1..].iter().all(|output| output.address != payee_b));
+    }
+
+    #[test]
+    fn three_maximal_weights_preserve_the_remainder() {
+        let weights = HashMap::from([
+            (b1_test_address(1, 1), u128::MAX),
+            (b1_test_address(1, 2), u128::MAX),
+            (b1_test_address(1, 3), u128::MAX),
+        ]);
+        let mut outputs = Vec::with_capacity(3);
+        append_proportional_distribution(&weights, Amount::from_sat(100), &mut outputs).unwrap();
+        assert_eq!(outputs[0].amount.to_sat(), 33);
+        assert_eq!(outputs[1].amount.to_sat(), 33);
+        assert_eq!(outputs[2].amount.to_sat(), 34);
     }
 
     /// Products past 128 bits still split exactly.

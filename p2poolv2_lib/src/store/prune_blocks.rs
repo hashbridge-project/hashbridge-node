@@ -153,7 +153,7 @@ impl Store {
 
         //* Find every block in the range that still has a body
         let blockhashes: Vec<BlockHash> = self
-            .get_blockhashes_for_height_range(from, to - 1)
+            .read_height_range(from, to - 1)?
             .into_iter()
             .flat_map(|(_height, blockhashes)| blockhashes)
             .collect();

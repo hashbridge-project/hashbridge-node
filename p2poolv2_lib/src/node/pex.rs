@@ -243,7 +243,7 @@ pub fn extract_endpoint_from_multiaddr(address: &Multiaddr) -> Option<(IpAddr, u
     for protocol in address.iter() {
         match protocol {
             Protocol::Ip4(ipv4) => ip = Some(IpAddr::V4(ipv4)),
-            Protocol::Ip6(ipv6) => ip = Some(IpAddr::V6(ipv6)),
+            Protocol::Ip6(ipv6) => ip = Some(IpAddr::V6(ipv6).to_canonical()),
             Protocol::Tcp(tcp_port) => port = Some(tcp_port),
             _ => {}
         }
@@ -285,7 +285,7 @@ pub fn validate_pex_multiaddr(address: &str) -> Result<ValidatedPeerAddress, &'s
 
     let ip = match protocols.next() {
         Some(Protocol::Ip4(ipv4)) => IpAddr::V4(ipv4),
-        Some(Protocol::Ip6(ipv6)) => IpAddr::V6(ipv6),
+        Some(Protocol::Ip6(ipv6)) => IpAddr::V6(ipv6).to_canonical(),
         _ => return Err("Peer address must start with /ip4 or /ip6"),
     };
 
@@ -330,7 +330,7 @@ pub fn derive_reachable_peer_address(
     connected_ip: Option<IpAddr>,
     listen_addrs: &[Multiaddr],
 ) -> Option<Multiaddr> {
-    let observed_ip = connected_ip?;
+    let observed_ip = connected_ip?.to_canonical();
     if classify_ip(observed_ip) == IpScope::Invalid {
         return None;
     }
@@ -341,7 +341,7 @@ pub fn derive_reachable_peer_address(
         let mut protocols = candidate.iter();
         let first_ip = match protocols.next() {
             Some(Protocol::Ip4(ipv4)) => Some(IpAddr::V4(ipv4)),
-            Some(Protocol::Ip6(ipv6)) => Some(IpAddr::V6(ipv6)),
+            Some(Protocol::Ip6(ipv6)) => Some(IpAddr::V6(ipv6).to_canonical()),
             _ => None,
         };
         let tcp_port = match protocols.next() {
@@ -548,7 +548,7 @@ pub fn derive_reachable_peer_address_from_resolved(
         let mut protocols = candidate.iter();
         let first_ip = match protocols.next() {
             Some(Protocol::Ip4(ipv4)) => Some(IpAddr::V4(ipv4)),
-            Some(Protocol::Ip6(ipv6)) => Some(IpAddr::V6(ipv6)),
+            Some(Protocol::Ip6(ipv6)) => Some(IpAddr::V6(ipv6).to_canonical()),
             _ => None,
         };
         let tcp_port = match protocols.next() {
@@ -1071,6 +1071,32 @@ mod tests {
         assert_eq!(
             accepted,
             vec!["/ip4/1.1.1.42/tcp/6884".parse::<Multiaddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn mapped_listener_matches_observed_ipv4() {
+        let peer_id = PeerId::random();
+        let listeners = ["/ip6/::ffff:1.2.3.4/tcp/6884".parse().unwrap()];
+        let derived =
+            derive_reachable_peer_address(peer_id, Some("1.2.3.4".parse().unwrap()), &listeners)
+                .unwrap();
+        assert_eq!(
+            derived.to_string(),
+            format!("/ip4/1.2.3.4/tcp/6884/p2p/{peer_id}")
+        );
+    }
+
+    #[test]
+    fn mapped_listener_matches_resolved_ipv4() {
+        let peer_id = PeerId::random();
+        let listeners = ["/ip6/::ffff:1.2.3.4/tcp/6884".parse().unwrap()];
+        let resolved = HashSet::from(["1.2.3.4".parse().unwrap()]);
+        let derived =
+            derive_reachable_peer_address_from_resolved(peer_id, &resolved, &listeners).unwrap();
+        assert_eq!(
+            derived.to_string(),
+            format!("/ip4/1.2.3.4/tcp/6884/p2p/{peer_id}")
         );
     }
 

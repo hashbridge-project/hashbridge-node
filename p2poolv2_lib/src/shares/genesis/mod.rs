@@ -88,7 +88,7 @@ const TESTNET4_GENESIS_DATA: GenesisData = GenesisData {
     public_key: HASHBRIDGE_GENESIS_KEY,
     bitcoin_block: include_bytes!("testnet4.dat"),
     bitcoin_height: 157012,
-    timestamp: launch_time(1792472400), // 10-20-2026T0500
+    timestamp: launch_time(1797963892), // HashBridge testnet4 launch
 };
 
 // Mainnet block hash 000000000000000000006fa29653a523d531657ad20d6f946d0fef88c97cd935,

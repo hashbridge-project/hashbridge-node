@@ -135,59 +135,52 @@ impl ShareDag {
 }
 
 impl Store {
-    /// Update the block index so that we can easily find all the children of a block
-    /// We store the next blockhashes for a block in a separate column family
-    /// Uses merge operator for atomic append without read-modify-write
+    /// Store one fixed-size key per edge. Repeated arrivals overwrite only
+    /// that key and never rebuild a sibling list or displace a valid fork.
     pub(crate) fn update_block_index(
         &self,
         prev_blockhash: &BlockHash,
         next_blockhash: &BlockHash,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<(), StoreError> {
-        debug!(
-            "Updating block index {} to {}",
-            prev_blockhash, next_blockhash
-        );
-
-        let block_index_cf = self.db.cf_handle(&ColumnFamily::BlockIndex).unwrap();
-        let mut prev_blockhash_bytes = consensus::serialize(prev_blockhash);
-        prev_blockhash_bytes.extend_from_slice(b"_bi");
-
-        // Serialize the single BlockHash to merge
-        let mut serialized = Vec::new();
-        next_blockhash.consensus_encode(&mut serialized)?;
-
-        // Use merge operator to atomically append
-        batch.merge_cf(&block_index_cf, prev_blockhash_bytes, serialized);
-
-        debug!(
-            "Block index from parent to child: {} -> {}",
-            prev_blockhash, next_blockhash
-        );
+        let family = self.db.cf_handle(&ColumnFamily::BlockIndex).unwrap();
+        let mut key = Vec::with_capacity(67);
+        prev_blockhash.consensus_encode(&mut key)?;
+        key.extend_from_slice(b"_bi");
+        next_blockhash.consensus_encode(&mut key)?;
+        batch.put_cf(&family, key, []);
         Ok(())
     }
 
-    /// Load children BlockHashes for a blockhash from the block index
-    /// These are tracked in a separate index in rocksdb as relations from
-    /// blockhash -> next blockhashes
+    /// Read the legacy parent vector first, then individual child keys
+    /// in serialized hash order. A child in both formats appears only once.
     pub fn get_children_blockhashes(
         &self,
         blockhash: &BlockHash,
     ) -> Result<Option<Vec<BlockHash>>, StoreError> {
-        let block_index_cf = self.db.cf_handle(&ColumnFamily::BlockIndex).unwrap();
-        let mut blockhash_bytes = consensus::serialize(blockhash);
-        blockhash_bytes.extend_from_slice(b"_bi");
-
-        match self
+        let family = self.db.cf_handle(&ColumnFamily::BlockIndex).unwrap();
+        let mut prefix = consensus::serialize(blockhash);
+        prefix.extend_from_slice(b"_bi");
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut children = Vec::with_capacity(4);
+        let mut legacy = HashSet::<BlockHash>::with_capacity(0);
+        for row in self
             .db
-            .get_cf::<&[u8]>(&block_index_cf, blockhash_bytes.as_ref())?
+            .iterator_cf_opt(&family, options, rocksdb::IteratorMode::Start)
         {
-            Some(existing) => {
-                let existing_blockhashes = encode::deserialize::<Vec<BlockHash>>(&existing)?;
-                Ok(Some(existing_blockhashes))
+            let (key, value) = row?;
+            if key.len() == prefix.len() {
+                children = encode::deserialize(&value)?;
+                legacy.extend(children.iter().copied());
+            } else {
+                let child = encode::deserialize(&key[prefix.len()..])?;
+                if !legacy.contains(&child) {
+                    children.push(child);
+                }
             }
-            None => Ok(None),
         }
+        Ok((!children.is_empty()).then_some(children))
     }
 
     /// Get blockhashes to satisfy the locator query.
@@ -355,7 +348,7 @@ impl Store {
         let mut next_children = vec![];
         let mut current_blockhash = share;
         while descendants.len() < limit && current_blockhash != *stop_blockhash {
-            if let Ok(Some(children)) = self.get_children_blockhashes(&current_blockhash) {
+            if let Some(children) = self.get_children_blockhashes(&current_blockhash)? {
                 for child in children {
                     if descendants.len() < limit {
                         descendants.push(child);
@@ -1097,7 +1090,16 @@ mod tests {
             .get_descendants(share1.block_hash(), &share3.block_hash(), 1)
             .unwrap();
         assert_eq!(descendants_with_limit.len(), 1);
-        assert_eq!(descendants_with_limit[0], uncle1_share2.header);
+        // New edges are ordered by serialized hash, independent of insertion.
+        let first_key = uncle1_share2
+            .block_hash()
+            .to_byte_array()
+            .min(uncle2_share2.block_hash().to_byte_array())
+            .min(share2.block_hash().to_byte_array());
+        assert_eq!(
+            descendants_with_limit[0].block_hash().to_byte_array(),
+            first_key
+        );
 
         // Verify descendants with stop blockhash
         let descendants_with_limit = store

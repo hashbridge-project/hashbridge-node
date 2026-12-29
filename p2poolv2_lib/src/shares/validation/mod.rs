@@ -183,15 +183,15 @@ fn bitcoin_coinbase_value(coinbase: &Transaction) -> Result<u64, ValidationError
         })
 }
 
-/// Reject any share header that sets donation or fee cut fields.
+/// Reject addresses and nonzero cuts. Zero is the wire encoding of None.
 ///
 /// HashBridge federations forbid per-share finder cuts: hubs handle project
 /// donations and hub fees in their own ledger distributions instead of taking
 /// cuts off the top of federated coinbases.
 fn validate_no_header_cuts(share_header: &ShareHeader) -> Result<(), ValidationError> {
-    if share_header.donation.is_some()
+    if share_header.donation.is_some_and(|cut| cut != 0)
         || share_header.donation_address.is_some()
-        || share_header.fee.is_some()
+        || share_header.fee.is_some_and(|cut| cut != 0)
         || share_header.fee_address.is_some()
     {
         return Err(ValidationError::consensus(
@@ -287,7 +287,7 @@ pub trait ShareValidator {
 
     /// Validate a share block that is below the PPLNS depth (in the
     /// prune zone). Only checks the coinbase proof, that the body matches
-    /// the header, PoW, uncles and block size. Skips the bitcoin payout and
+    /// the header, PoW, time, uncles and block size. Skips the bitcoin payout and
     /// the uncle bodies, since these blocks will not participate in PPLNS
     /// accounting.
     fn validate_below_pplns_depth(
@@ -405,6 +405,12 @@ pub trait ShareValidator {
     /// Used by header-sync validation to run ASERT checks without rebuilding a
     /// fresh PoolDifficulty on every batch.
     fn pool_difficulty(&self) -> &PoolDifficulty;
+
+    /// Read the clock used for block validation once per header sync page.
+    /// Validators with an injected clock override the system clock here.
+    fn current_time_seconds(&self) -> u64 {
+        SystemTimeProvider.seconds_since_epoch()
+    }
 }
 
 /// Production implementation of ShareValidator.
@@ -566,11 +572,17 @@ impl DefaultShareValidator {
                     "Uncle {uncle} is already listed by an ancestor of the nephew"
                 )));
             }
-            let header = chain_store_handle
-                .get_share_header(uncle)
-                .map_err(|error| {
-                    ValidationError::recoverable(format!("Missing uncle header {uncle}: {error}"))
-                })?;
+            let header =
+                chain_store_handle
+                    .get_share_header(uncle)
+                    .map_err(|error| match error {
+                        StoreError::NotFound(_) => ValidationError::recoverable(format!(
+                            "Missing uncle header {uncle}: {error}"
+                        )),
+                        _ => ValidationError::store_access(format!(
+                            "Failed to read uncle header {uncle}: {error}"
+                        )),
+                    })?;
             if !ancestors.contains(&header.prev_share_blockhash) {
                 return Err(ValidationError::consensus(format!(
                     "Uncle {uncle} parent is not on nephew ancestry"
@@ -602,11 +614,17 @@ impl DefaultShareValidator {
         let mut steps = 0;
         while steps < MAX_UNCLES_DEPTH as usize && !is_terminal_blockhash(&current) {
             ancestors.insert(current);
-            let header = chain_store_handle.get_share_header(&current).map_err(|_| {
-                ValidationError::recoverable(format!(
-                    "Ancestor {current} header not found for uncle ancestry check"
-                ))
-            })?;
+            let header =
+                chain_store_handle
+                    .get_share_header(&current)
+                    .map_err(|error| match error {
+                        StoreError::NotFound(_) => ValidationError::recoverable(format!(
+                            "Ancestor {current} header not found for uncle ancestry check"
+                        )),
+                        _ => ValidationError::store_access(format!(
+                            "Failed to read ancestor {current}: {error}"
+                        )),
+                    })?;
             uncles_listed_by_ancestors.extend(header.uncles.iter().copied());
             current = header.prev_share_blockhash;
             steps += 1;
@@ -843,27 +861,30 @@ impl ShareValidator for DefaultShareValidator {
         &self.pool_difficulty
     }
 
+    fn current_time_seconds(&self) -> u64 {
+        self.time_provider.seconds_since_epoch()
+    }
+
     fn validate_with_pool_difficulty(
         &self,
         share_header: &ShareHeader,
         chain_store_handle: &ChainStoreHandle,
     ) -> Result<(), ValidationError> {
         let parent_hash = share_header.prev_share_blockhash;
+        let parent_error = |error| match error {
+            StoreError::NotFound(_) => ValidationError::recoverable(format!(
+                "Parent share {parent_hash} not found in store"
+            )),
+            _ => ValidationError::store_access(format!(
+                "Failed to read parent {parent_hash}: {error}"
+            )),
+        };
         let parent_header = chain_store_handle
             .get_share_header(&parent_hash)
-            .map_err(|_| {
-                ValidationError::recoverable(format!(
-                    "Parent share {parent_hash} not found in store"
-                ))
-            })?;
-
+            .map_err(parent_error)?;
         let parent_metadata = chain_store_handle
             .get_block_metadata(&parent_hash)
-            .map_err(|_| {
-                ValidationError::recoverable(format!(
-                    "Parent share {parent_hash} not found in store"
-                ))
-            })?;
+            .map_err(parent_error)?;
 
         let parent_height = parent_metadata.expected_height.ok_or_else(|| {
             ValidationError::recoverable(format!("Parent share {parent_hash} not found in store"))
@@ -967,6 +988,7 @@ impl ShareValidator for DefaultShareValidator {
         self.validate_body_matches_header(share)?;
         self.validate_with_pool_difficulty(&share.header, chain_store_handle)?;
         self.validate_uncles(&share.header, chain_store_handle)?;
+        self.validate_timestamp(share, chain_store_handle, self.time_provider.as_ref())?;
         self.validate_block_size(share)?;
         Ok(())
     }
@@ -1000,24 +1022,9 @@ impl ShareValidator for DefaultShareValidator {
         chain_store_handle: &ChainStoreHandle,
         time_provider: &dyn TimeProvider,
     ) -> Result<(), ValidationError> {
-        let current_time = time_provider.seconds_since_epoch();
-        let share_timestamp = share.header.time as u64;
-
-        // B2: A share stamped ahead of local time is Recoverable, not permanently
-        // Invalid, so slight clock skew between nodes can never permanently split
-        // the share chain.
-        if share_timestamp > current_time + MAX_FUTURE_TIME_SECS {
-            return Err(ValidationError::recoverable(format!(
-                "Share timestamp {share_timestamp} is more than {MAX_FUTURE_TIME_SECS} seconds ahead of local time {current_time}"
-            )));
-        }
-        let median = median_time_past(chain_store_handle, share.header.prev_share_blockhash)?;
-        if share.header.time <= median {
-            return Err(ValidationError::consensus(format!(
-                "Share timestamp {share_timestamp} is not greater than median time past {median}"
-            )));
-        }
-        Ok(())
+        validate_header_time(&share.header, time_provider.seconds_since_epoch(), || {
+            median_time_past(chain_store_handle, share.header.prev_share_blockhash)
+        })
     }
 
     /// Validation run before promotion, in sequence, as these need the chain
@@ -1033,6 +1040,40 @@ impl ShareValidator for DefaultShareValidator {
     }
 }
 
+/// A future timestamp can become valid as the local clock advances.
+pub(crate) fn is_future_header(header: &ShareHeader, current_time: u64) -> bool {
+    u64::from(header.time) > current_time.saturating_add(MAX_FUTURE_TIME_SECS)
+}
+
+/// Apply both timestamp rules, deferring future blocks before reading ancestors.
+fn validate_header_time(
+    header: &ShareHeader,
+    current_time: u64,
+    parent_median: impl FnOnce() -> Result<u32, ValidationError>,
+) -> Result<(), ValidationError> {
+    let share_timestamp = u64::from(header.time);
+    if is_future_header(header, current_time) {
+        return Err(ValidationError::recoverable(format!(
+            "Share timestamp {share_timestamp} is more than {MAX_FUTURE_TIME_SECS} seconds ahead of local time {current_time}"
+        )));
+    }
+    validate_header_median(header, parent_median()?)
+}
+
+/// Require a strict increase over the parent median in sync and block validation.
+pub(crate) fn validate_header_median(
+    header: &ShareHeader,
+    median: u32,
+) -> Result<(), ValidationError> {
+    if header.time <= median {
+        return Err(ValidationError::consensus(format!(
+            "Share timestamp {} is not greater than median time past {median}",
+            header.time
+        )));
+    }
+    Ok(())
+}
+
 /// The median time past of `parent`: the median timestamp of up to
 /// MTP_WINDOW headers, `parent`'s and its ancestors'. A share built on
 /// `parent` must have a later time. Walks the prev-pointer chain (not the
@@ -1043,21 +1084,30 @@ pub fn median_time_past(
     chain_store_handle: &ChainStoreHandle,
     parent: BlockHash,
 ) -> Result<u32, ValidationError> {
+    median_time_past_with(parent, |hash| {
+        let header = chain_store_handle.get_share_header(hash)?;
+        Ok((header.time, header.prev_share_blockhash))
+    })
+}
+
+/// Follow parent links, allowing header sync to supply uncommitted ancestors.
+pub(crate) fn median_time_past_with(
+    parent: BlockHash,
+    mut lookup: impl FnMut(&BlockHash) -> Result<(u32, BlockHash), StoreError>,
+) -> Result<u32, ValidationError> {
     let mut ancestor_times = Vec::with_capacity(MTP_WINDOW);
     let mut current = parent;
     while ancestor_times.len() < MTP_WINDOW && !is_terminal_blockhash(&current) {
-        let header = chain_store_handle
-            .get_share_header(&current)
-            .map_err(|err| match err {
-                StoreError::NotFound(_) => ValidationError::recoverable(format!(
-                    "Ancestor header {current} for MTP check is not in the store: {err}"
-                )),
-                _ => ValidationError::store_access(format!(
-                    "Failed to fetch ancestor header {current} for MTP check: {err}"
-                )),
-            })?;
-        ancestor_times.push(header.time);
-        current = header.prev_share_blockhash;
+        let (time, previous) = lookup(&current).map_err(|err| match err {
+            StoreError::NotFound(_) => ValidationError::recoverable(format!(
+                "Ancestor header {current} for MTP check is not in the store: {err}"
+            )),
+            _ => ValidationError::store_access(format!(
+                "Failed to fetch ancestor header {current} for MTP check: {err}"
+            )),
+        })?;
+        ancestor_times.push(time);
+        current = previous;
     }
     // The walk is empty only when the loop never ran, which needs a terminal
     // (all-zeros) parent pointer: a share claiming to have no parent. The
@@ -1140,6 +1190,7 @@ mockall::mock! {
         fn validate_block_size(&self, share: &ShareBlock) -> Result<(), ValidationError>;
 
         fn pool_difficulty(&self) -> &PoolDifficulty;
+        fn current_time_seconds(&self) -> u64;
     }
 }
 
@@ -1171,6 +1222,16 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
     use std::time::SystemTime;
+
+    #[test]
+    fn zero_cut_values_are_absent_but_addresses_still_forbidden() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.donation = Some(0);
+        header.fee = Some(0);
+        assert!(validate_no_header_cuts(&header).is_ok());
+        header.fee_address = Some(header.miner_bitcoin_address.clone());
+        assert!(validate_no_header_cuts(&header).is_err());
+    }
 
     #[test]
     fn cold_sync_pads_three_heights_and_never_requires_a_pruned_uncle() {

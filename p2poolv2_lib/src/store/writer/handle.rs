@@ -228,10 +228,20 @@ impl StoreHandle {
     /// Organise a header into the candidate chain.
     /// Returns the new candidate height if changed.
     pub async fn organise_header(&self, header: ShareHeader) -> Result<Option<u32>, StoreError> {
+        self.organise_header_with_branch(header, None).await
+    }
+
+    /// Include the verified proof branch in the same atomic header write.
+    pub(crate) async fn organise_header_with_branch(
+        &self,
+        header: ShareHeader,
+        branch: Option<Vec<TxMerkleNode>>,
+    ) -> Result<Option<u32>, StoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.write_tx
             .send(WriteCommand::OrganiseHeader {
                 header,
+                branch,
                 reply: reply_tx,
             })
             .map_err(|_| StoreError::ChannelClosed)?;

@@ -11,11 +11,9 @@ use super::{
     validate_dag_connectivity_and_difficulty,
 };
 use crate::accounting::payout::sharechain_pplns::pplns_window::PPLNS_WINDOW_BUFFER;
-use crate::shares::validation::MAX_FUTURE_TIME_SECS;
 use libp2p::PeerId;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 type Failure = Box<dyn Error + Send + Sync>;
 pub(super) type Recent = HashMap<BlockHash, Entry>;
@@ -85,7 +83,8 @@ impl DeepSync {
     }
 
     /// Compute work on parent links only. An uncle contributes its own work
-    /// once, never the cumulative work of its branch.
+    /// once, never the cumulative work of its branch. The receiver has already
+    /// deferred future headers using the validator's clock.
     pub fn advance(
         previous: Option<&Self>,
         headers: &[ShareHeader],
@@ -101,7 +100,6 @@ impl DeepSync {
             .get_block_metadata_batch(&hashes)?
             .into_iter()
             .collect();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut best = previous.map(|sync| (sync.frontier, sync.work));
         for (header, hash) in headers.iter().zip(hashes) {
             if recent.contains_key(&hash) {
@@ -110,9 +108,8 @@ impl DeepSync {
             if known
                 .get(&hash)
                 .is_some_and(|metadata| metadata.status == Status::Invalid)
-                || u64::from(header.time) > now + MAX_FUTURE_TIME_SECS
             {
-                return Err("invalid or premature presync header".into());
+                return Err("invalid presync header".into());
             }
             let parent = header.prev_share_blockhash;
             let (height, parent_work) = if let Some(entry) = recent.get(&parent) {

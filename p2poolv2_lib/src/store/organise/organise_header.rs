@@ -14,7 +14,8 @@ use tracing::{debug, info};
 use super::{Height, Store, TopResult};
 
 impl Store {
-    /// Organise a share header into the candidate chain.
+    /// Stage a share header and its candidate chain changes. The caller
+    /// commits this batch exactly once on success or discards it on error.
     ///
     /// Reads block metadata, top candidate, and top confirmed from the store,
     /// then extends or reorgs the candidate chain as needed. Also records the
@@ -44,18 +45,10 @@ impl Store {
                 self.repair_height_index_if_needed(header, &blockhash, &existing, batch)?;
                 existing
             }
-            Err(_) => {
-                let metadata = self.initialise_new_header(header, &blockhash, batch)?;
-                // Commit the header and metadata now so that subsequent
-                // reads in reorg_candidate -> get_branch_to_chain can
-                // find this header in the database. Without this commit
-                // the header only exists in the uncommitted WriteBatch
-                // and the reorg walk fails with "branch point not found".
-                self.commit_batch(std::mem::take(batch))
-                    .map_err(|error| StoreError::Database(error.to_string()))?;
-                *batch = Store::get_write_batch();
-                metadata
+            Err(StoreError::NotFound(_)) => {
+                self.initialise_new_header(header, &blockhash, batch)?
             }
+            Err(error) => return Err(error),
         };
 
         // A Confirmed or Invalid block must not be re-organised into the candidate
@@ -64,12 +57,12 @@ impl Store {
             return Ok(None);
         }
 
-        let top_candidate = self.get_top_candidate().ok();
-        let Some(top_confirmed) = self.get_top_confirmed().ok() else {
-            return Err(StoreError::Database(
-                "organise_header called without a genesis block".into(),
-            ));
+        let top_candidate = match self.get_top_candidate() {
+            Ok(top) => Some(top),
+            Err(StoreError::NotFound(_)) => None,
+            Err(error) => return Err(error),
         };
+        let top_confirmed = self.get_top_confirmed()?;
 
         debug!("top candidate {:?}", top_candidate);
         debug!("top confirmed {:?}", top_confirmed);
@@ -81,8 +74,9 @@ impl Store {
         }
 
         if self.should_reorg_candidate(&blockhash, &metadata, top_candidate.as_ref()) {
-            // Refuse a reorg whose branch descends through an Invalid block.
-            if self.reorg_branch_has_invalid(&blockhash)? {
+            // Only the incoming tip is uncommitted. Walk its committed parent
+            // branch and supply the tip metadata directly to the batch writer.
+            if self.reorg_branch_has_invalid(&header.prev_share_blockhash)? {
                 debug!(
                     "Refusing candidate reorg to {blockhash}: branch passes through an Invalid block"
                 );
@@ -90,13 +84,19 @@ impl Store {
             }
             // Refuse a reorg forking below the prune target: its fork point's
             // body is deleted, so it could never be confirmed.
-            if self.reorg_branch_forks_below_prune_target(&blockhash)? {
+            if self.reorg_branch_forks_below_prune_target(&header.prev_share_blockhash)? {
                 info!(
                     "Refusing candidate reorg to {blockhash}: branch forks below the prune target"
                 );
                 return Ok(None);
             }
-            return self.reorg_candidate_chain(&blockhash, top_candidate.as_ref(), batch);
+            return self.reorg_candidate_chain(
+                header,
+                &blockhash,
+                metadata,
+                top_candidate.as_ref(),
+                batch,
+            );
         }
 
         Ok(None)
@@ -130,18 +130,23 @@ impl Store {
     /// forward to include any children beyond the new tip.
     fn reorg_candidate_chain(
         &self,
+        header: &ShareHeader,
         blockhash: &BlockHash,
+        metadata: BlockMetadata,
         top_candidate: Option<&TopResult>,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<Option<Height>, StoreError> {
-        let (new_height, reorg_chain) = self.reorg_candidate(blockhash, top_candidate, batch)?;
-        debug!("new candidate height after reorging candidates {new_height}");
-
-        let reorg_tip_hash = reorg_chain.last().expect("reorg chain is non-empty").1;
+        let new_height = self.reorg_candidate(
+            &header.prev_share_blockhash,
+            blockhash,
+            metadata,
+            top_candidate,
+            batch,
+        )?;
         let mut new_entries = Vec::new();
         let final_height = self.extend_candidates_with_children(
             new_height,
-            &reorg_tip_hash,
+            blockhash,
             &mut new_entries,
             batch,
             None,
@@ -171,8 +176,7 @@ impl Store {
             None => return Ok(()),
         };
 
-        let existing_hashes = self.get_blockhashes_for_height(expected_height);
-        if existing_hashes.contains(blockhash) {
+        if self.height_contains(expected_height, blockhash)? {
             return Ok(());
         }
 
@@ -203,11 +207,12 @@ impl Store {
 
         let prev_metadata = self
             .get_block_metadata(&header.prev_share_blockhash)
-            .map_err(|_| {
-                StoreError::NotFound(format!(
-                    "Parent {} not found for block {}",
-                    header.prev_share_blockhash, blockhash
-                ))
+            .map_err(|error| match error {
+                StoreError::NotFound(_) => StoreError::NotFound(format!(
+                    "Parent {} not found for block {blockhash}",
+                    header.prev_share_blockhash
+                )),
+                other => other,
             })?;
         let prev_height = prev_metadata.expected_height.ok_or_else(|| {
             StoreError::Database(format!(
@@ -215,7 +220,9 @@ impl Store {
                 header.prev_share_blockhash, blockhash
             ))
         })?;
-        let new_height = prev_height + 1;
+        let new_height = prev_height
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Database("Parent height overflow".into()))?;
         let uncles_work = self.sum_uncles_work(header, blockhash)?;
         let new_chain_work = prev_metadata.chain_work + share_work + uncles_work;
 
@@ -240,7 +247,8 @@ impl Store {
     /// headers in one batch. Only each uncle's own work counts, not the work
     /// of its uncles, so every uncle is counted once per chain.
     ///
-    /// Errors if any uncle header is not in the store.
+    /// Reject duplicates and the parent before looking up dependencies.
+    /// Local body validation progress must never change a nephew's work.
     pub(crate) fn sum_uncles_work(
         &self,
         header: &ShareHeader,
@@ -250,6 +258,19 @@ impl Store {
             return Err(StoreError::InvalidStatusTransition(
                 "Too many uncles".into(),
             ));
+        }
+        if header.uncles.is_empty() {
+            return Ok(Work::from_be_bytes([0; 32]));
+        }
+        if header.uncles.iter().enumerate().any(|(position, hash)| {
+            *hash == header.prev_share_blockhash || header.uncles[..position].contains(hash)
+        }) {
+            return Err(StoreError::InvalidStatusTransition(format!(
+                "Duplicate uncle or parent listed as uncle for {blockhash}"
+            )));
+        }
+        if self.get_block_metadata_batch(&header.uncles)?.len() < header.uncles.len() {
+            return Err(StoreError::NotFound("Uncle header not found".into()));
         }
         let uncle_headers = self.get_share_headers(&header.uncles)?;
         if uncle_headers.len() != header.uncles.len() {
@@ -267,9 +288,236 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ColumnFamily;
     use crate::store::organise::TopResult;
-    use crate::test_utils::TestShareBlockBuilder;
+    use crate::test_utils::{
+        TestShareBlockBuilder, build_confirmed_test_chain, setup_test_chain_store_handle,
+    };
+    use bitcoin::{CompactTarget, consensus};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn heavier_child_of_confirmed_clears_both_displaced_candidates() {
+        let (chain, _directory) = setup_test_chain_store_handle(true).await;
+        let confirmed = build_confirmed_test_chain(&chain, 100).await;
+        let base = &confirmed[100];
+        let store = chain.store_handle().store();
+        let first = TestShareBlockBuilder::new()
+            .prev_share_blockhash(base.block_hash().to_string())
+            .nonce(101)
+            .build();
+        let second = TestShareBlockBuilder::new()
+            .prev_share_blockhash(first.block_hash().to_string())
+            .nonce(102)
+            .build();
+        store.push_to_candidate_chain(&first).unwrap();
+        store.push_to_candidate_chain(&second).unwrap();
+        let heavier = TestShareBlockBuilder::new()
+            .prev_share_blockhash(base.block_hash().to_string())
+            .bits(CompactTarget::from_consensus(0x1d00ffff))
+            .nonce(103)
+            .build();
+        let mut batch = Store::get_write_batch();
+        assert_eq!(
+            store.organise_header(&heavier.header, &mut batch).unwrap(),
+            Some(101)
+        );
+        assert_eq!(
+            store.get_candidate_at_height(102).unwrap(),
+            second.block_hash()
+        );
+        store.commit_batch(batch).unwrap();
+        assert_eq!(
+            store.get_candidate_at_height(101).unwrap(),
+            heavier.block_hash()
+        );
+        assert!(matches!(
+            store.get_candidate_at_height(102),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(!store.is_candidate(&first.block_hash()));
+        assert!(!store.is_candidate(&second.block_hash()));
+        let branch = store
+            .get_branch_to_chain(&second.block_hash(), |hash| {
+                store.is_confirmed(hash) || store.is_candidate(hash)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.front(), Some(&base.block_hash()));
+        let winner = TestShareBlockBuilder::new()
+            .prev_share_blockhash(second.block_hash().to_string())
+            .bits(CompactTarget::from_consensus(0x1c00ffff))
+            .nonce(104)
+            .build();
+        assert_eq!(store.push_to_candidate_chain(&winner).unwrap(), Some(103));
+        assert_eq!(
+            store.get_candidate_at_height(101).unwrap(),
+            first.block_hash()
+        );
+        assert!(!store.is_candidate(&heavier.block_hash()));
+    }
+
+    #[test]
+    fn failed_organisation_discards_body_header_and_metadata() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .build();
+        let mut batch = Store::get_write_batch();
+        store.add_share_block(&child, &mut batch).unwrap();
+        let family = store.db.cf_handle(&ColumnFamily::BlockHeight).unwrap();
+        store
+            .db
+            .put_cf(&family, b"meta:top_confirmed_height", [1])
+            .unwrap();
+        assert!(store.organise_header(&child.header, &mut batch).is_err());
+        drop(batch);
+        assert!(!store.share_block_exists(&child.block_hash()));
+        assert!(
+            store
+                .get_share_header(&child.block_hash())
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.get_block_metadata(&child.block_hash()),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(store.get_blockhashes_for_height(1).is_empty());
+    }
+
+    #[test]
+    fn corrupt_metadata_is_not_reinitialised() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .build();
+        let family = store.db.cf_handle(&ColumnFamily::BlockMetadata).unwrap();
+        store
+            .db
+            .put_cf(&family, consensus::serialize(&child.block_hash()), [1])
+            .unwrap();
+        assert!(matches!(
+            store.push_to_candidate_chain(&child),
+            Err(StoreError::Serialization(_))
+        ));
+        assert!(matches!(
+            store.get_block_metadata(&child.block_hash()),
+            Err(StoreError::Serialization(_))
+        ));
+        assert!(store.get_blockhashes_for_height(1).is_empty());
+    }
+
+    #[test]
+    fn uncle_shape_errors_take_precedence_over_missing_dependencies() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let missing = TestShareBlockBuilder::new().build().block_hash();
+        let mut header = TestShareBlockBuilder::new()
+            .uncles(vec![missing, missing])
+            .build()
+            .header;
+        assert!(matches!(
+            store.sum_uncles_work(&header, &header.block_hash()),
+            Err(StoreError::InvalidStatusTransition(_))
+        ));
+        header.uncles.pop();
+        assert!(matches!(
+            store.sum_uncles_work(&header, &header.block_hash()),
+            Err(StoreError::NotFound(message)) if message == "Uncle header not found"
+        ));
+        header.prev_share_blockhash = missing;
+        assert!(matches!(
+            store.sum_uncles_work(&header, &header.block_hash()),
+            Err(StoreError::InvalidStatusTransition(_))
+        ));
+    }
+
+    #[test]
+    fn nephew_chain_work_is_independent_of_local_uncle_status() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let parent = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(1)
+            .build();
+        store.push_to_candidate_chain(&parent).unwrap();
+        let uncle = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(2)
+            .build();
+        store.store_with_valid_metadata(&uncle);
+        let nephew = TestShareBlockBuilder::new()
+            .prev_share_blockhash(parent.block_hash().to_string())
+            .uncles(vec![uncle.block_hash()]);
+        let baseline = nephew.clone().nonce(3).build();
+        store.push_to_candidate_chain(&baseline).unwrap();
+        let expected = store
+            .get_block_metadata(&baseline.block_hash())
+            .unwrap()
+            .chain_work;
+        assert_eq!(
+            expected,
+            genesis.header.get_work()
+                + parent.header.get_work()
+                + baseline.header.get_work()
+                + uncle.header.get_work()
+        );
+
+        let mut metadata = store.get_block_metadata(&uncle.block_hash()).unwrap();
+        assert_eq!(metadata.status, Status::HeaderValid);
+        metadata.status = Status::Pending;
+        let mut batch = Store::get_write_batch();
+        store
+            .update_block_metadata(&uncle.block_hash(), &metadata, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        let pending = nephew.clone().nonce(4).build();
+        store.push_to_candidate_chain(&pending).unwrap();
+        assert_eq!(
+            store
+                .get_block_metadata(&pending.block_hash())
+                .unwrap()
+                .chain_work,
+            expected
+        );
+
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&uncle.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert_eq!(
+            store
+                .get_block_metadata(&uncle.block_hash())
+                .unwrap()
+                .status,
+            Status::Invalid
+        );
+        let invalid = nephew.nonce(5).build();
+        store.push_to_candidate_chain(&invalid).unwrap();
+        assert_eq!(
+            store
+                .get_block_metadata(&invalid.block_hash())
+                .unwrap()
+                .chain_work,
+            expected
+        );
+    }
 
     #[test]
     fn test_organise_header_extends_first_candidate() {

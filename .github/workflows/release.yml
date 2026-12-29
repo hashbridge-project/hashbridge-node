@@ -11,6 +11,13 @@ on:
         required: false
         type: string
 
+# Apply the same network settings to native releases and images.
+env:
+  HASHBRIDGE_GENESIS_TIME: ${{ vars.HASHBRIDGE_GENESIS_TIME || '' }}
+  HASHBRIDGE_RULESET_VERSION: ${{ vars.HASHBRIDGE_RULESET_VERSION || '2' }}
+  HASHBRIDGE_MAX_PAYEES: ${{ vars.HASHBRIDGE_MAX_PAYEES || (vars.HASHBRIDGE_RULESET_VERSION == '1' && '256' || '16') }}
+  HASHBRIDGE_MAX_UNCLES: ${{ vars.HASHBRIDGE_MAX_UNCLES || '3' }}
+
 permissions:
   contents: read
 
@@ -63,9 +70,60 @@ jobs:
             echo "is_tag_push=${IS_TAG_PUSH}"
           } >> "$GITHUB_OUTPUT"
 
+  test:
+    name: Release checks
+    needs: verify-tag
+    # The genesis vectors pin the default networks. Custom launch times are
+    # applied to both release builds and recorded by the packaged CLI.
+    env:
+      HASHBRIDGE_GENESIS_TIME: ""
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            libbz2-dev \
+            liblz4-dev \
+            libsnappy-dev \
+            libssl-dev \
+            libzmq3-dev \
+            libzstd-dev \
+            pkg-config \
+            zlib1g-dev
+
+      - name: Install Rust 1.99.0 toolchain
+        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo nextest run --workspace
+
+      - name: Run sim-feature tests
+        run: cargo nextest run -p p2poolv2_lib --features sim
+
   build-tarballs:
     name: Build Linux tarball (${{ matrix.target }})
-    needs: verify-tag
+    needs: [verify-tag, test]
+    defaults:
+      run:
+        shell: bash
     runs-on: ${{ matrix.runner }}
     container:
       image: rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
@@ -121,6 +179,17 @@ jobs:
           install -m 0755 "target/${TARGET}/release/p2poolv2_cli" "${STAGE}/p2poolv2_cli"
           install -m 0644 LICENSE-APACHE LICENSE-MIT README.adoc config.sample.toml config-docker.sample.toml "${STAGE}/"
           mkdir -p dist
+          {
+            echo "ruleset_version=$HASHBRIDGE_RULESET_VERSION"
+            echo "max_payees=$HASHBRIDGE_MAX_PAYEES"
+            echo "max_uncles=$HASHBRIDGE_MAX_UNCLES"
+            echo "genesis_time_override=${HASHBRIDGE_GENESIS_TIME:-network-default}"
+            for network in bitcoin testnet4 signet regtest; do
+              hash="$("$STAGE/p2poolv2_cli" genesis --network "$network")"
+              echo "${network}_genesis=$hash"
+            done
+          } > "$STAGE/network.txt"
+          cp "$STAGE/network.txt" "dist/${PKG}.network.txt"
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             -C "${RUNNER_TEMP}" -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -lh "dist/${PKG}.tar.gz"
@@ -128,7 +197,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tarball-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.network.txt
 
   sbom:
     name: Generate SBOMs (CycloneDX + SPDX)
@@ -160,7 +231,7 @@ jobs:
 
   container:
     name: Build and push multi-arch container image
-    needs: verify-tag
+    needs: [verify-tag, test]
     if: vars.ENABLE_GHCR == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -203,6 +274,11 @@ jobs:
         with:
           context: .
           file: docker/p2poolv2/Dockerfile
+          build-args: |
+            HASHBRIDGE_GENESIS_TIME=${{ env.HASHBRIDGE_GENESIS_TIME }}
+            HASHBRIDGE_RULESET_VERSION=${{ env.HASHBRIDGE_RULESET_VERSION }}
+            HASHBRIDGE_MAX_PAYEES=${{ env.HASHBRIDGE_MAX_PAYEES }}
+            HASHBRIDGE_MAX_UNCLES=${{ env.HASHBRIDGE_MAX_UNCLES }}
           platforms: linux/amd64,linux/arm64
           push: ${{ needs.verify-tag.outputs.is_tag_push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -263,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          LC_ALL=C sha256sum hashbridge-node-*.tar.gz hashbridge-node-*.json > SHA256SUMS
+          LC_ALL=C sha256sum hashbridge-node-*.tar.gz hashbridge-node-*.network.txt hashbridge-node-*.json > SHA256SUMS
           cat SHA256SUMS
 
       - name: Install cosign

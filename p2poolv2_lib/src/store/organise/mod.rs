@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{ColumnFamily, Store, writer::StoreError};
+use super::{ColumnFamily, Store, block_tx_metadata::ChainMembership, writer::StoreError};
 use bitcoin::{BlockHash, Work, consensus::encode};
 use std::collections::VecDeque;
 
@@ -52,8 +52,9 @@ impl Store {
         let suffix_bytes = suffix.as_bytes();
 
         let lower_key = height_to_key_with_suffix(from, suffix);
-        // Upper bound is exclusive, so use to+1
-        let upper_key = height_to_key_with_suffix(to + 1, suffix);
+        // The exact final key plus a zero byte is its exclusive successor.
+        let mut upper_key = height_to_key_with_suffix(to, suffix);
+        upper_key.push(0);
 
         let mut read_opts = rocksdb::ReadOptions::default();
         read_opts.set_iterate_lower_bound(lower_key.clone());
@@ -65,11 +66,11 @@ impl Store {
             rocksdb::IteratorMode::From(&lower_key, rocksdb::Direction::Forward),
         );
 
-        let capacity = (to - from + 1) as usize;
+        let capacity = (to - from).min(4095) as usize + 1;
         let mut results = Vec::with_capacity(capacity);
-        for item in iter.flatten() {
-            let (key, value) = item;
-            if key.ends_with(suffix_bytes) {
+        for item in iter {
+            let (key, value) = item?;
+            if key.len() == 4 + suffix_bytes.len() && key.ends_with(suffix_bytes) {
                 let height_bytes: [u8; 4] = key[..4]
                     .try_into()
                     .map_err(|_| StoreError::Database("Invalid height key length".into()))?;
@@ -92,11 +93,35 @@ impl Store {
         blockhash: &BlockHash,
         is_on_chain: impl Fn(&BlockHash) -> bool,
     ) -> Result<Option<VecDeque<BlockHash>>, StoreError> {
+        self.walk_branch(blockhash, |hash| Ok(is_on_chain(hash)))
+    }
+
+    /// Verify candidate flags against the height index and propagate read
+    /// failures so fork choice never walks past an unknown fork point.
+    fn branch_to_membership(
+        &self,
+        blockhash: &BlockHash,
+        include_candidates: bool,
+    ) -> Result<Option<VecDeque<BlockHash>>, StoreError> {
+        self.walk_branch(blockhash, |hash| match self.get_block_metadata(hash) {
+            Ok(metadata) => Ok(metadata.chain == ChainMembership::Confirmed
+                || (include_candidates && self.is_indexed_candidate(hash, &metadata)?)),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        })
+    }
+
+    /// Collect a branch through the first matching ancestor, inclusive.
+    fn walk_branch(
+        &self,
+        blockhash: &BlockHash,
+        is_on_chain: impl Fn(&BlockHash) -> Result<bool, StoreError>,
+    ) -> Result<Option<VecDeque<BlockHash>>, StoreError> {
         let mut branch = VecDeque::with_capacity(BRANCH_INITIAL_CAPACITY);
 
         let mut current = *blockhash;
         loop {
-            if is_on_chain(&current) {
+            if is_on_chain(&current)? {
                 // Found ancestor on target chain, include it and return
                 branch.push_front(current);
                 return Ok(Some(branch));

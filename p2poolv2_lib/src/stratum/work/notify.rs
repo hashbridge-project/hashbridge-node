@@ -101,6 +101,8 @@ fn build_prepared_notify(
 
 /// NotifyCmd is used to send a new block template to the notifier.
 pub enum NotifyCmd {
+    /// Invalidate cached work, including work used on a tip change.
+    Expire,
     /// Send a new block template to all connected hubs.
     SendToAll {
         /// The block template to notify hubs about.
@@ -190,6 +192,10 @@ pub async fn start_notify(
                     error!("Failed to publish notify, shutting down: {error}");
                     return;
                 }
+            }
+            NotifyCmd::Expire => {
+                latest_template = None;
+                template_tx.send_replace(None);
             }
             NotifyCmd::NewNotify => {
                 if let Some(ref template) = latest_template {

@@ -264,7 +264,10 @@ mod tests {
         worker_handle.await.unwrap();
 
         let reason = unstored_rx.await.unwrap().unwrap_err();
-        assert!(reason.contains("Failed to add share to chain"), "{reason}");
+        assert!(
+            !reason.starts_with("pending:") && reason.contains("Failed to add share to chain"),
+            "{reason}"
+        );
         assert!(
             matches!(
                 validation_rx.try_recv(),

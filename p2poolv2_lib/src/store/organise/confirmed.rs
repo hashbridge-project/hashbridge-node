@@ -135,14 +135,12 @@ impl Store {
         &self,
         top_confirmed: &TopResult,
         candidates: &Chain,
-    ) -> bool {
+    ) -> Result<bool, StoreError> {
         let Some((_, last_hash)) = candidates.last() else {
-            return false;
+            return Ok(false);
         };
 
-        let Ok(last_metadata) = self.get_block_metadata(last_hash) else {
-            return false;
-        };
+        let last_metadata = self.get_block_metadata(last_hash)?;
 
         // Last candidate must have more work than top confirmed
         if last_metadata.chain_work <= top_confirmed.work {
@@ -150,27 +148,27 @@ impl Store {
                 "Candidate chain work {:?} <= confirmed work {:?}, no reorg",
                 last_metadata.chain_work, top_confirmed.work
             );
-            return false;
+            return Ok(false);
         }
 
         // Candidates must NOT be extending the confirmed chain
         let (first_height, first_hash) = &candidates[0];
-        let Ok(Some(first_header)) = self.get_share_header(first_hash) else {
-            return false;
-        };
+        let first_header = self
+            .get_share_header(first_hash)?
+            .ok_or_else(|| StoreError::NotFound(format!("Missing fork header {first_hash}")))?;
 
         if first_header.prev_share_blockhash == top_confirmed.hash
             && top_confirmed.height + 1 == *first_height
         {
             debug!("Candidates extend confirmed chain, no reorg needed");
-            return false;
+            return Ok(false);
         }
 
         debug!(
             "Confirmed reorg needed: candidate work {:?} > confirmed work {:?}",
             last_metadata.chain_work, top_confirmed.work
         );
-        true
+        Ok(true)
     }
 
     /// Reorg confirmed chain to include the fork branch from the candidate chain.
@@ -190,13 +188,11 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound("Empty candidates in reorg_confirmed".into()))?;
 
         // Walk from candidate tip backward to the confirmed chain
-        let fork_branch = self
-            .get_branch_to_chain(tip_hash, |h| self.is_confirmed(h))?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "Fork point for {tip_hash} to reorg confirmed chain not found."
-                ))
-            })?;
+        let fork_branch = self.branch_to_membership(tip_hash, false)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "Fork point for {tip_hash} to reorg confirmed chain not found."
+            ))
+        })?;
         let fork_point = fork_branch.front().ok_or_else(|| {
             StoreError::NotFound("Empty branch returned from get_branch_to_chain.".into())
         })?;
@@ -368,11 +364,7 @@ impl Store {
         blockhash: &BlockHash,
         top_confirmed: Option<&TopResult>,
     ) -> Result<Chain, StoreError> {
-        let Ok(metadata) = self.get_block_metadata(blockhash) else {
-            return Err(StoreError::NotFound(
-                "Block metadata not found for branch point".into(),
-            ));
-        };
+        let metadata = self.get_block_metadata(blockhash)?;
         let Some(height) = metadata.expected_height else {
             return Err(StoreError::NotFound(
                 "Block metadata doesn't have an expected height".into(),
@@ -512,7 +504,7 @@ mod tests {
     use crate::test_utils::TestShareBlockBuilder;
     use tempfile::tempdir;
 
-    // ── append_to_confirmed tests ─────────────────────────────────────────
+    // -- append_to_confirmed tests -----------------------------------------
 
     #[test]
     fn test_make_confirmed() {
@@ -696,7 +688,7 @@ mod tests {
         );
     }
 
-    // ── candidate_and_confirmed_are_independent ──────────────────────
+    // -- candidate_and_confirmed_are_independent ----------------------
 
     #[test]
     fn test_candidate_and_confirmed_are_independent() {
@@ -769,7 +761,7 @@ mod tests {
         );
     }
 
-    // ── is_confirmed tests ────────────────────────────────────────────
+    // -- is_confirmed tests --------------------------------------------
 
     #[test]
     fn test_is_confirmed_returns_true_when_confirmed() {
@@ -902,7 +894,7 @@ mod tests {
         assert!(!store.is_confirmed(&fake_blockhash));
     }
 
-    // ── get_confirmed / get_confirmed_chain tests ───────────────────
+    // -- get_confirmed / get_confirmed_chain tests -------------------
 
     #[test]
     fn test_get_confirmed_returns_blockhashes_in_range() {
@@ -1059,7 +1051,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── should_reorg_confirmed tests ─────────────────────────────────
+    // -- should_reorg_confirmed tests ---------------------------------
 
     #[test]
     fn test_should_reorg_confirmed_false_when_candidates_empty() {
@@ -1074,7 +1066,11 @@ mod tests {
         let top_confirmed = store.get_top_confirmed().unwrap();
         let candidates: Chain = Vec::new();
 
-        assert!(!store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            !store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1117,7 +1113,11 @@ mod tests {
         store.push_to_candidate_chain(&fork).unwrap();
 
         let candidates = vec![(1, fork.block_hash())];
-        assert!(!store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            !store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1160,7 +1160,11 @@ mod tests {
         store.push_to_candidate_chain(&fork).unwrap();
 
         let candidates = vec![(1, fork.block_hash())];
-        assert!(!store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            !store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1184,12 +1188,16 @@ mod tests {
         store.push_to_candidate_chain(&child).unwrap();
 
         let candidates = vec![(1, child.block_hash())];
-        assert!(!store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            !store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
     /// Candidate fork branches off genesis (not extending confirmed tip share1).
     ///
-    /// Confirmed: genesis(h:0) → share1(h:1)
+    /// Confirmed: genesis(h:0) -> share1(h:1)
     /// Candidates: fork(h:1, parent=genesis, more work)
     #[test]
     fn test_should_reorg_confirmed_true_when_more_work_and_not_extending() {
@@ -1242,13 +1250,17 @@ mod tests {
 
         // fork's parent is genesis, not share1 (top confirmed), so not extending
         let candidates = vec![(1, fork.block_hash())];
-        assert!(store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
     /// Multi-entry candidate chain with last entry having more work.
     ///
-    /// Confirmed: genesis(h:0) → share1(h:1) → share2(h:2)
-    /// Candidates: fork1(h:1, parent=genesis) → fork2(h:2, more work)
+    /// Confirmed: genesis(h:0) -> share1(h:1) -> share2(h:2)
+    /// Candidates: fork1(h:1, parent=genesis) -> fork2(h:2, more work)
     #[test]
     fn test_should_reorg_confirmed_true_for_deeper_fork() {
         let temp_dir = tempdir().unwrap();
@@ -1334,16 +1346,20 @@ mod tests {
 
         // fork1's parent is genesis, not share2 (top confirmed)
         let candidates = vec![(1, fork1.block_hash()), (2, fork2.block_hash())];
-        assert!(store.should_reorg_confirmed(&top_confirmed, &candidates));
+        assert!(
+            store
+                .should_reorg_confirmed(&top_confirmed, &candidates)
+                .unwrap()
+        );
     }
 
-    // ── reorg_confirmed tests ───────────────────────────────────────
+    // -- reorg_confirmed tests ---------------------------------------
 
     /// Simple reorg: fork replaces a single confirmed entry.
     ///
-    /// Before: genesis(h:0, confirmed) → A(h:1, confirmed)
-    /// Fork:   genesis → F(h:1, candidate, more work)
-    /// After:  genesis(h:0, confirmed) → F(h:1, confirmed)
+    /// Before: genesis(h:0, confirmed) -> A(h:1, confirmed)
+    /// Fork:   genesis -> F(h:1, candidate, more work)
+    /// After:  genesis(h:0, confirmed) -> F(h:1, confirmed)
     ///         A has Valid status, candidate chain still present
     #[test]
     fn test_reorg_confirmed_replaces_single_entry() {
@@ -1440,9 +1456,9 @@ mod tests {
 
     /// Deeper reorg: fork replaces multiple confirmed entries.
     ///
-    /// Before: genesis(h:0) → A(h:1) → B(h:2)  [all confirmed]
-    /// Fork:   genesis → F1(h:1) → F2(h:2, more work)  [candidates]
-    /// After:  genesis(h:0) → F1(h:1) → F2(h:2)  [all confirmed]
+    /// Before: genesis(h:0) -> A(h:1) -> B(h:2)  [all confirmed]
+    /// Fork:   genesis -> F1(h:1) -> F2(h:2, more work)  [candidates]
+    /// After:  genesis(h:0) -> F1(h:1) -> F2(h:2)  [all confirmed]
     ///         A, B have Valid status, candidate chain still present
     #[test]
     fn test_reorg_confirmed_replaces_multiple_entries() {
@@ -1589,9 +1605,9 @@ mod tests {
 
     /// Reorg to a shorter fork with more work.
     ///
-    /// Before: genesis(h:0) → A(h:1) → B(h:2) → C(h:3)  [confirmed]
-    /// Fork:   genesis → F(h:1, much more work)  [candidate]
-    /// After:  genesis(h:0) → F(h:1)  [confirmed]
+    /// Before: genesis(h:0) -> A(h:1) -> B(h:2) -> C(h:3)  [confirmed]
+    /// Fork:   genesis -> F(h:1, much more work)  [candidate]
+    /// After:  genesis(h:0) -> F(h:1)  [confirmed]
     ///         A, B, C have Valid status, candidate chain still present
     #[test]
     fn test_reorg_confirmed_to_shorter_chain() {
@@ -1696,7 +1712,7 @@ mod tests {
             .unwrap();
         store.commit_batch(batch).unwrap();
 
-        // New confirmed chain is shorter: genesis → F
+        // New confirmed chain is shorter: genesis -> F
         assert_eq!(result, Some(1));
         assert_eq!(store.get_top_confirmed_height().unwrap(), 1);
         assert_eq!(
@@ -1728,9 +1744,9 @@ mod tests {
 
     /// Partial reorg: fork branches from a middle confirmed share.
     ///
-    /// Before: genesis(h:0) → A(h:1) → B(h:2)  [confirmed]
-    /// Fork:   A → F(h:2, more work)  [candidate]
-    /// After:  genesis(h:0) → A(h:1) → F(h:2)  [confirmed]
+    /// Before: genesis(h:0) -> A(h:1) -> B(h:2)  [confirmed]
+    /// Fork:   A -> F(h:2, more work)  [candidate]
+    /// After:  genesis(h:0) -> A(h:1) -> F(h:2)  [confirmed]
     ///         B has Valid status, A stays Confirmed, candidate chain still present
     #[test]
     fn test_reorg_confirmed_partial_from_mid_chain() {

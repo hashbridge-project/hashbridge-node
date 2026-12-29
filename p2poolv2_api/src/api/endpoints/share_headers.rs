@@ -45,7 +45,7 @@ pub struct ShareHeadersResponse {
 
 /// Returns raw share headers for a confirmed height range, ordered ascending.
 ///
-/// This returns raw share headers and optional merkle branches.
+/// Return every confirmed header. Only attach branches for retained bodies.
 ///
 /// The /shares response in contrast, includes height and blockhash,
 /// to be used by block explorers.
@@ -84,41 +84,36 @@ pub(crate) async fn share_headers(
 
     let store = chain_store_handle.store_handle().store();
 
-    let headers: Vec<ShareHeaderEntry> = if include_merkle_branches {
-        let share_blocks = store
-            .query_share_blocks(from_height, to_height)
-            .map_err(|error| match &error {
-                StoreError::NotFound(_) => {
-                    ApiError::NotFound(format!("Share blocks not found: {error}"))
-                }
-                _ => ApiError::ServerError(format!("Failed to query share blocks: {error}")),
-            })?;
+    let raw_headers = store
+        .query_share_headers(from_height, to_height)
+        .map_err(|error| match &error {
+            StoreError::NotFound(_) => {
+                ApiError::NotFound(format!("Share headers not found: {error}"))
+            }
+            _ => ApiError::ServerError(format!("Failed to query share headers: {error}")),
+        })?;
 
-        share_blocks
-            .into_iter()
-            .map(|share_block| ShareHeaderEntry {
-                header: share_block.header,
-                template_merkle_branches: Some(share_block.template_merkle_branches),
-            })
-            .collect()
-    } else {
-        let raw_headers = store
-            .query_share_headers(from_height, to_height)
-            .map_err(|error| match &error {
-                StoreError::NotFound(_) => {
-                    ApiError::NotFound(format!("Share headers not found: {error}"))
-                }
-                _ => ApiError::ServerError(format!("Failed to query share headers: {error}")),
-            })?;
-
-        raw_headers
-            .into_iter()
-            .map(|header| ShareHeaderEntry {
-                header,
-                template_merkle_branches: None,
-            })
-            .collect()
-    };
+    let mut headers = Vec::with_capacity(raw_headers.len());
+    for header in raw_headers {
+        let template_merkle_branches = if include_merkle_branches {
+            let hash = header.block_hash();
+            store
+                .get_bitcoin_coinbase(&hash)
+                .and_then(|body| {
+                    body.map(|_| store.get_template_merkle_branches(&hash))
+                        .transpose()
+                })
+                .map_err(|error| {
+                    ApiError::ServerError(format!("Failed to query share body: {error}"))
+                })?
+        } else {
+            None
+        };
+        headers.push(ShareHeaderEntry {
+            header,
+            template_merkle_branches,
+        });
+    }
 
     Ok(Json(ShareHeadersResponse {
         from_height,
@@ -135,7 +130,9 @@ mod tests {
     use p2poolv2_lib::accounting::stats::metrics;
     use p2poolv2_lib::node::actor::NodeHandle;
     use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
-    use p2poolv2_lib::test_utils::{genesis_for_tests, setup_test_chain_store_handle};
+    use p2poolv2_lib::test_utils::{
+        build_confirmed_test_chain, genesis_for_tests, setup_test_chain_store_handle,
+    };
 
     async fn build_test_state(node_handle: NodeHandle) -> (Arc<AppState>, tempfile::TempDir) {
         let (chain_store_handle, temp_dir) = setup_test_chain_store_handle(true).await;
@@ -219,6 +216,34 @@ mod tests {
             genesis.header.prev_share_blockhash.to_string()
         );
         assert!(response["headers"][0]["template_merkle_branches"].is_null());
+    }
+
+    #[tokio::test]
+    async fn pruned_body_omits_only_its_own_branches() {
+        let (state, _temp_dir) = build_test_state(NodeHandle::new_for_test()).await;
+        let blocks = build_confirmed_test_chain(&state.chain_store_handle, 2).await;
+        state
+            .chain_store_handle
+            .store_handle()
+            .prune_block_bodies_chunk(1, 2)
+            .await
+            .unwrap();
+        let query = Query(ShareHeadersQuery {
+            to: Some(2),
+            num: Some(2),
+            template_merkle_branches: Some(true),
+        });
+        let response = share_headers(State(state), query).await.unwrap().0;
+        assert_eq!(response.headers.len(), 2);
+        assert_eq!(
+            response.headers[0].header.block_hash(),
+            blocks[1].block_hash()
+        );
+        assert!(response.headers[0].template_merkle_branches.is_none());
+        assert_eq!(
+            response.headers[1].template_merkle_branches.as_ref(),
+            Some(&blocks[2].template_merkle_branches)
+        );
     }
 
     #[tokio::test]

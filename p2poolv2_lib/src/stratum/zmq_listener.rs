@@ -49,27 +49,26 @@ impl ZmqListenerTrait for ZmqListener {
             message: format!("Failed to connect ZMQ socket: {e}"),
         })?;
 
+        socket.set_rcvtimeo(1000).map_err(|error| ZmqError {
+            message: format!("Failed to set ZMQ receive timeout: {error}"),
+        })?;
         let (tx, rx) = tokio::sync::mpsc::channel::<()>(ZMQ_CHANNEL_SIZE);
         std::thread::spawn(move || {
-            // Create a dedicated runtime for this thread
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("Failed to create Tokio runtime in ZMQ listener thread");
-
-            loop {
+            while !tx.is_closed() {
                 match socket.recv_multipart(0) {
                     Ok(parts) => {
                         if parts.len() != 3 || parts[1].len() != BLOCK_HASH_SIZE {
                             continue; // Skip empty messages
                         }
-                        if let Err(e) = rt.block_on(tx.send(())) {
+                        if let Err(e) = tx.blocking_send(()) {
                             error!("Failed to send ZMQ message: {}", e);
                             break; // Exit if the channel is closed
                         }
                     }
+                    Err(zmq::Error::EAGAIN | zmq::Error::EINTR) => {}
                     Err(e) => {
                         error!("Failed to receive ZMQ message: {}", e);
+                        return;
                     }
                 }
             }

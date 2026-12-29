@@ -556,8 +556,8 @@ impl OrganiseWorker {
         }
     }
 
-    /// At startup, re-drive validation of the stranded run above the confirmed
-    /// tip -- blocks whose bodies are stored but which were left `HeaderValid`
+    /// At startup, re-drive stranded candidates, including shorter forks
+    /// below the confirmed tip. These stored blocks were left `HeaderValid`
     /// when their validation events were lost on restart.
     ///
     /// The inline re-drive (`redrive_stranded_parent`) only fires when a
@@ -587,7 +587,10 @@ impl OrganiseWorker {
         };
         let stranded = self
             .chain_store_handle
-            .get_candidate_blocks_needing_validation(confirmed + 1, REVALIDATION_WINDOW)
+            .get_candidate_blocks_needing_validation(
+                confirmed.saturating_add(1),
+                REVALIDATION_WINDOW,
+            )
             .map_err(|error| OrganiseError {
                 message: format!("Failed to scan for stranded blocks at startup: {error}"),
             })?;
@@ -595,7 +598,7 @@ impl OrganiseWorker {
             return Ok(());
         }
         info!(
-            "Re-driving validation of {} stranded block(s) above confirmed height {confirmed} at startup",
+            "Re-driving validation of {} stranded block(s) at startup (confirmed height {confirmed})",
             stranded.len()
         );
         for blockhash in stranded {

@@ -18,7 +18,9 @@ use p2poolv2_lib::node::p2p_message_handlers::handle_request;
 use p2poolv2_lib::node::p2p_message_handlers::receivers::block_receiver::{
     BlockReceiver, create_block_receiver_channel,
 };
-use p2poolv2_lib::node::p2p_message_handlers::receivers::share_headers::PeerSyncFrontiers;
+use p2poolv2_lib::node::p2p_message_handlers::receivers::share_headers::{
+    HeaderSyncRetryTracker, PeerSyncFrontiers, handle_share_headers,
+};
 use p2poolv2_lib::node::request_response_handler::block_fetcher::{
     BlockFetcher, create_block_fetcher_channel,
 };
@@ -44,8 +46,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-/// A broadcast child must recover a refused parent through header sync and
-/// GetData. Answer only the parent request so the child must come from pending.
+/// Header sync defers the refused parent until the clock catches up. Answer
+/// only the parent GetData request so the child must come from pending.
 #[tokio::test]
 async fn slow_clock_recovers_via_parent_getdata_and_confirms_buffered_child() {
     // is_current checks the confirmed tip against wall time. Keep genesis
@@ -132,13 +134,14 @@ async fn slow_clock_recovers_via_parent_getdata_and_confirms_buffered_child() {
     // of a libp2p substream and relay their actual messages to ResponseWorker.
     let peer = PeerId::random();
     let (outbound, mut messages) = mpsc::channel(4);
+    let request_clock = clock.clone();
     let request = |request, chain_store_handle| RequestContext {
         peer,
         request,
         chain_store_handle,
         response_channel: (),
         swarm_tx: outbound.clone(),
-        time_provider: clock.clone(),
+        time_provider: request_clock.clone(),
         block_fetcher_handle: fetcher_tx.clone(),
         validation_tx: validation_tx.clone(),
         block_receiver_handle: receiver_tx.clone(),
@@ -182,12 +185,40 @@ async fn slow_clock_recovers_via_parent_getdata_and_confirms_buffered_child() {
     handle_request(request(headers, remote.clone()))
         .await
         .unwrap();
-    let Ok(SwarmSend::Response((), response @ Message::ShareHeaders(_))) = messages.try_recv()
-    else {
+    let Ok(SwarmSend::Response((), Message::ShareHeaders(batch))) = messages.try_recv() else {
         panic!("peer did not serve the requested headers");
     };
+    // Await the handler directly so the clock cannot advance before the
+    // first page has been processed. Both headers are still premature.
+    assert_eq!(batch.len(), 2);
+    handle_share_headers(
+        peer,
+        batch.clone(),
+        local.clone(),
+        outbound.clone(),
+        fetcher_tx.clone(),
+        validator.as_ref(),
+        &mut HeaderSyncRetryTracker::new(),
+    )
+    .await
+    .unwrap();
+    assert!(messages.is_empty());
+    assert!(matches!(
+        local.get_block_metadata(&parent_hash),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        local.get_block_metadata(&child_hash),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // The next sync can accept the same page once local time catches up.
+    clock.set_since_epoch(now);
     response_tx
-        .send(ResponseWorkerEvent { peer, response })
+        .send(ResponseWorkerEvent {
+            peer,
+            response: Message::ShareHeaders(batch),
+        })
         .await
         .unwrap();
 
@@ -210,7 +241,6 @@ async fn slow_clock_recovers_via_parent_getdata_and_confirms_buffered_child() {
     let Ok(SwarmSend::Response((), response @ Message::ShareBlock(_))) = messages.try_recv() else {
         panic!("peer did not serve the requested parent");
     };
-    clock.set_since_epoch(now);
     response_tx
         .send(ResponseWorkerEvent { peer, response })
         .await

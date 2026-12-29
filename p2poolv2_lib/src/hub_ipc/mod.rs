@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The HashBridge hub's link to this node (ADR-006 steps 3 and 4, spec §9
+//! The HashBridge hub's link to this node (ADR-006 steps 3 and 4, spec section 9
 //! version 3).
 //!
 //! A hub is a pool front end: it runs its own miners and sends this node only
@@ -64,6 +64,10 @@ pub enum Msg {
         version_mask: u32,
         network: String,
         genesis: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ruleset_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_payees: Option<usize>,
     },
     /// Commit this ledger root, and pay this list from each share's body, in
     /// every job from now on.
@@ -101,6 +105,7 @@ pub enum Msg {
     /// bitcoin header hash; `share` says the share chain accepted the share
     /// (stored it and passed it through chain-context validation), `block`
     /// that it met the bitcoin target. Results can arrive out of order.
+    /// A "pending: " reason means the chain verdict remains unknown.
     SubmitResult {
         job_id: String,
         hash: String,
@@ -108,7 +113,8 @@ pub enum Msg {
         block: bool,
         reason: Option<String>,
     },
-    /// Sent before the node closes the connection.
+    /// A "root_refused: " message rejects only the named update. Other
+    /// errors precede connection close.
     Error { message: String },
 }
 
@@ -156,6 +162,14 @@ pub fn decode_body(body: &[u8]) -> Result<Envelope, IpcError> {
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<Envelope>, IpcError> {
+    read_limited(reader, MAX_FRAME).await
+}
+
+/// Reject oversized inbound frames before allocating the body.
+async fn read_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<Envelope>, IpcError> {
     let mut length = [0u8; 4];
     match reader.read_exact(&mut length).await {
         Ok(_) => {}
@@ -163,7 +177,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         Err(error) => return Err(error.into()),
     }
     let length = u32::from_be_bytes(length) as usize;
-    if length > MAX_FRAME {
+    if length > limit {
         return Err(IpcError::TooLarge(length));
     }
     let mut body = vec![0u8; length];
@@ -203,6 +217,8 @@ mod tests {
                 extranonce2_size: 8,
                 version_mask: 0x1fffe000,
                 network: "signet".into(),
+                ruleset_version: None,
+                max_payees: None,
                 genesis: "f4b9c349ee321f9c06dfaa641d31ea1e4210c98fc1cc071b1c386eff4c31709c".into(),
             },
             Msg::SetRoot {

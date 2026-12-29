@@ -23,7 +23,10 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::{
     MAX_POOL_TARGET, MIN_CUMULATIVE_CHAIN_WORK_MULTIPLIER, ShareHeader,
 };
-use crate::shares::validation::{MAX_UNCLES, MTP_WINDOW, ShareValidator};
+use crate::shares::validation::{
+    MAX_UNCLES, MTP_WINDOW, ShareValidator, is_future_header, median_time_past_with,
+    validate_header_median,
+};
 use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
 use crate::store::dag_store::MAX_BLOCKS_PER_HEIGHT;
 use crate::store::dag_store::MAX_UNCLES_DEPTH;
@@ -591,6 +594,7 @@ impl From<crate::shares::validation::ValidationError> for HeaderSyncError {
 /// follow-up requests to be directed back to the same peer.
 ///
 /// Phase 1 -- Validate:
+///   - Defer the suffix starting at the first future header until a later sync
 ///   - Each header meets minimum pool difficulty (uncle count + target floor)
 ///   - Headers form a single chain with uncles correctly interleaved
 ///   - Each header's bits matches the ASERT-computed target from its parent
@@ -655,6 +659,27 @@ pub async fn handle_share_headers_with_limit<C: Send + Sync>(
     .await
 }
 
+/// Keep only headers eligible under the validator's current clock. A
+/// deferred suffix cannot supply anchors, advance a replay checkpoint or
+/// trigger immediate pagination. Reuse the original batch in the common case.
+fn eligible_header_prefix(batch: ShareHeaderBatch, now: u64) -> ShareHeaderBatch {
+    let Some(position) = batch
+        .headers()
+        .iter()
+        .position(|header| is_future_header(header, now))
+    else {
+        return batch;
+    };
+    debug!("Deferring future header at position {position}");
+    ShareHeaderBatch::from_headers_with_branches(
+        batch.headers()[..position]
+            .iter()
+            .enumerate()
+            .map(|(index, header)| (header.clone(), batch.branch(index).to_vec()))
+            .collect(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_share_headers_inner<C: Send + Sync>(
     peer_id: libp2p::PeerId,
@@ -666,7 +691,8 @@ async fn handle_share_headers_inner<C: Send + Sync>(
     retry_tracker: &mut HeaderSyncRetryTracker,
     max_headers_in_response: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let page_size = header_batch.headers().len();
+    let header_batch = eligible_header_prefix(header_batch, share_validator.current_time_seconds());
+    let page_size = header_batch.len();
     // The locator protocol repeats up to three heights. Only a connected
     // response may advance or replace the retained state for this peer.
     let previous = retry_tracker.deep.get(&peer_id);
@@ -838,19 +864,13 @@ async fn handle_share_headers_inner<C: Send + Sync>(
         }
     }
 
-    // Phase 2: Store each header's coinbase merkle branch, so headers held
-    // without their bodies can be served on with the branch their proof needs,
-    // then organise the validated headers into the candidate chain.
+    // Phase 2: commit each validated header, proof and candidate change
+    // together. A rejected header cannot leave an orphaned proof.
     let last_header_hash = share_headers.last().unwrap().block_hash();
-    let last_header_already_known = chain_store_handle
-        .get_block_metadata(&last_header_hash)
-        .is_ok();
+    let last_header_already_known = metadata_exists(&chain_store_handle, &last_header_hash)?;
 
-    chain_store_handle
-        .add_header_template_merkle_branches(header_batch.blockhashes_with_branches())
-        .await?;
     let mut candidate_tip_advanced = false;
-    for header in share_headers {
+    for (position, header) in share_headers.iter().enumerate() {
         if let Err(error) = share_validator.validate_uncles(header, &chain_store_handle) {
             error!(
                 "Rejecting header {} from peer {peer_id}: {error}",
@@ -859,7 +879,7 @@ async fn handle_share_headers_inner<C: Send + Sync>(
             return Err(error.into());
         }
         if chain_store_handle
-            .organise_header(header.clone())
+            .organise_synced_header(header.clone(), header_batch.branch(position).to_vec())
             .await?
             .is_some()
         {
@@ -939,12 +959,22 @@ fn validate_header_chain(
     Ok(())
 }
 
+/// Only an absent row means an unknown header.
+fn metadata_exists(store: &ChainStoreHandle, hash: &BlockHash) -> Result<bool, StoreError> {
+    match store.get_block_metadata(hash) {
+        Ok(_) => Ok(true),
+        Err(StoreError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Get the blockhash's timestamp and height, checking the batch-local
 /// cache first and falling back to the store. Store results are cached
 /// for subsequent lookups within the same batch.
 fn get_share_time_and_height(
     blockhash: &BlockHash,
     cache: &mut HashMap<BlockHash, (u32, u32)>,
+    ancestry: &mut HashMap<BlockHash, (u32, BlockHash)>,
     chain_store_handle: &ChainStoreHandle,
 ) -> Result<(u32, u32), Box<dyn Error + Send + Sync>> {
     if let Some(&cached) = cache.get(blockhash) {
@@ -955,6 +985,7 @@ fn get_share_time_and_height(
     let height = metadata
         .expected_height
         .ok_or_else(|| StoreError::Database(format!("No height found for {blockhash}")))?;
+    ancestry.insert(*blockhash, (header.time, header.prev_share_blockhash));
     let result = (header.time, height);
     cache.insert(*blockhash, result);
     Ok(result)
@@ -969,6 +1000,8 @@ fn get_share_time_and_height(
 /// missing. Every header must pass minimum difficulty, its coinbase proof
 /// against the batch's branch for it, and ASERT target validation.
 ///
+/// The receiver already deferred future headers. Check the parent median
+/// across both the store and earlier headers in this batch.
 /// Returns the cumulative work across all headers.
 fn validate_dag_connectivity_and_difficulty(
     header_batch: &ShareHeaderBatch,
@@ -987,11 +1020,16 @@ fn validate_dag_connectivity_and_difficulty(
     let mut cumulative_work = Work::from_hex("0x00").unwrap();
     let mut time_height_cache: HashMap<BlockHash, (u32, u32)> =
         HashMap::with_capacity(share_headers.len() + 1);
+    let mut ancestry = HashMap::with_capacity(share_headers.len() + MTP_WINDOW);
     let mut blocks_per_height: HashMap<u32, usize> = HashMap::with_capacity(64);
 
     if let Some(recent) = recent {
         for (hash, entry) in recent {
             known_hashes.insert(*hash);
+            ancestry.insert(
+                *hash,
+                (entry.header.time, entry.header.prev_share_blockhash),
+            );
             time_height_cache.insert(*hash, (entry.header.time, entry.height));
             check_dense_height(&mut blocks_per_height, entry.height)?;
         }
@@ -1003,7 +1041,7 @@ fn validate_dag_connectivity_and_difficulty(
 
         let parent_hash = header.prev_share_blockhash;
         if !known_hashes.contains(&parent_hash)
-            && chain_store_handle.get_block_metadata(&parent_hash).is_err()
+            && !metadata_exists(chain_store_handle, &parent_hash)?
         {
             return Err(HeaderSyncError::MissingParentInBatch {
                 header: header.block_hash(),
@@ -1012,8 +1050,12 @@ fn validate_dag_connectivity_and_difficulty(
             });
         }
 
-        let (parent_time, parent_height) =
-            get_share_time_and_height(&parent_hash, &mut time_height_cache, chain_store_handle)?;
+        let (parent_time, parent_height) = get_share_time_and_height(
+            &parent_hash,
+            &mut time_height_cache,
+            &mut ancestry,
+            chain_store_handle,
+        )?;
 
         let expected_bits = pool_difficulty.calculate_target_clamped(parent_time, parent_height);
         if header.bits != expected_bits {
@@ -1024,7 +1066,9 @@ fn validate_dag_connectivity_and_difficulty(
             });
         }
 
-        let header_height = parent_height + 1;
+        let header_height = parent_height
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Database("Parent height overflow".into()))?;
         check_dense_height(&mut blocks_per_height, header_height)?;
         check_uncles_known(
             header,
@@ -1033,7 +1077,18 @@ fn validate_dag_connectivity_and_difficulty(
             lowest_anchor_height,
         )?;
 
+        let median = median_time_past_with(parent_hash, |hash| {
+            if let Some(link) = ancestry.get(hash) {
+                return Ok(*link);
+            }
+            let ancestor = chain_store_handle.get_share_header(hash)?;
+            let link = (ancestor.time, ancestor.prev_share_blockhash);
+            ancestry.insert(*hash, link);
+            Ok(link)
+        })?;
+        validate_header_median(header, median)?;
         let header_hash = header.block_hash();
+        ancestry.insert(header_hash, (header.time, parent_hash));
         time_height_cache.insert(header_hash, (header.time, header_height));
         known_hashes.insert(header_hash);
         cumulative_work = cumulative_work + header.get_work();
@@ -1071,9 +1126,7 @@ fn check_uncles_known(
     lowest_anchor_height: u32,
 ) -> Result<(), HeaderSyncError> {
     for uncle_hash in &header.uncles {
-        if !known_hashes.contains(uncle_hash)
-            && chain_store_handle.get_block_metadata(uncle_hash).is_err()
-        {
+        if !known_hashes.contains(uncle_hash) && !metadata_exists(chain_store_handle, uncle_hash)? {
             return Err(HeaderSyncError::MissingUncle {
                 uncle_hash: *uncle_hash,
                 lowest_anchor_height,
@@ -1584,7 +1637,10 @@ mod tests {
     /// passes both minimum difficulty and ASERT validation (since ASERT
     /// computes MAX_POOL_TARGET from the genesis anchor).
     fn build_valid_test_header() -> ShareHeader {
-        let mut header = TestShareBlockBuilder::new().build().header;
+        let mut header = TestShareBlockBuilder::new()
+            .prev_share_blockhash(BlockHash::from_byte_array([1; 32]).to_string())
+            .build()
+            .header;
         header.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         header
     }
@@ -1592,7 +1648,10 @@ mod tests {
     /// Set up chain_store_handle mocks for validate_header_chain:
     /// genesis header, parent header lookup, and parent metadata.
     fn setup_chain_validation_mocks(chain_store_handle: &mut ChainStoreHandle) {
-        let template_header = build_valid_test_header();
+        let template_header = TestShareBlockBuilder::new()
+            .time(1_699_999_999)
+            .build()
+            .header;
         let genesis_header = template_header.clone();
         chain_store_handle
             .expect_get_genesis_header()
@@ -1633,6 +1692,9 @@ mod tests {
 
     fn setup_minimum_difficulty_mock(mock_validator: &mut MockDefaultShareValidator) {
         mock_validator
+            .expect_current_time_seconds()
+            .return_const(1_800_000_000_u64);
+        mock_validator
             .expect_validate_header_minimum_difficulty()
             .returning(|_| Ok(()));
         mock_validator
@@ -1655,11 +1717,8 @@ mod tests {
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
         chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(None));
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(None));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -1714,6 +1773,9 @@ mod tests {
 
         let mut mock_validator = MockDefaultShareValidator::default();
         mock_validator
+            .expect_current_time_seconds()
+            .return_const(1_800_000_000_u64);
+        mock_validator
             .expect_validate_header_minimum_difficulty()
             .returning(|_| Ok(()));
         mock_validator
@@ -1744,27 +1806,26 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("coinbase proof"));
     }
 
-    /// Each validated header's branch is stored before the headers are
-    /// organised, so the node can serve headers it holds without bodies.
+    /// Each header and its proof are sent in one writer command.
     #[tokio::test]
     async fn test_handle_share_headers_stores_branches_of_validated_headers() {
         let peer_id = libp2p::PeerId::random();
         let header = build_valid_test_header();
         let branch = vec![bitcoin::TxMerkleNode::from_byte_array([0x42; 32])];
-        let expected_entries = vec![(header.block_hash(), branch.clone())];
+        let expected_hash = header.block_hash();
+        let expected_branch = branch.clone();
 
         let mut chain_store_handle = ChainStoreHandle::default();
         chain_store_handle
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
         chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .withf(move |entries| *entries == expected_entries)
-            .times(1)
-            .returning(|_| Ok(()));
-        chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(None));
+            .expect_organise_synced_header()
+            .withf(move |header, branch| {
+                header.block_hash() == expected_hash && *branch == expected_branch
+            })
+            .once()
+            .returning(|_, _| Ok(None));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -1811,10 +1872,7 @@ mod tests {
         chain_store_handle
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
-        chain_store_handle.expect_organise_header().times(0);
+        chain_store_handle.expect_organise_synced_header().times(0);
         setup_chain_validation_mocks(&mut chain_store_handle);
 
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
@@ -1867,7 +1925,10 @@ mod tests {
         let (block_fetcher_handle, _block_fetcher_rx) =
             block_fetcher::create_block_fetcher_channel();
 
-        let mock_validator = MockDefaultShareValidator::default();
+        let mut mock_validator = MockDefaultShareValidator::default();
+        mock_validator
+            .expect_current_time_seconds()
+            .return_const(1_800_000_000_u64);
         let share_headers: Vec<ShareHeader> = Vec::new();
 
         let mut retry_tracker = HeaderSyncRetryTracker::new();
@@ -1897,6 +1958,7 @@ mod tests {
             let mut header = TestShareBlockBuilder::new()
                 .prev_share_blockhash(parent_hash.to_string())
                 .nonce(nonce)
+                .time(1_700_000_000 + nonce)
                 .build()
                 .header;
             header.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
@@ -1912,11 +1974,8 @@ mod tests {
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
         chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(Some(MAX_HEADERS_IN_RESPONSE as u32)));
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(Some(MAX_HEADERS_IN_RESPONSE as u32)));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -1975,11 +2034,8 @@ mod tests {
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
         chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(None));
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(None));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -2077,6 +2133,143 @@ mod tests {
     }
 
     #[test]
+    fn header_sync_rejects_median_tie_with_batch_parent() {
+        let first = build_valid_test_header();
+        let mut second = first.clone();
+        second.prev_share_blockhash = first.block_hash();
+        let mut store = ChainStoreHandle::default();
+        store
+            .expect_get_share_header()
+            .once()
+            .returning(|_| Ok(TestShareBlockBuilder::new().time(100).build().header));
+        store.expect_get_block_metadata().once().returning(|_| {
+            Ok(BlockMetadata {
+                expected_height: Some(0),
+                chain_work: Work::from_be_bytes([0; 32]),
+                status: Status::BlockValid,
+                chain: ChainMembership::Confirmed,
+            })
+        });
+        let mut validator = MockDefaultShareValidator::default();
+        validator
+            .expect_validate_header_minimum_difficulty()
+            .returning(|_| Ok(()));
+        validator
+            .expect_validate_coinbase_proof()
+            .returning(|_, _| Ok(()));
+        let mut difficulty = PoolDifficulty::default();
+        difficulty
+            .expect_calculate_target_clamped()
+            .returning(|_, _| CompactTarget::from_consensus(MAX_POOL_TARGET));
+        let batch = share_header_batch_with_empty_branches(vec![first, second]);
+        let anchors = HashSet::from([batch.headers()[0].prev_share_blockhash]);
+        let error = validate_dag_connectivity_and_difficulty(
+            &batch,
+            &validator,
+            &difficulty,
+            &anchors,
+            &store,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("median time past"));
+    }
+
+    #[tokio::test]
+    async fn header_sync_organises_only_the_prefix_before_a_future_header() {
+        let mut first = build_valid_test_header();
+        first.time = 1_700_000_120;
+        let mut future = first.clone();
+        future.prev_share_blockhash = first.block_hash();
+        future.time += 1;
+        let first_hash = first.block_hash();
+        let parent = first.prev_share_blockhash;
+        let branch = bitcoin::TxMerkleNode::from_byte_array([42; 32]);
+        let batch = ShareHeaderBatch::from_headers_with_branches(vec![
+            (first, vec![branch]),
+            (future, Vec::new()),
+        ]);
+        let anchor = BlockMetadata {
+            expected_height: Some(0),
+            chain_work: Work::from_be_bytes([0; 32]),
+            status: Status::BlockValid,
+            chain: ChainMembership::Confirmed,
+        };
+        let mut store = ChainStoreHandle::default();
+        let anchor_metadata = anchor.clone();
+        store
+            .expect_get_block_metadata_batch()
+            .once()
+            .withf(move |hashes| hashes == [parent])
+            .return_once(move |_| Ok(vec![(parent, anchor_metadata)]));
+        store
+            .expect_get_block_metadata()
+            .withf(move |hash| *hash == parent)
+            .return_once(move |_| Ok(anchor));
+        store
+            .expect_get_block_metadata()
+            .withf(move |hash| *hash == first_hash)
+            .returning(|_| Err(StoreError::NotFound("new header".into())));
+        store.expect_get_share_header().once().returning(|_| {
+            Ok(TestShareBlockBuilder::new()
+                .time(1_699_999_999)
+                .build()
+                .header)
+        });
+        store.expect_deep_fork().once().returning(|_, _| Ok(false));
+        store
+            .expect_organise_synced_header()
+            .once()
+            .withf(move |header, proof| header.block_hash() == first_hash && *proof == [branch])
+            .returning(|_, _| Ok(Some(1)));
+        store
+            .expect_find_fork_point_height()
+            .returning(|_| Ok(Some(0)));
+        store
+            .expect_get_candidate_blocks_missing_data()
+            .once()
+            .returning(|_| Ok(Vec::new()));
+        let mut validator = MockDefaultShareValidator::default();
+        validator
+            .expect_current_time_seconds()
+            .once()
+            .return_const(1_700_000_000_u64);
+        validator
+            .expect_validate_header_minimum_difficulty()
+            .once()
+            .returning(|_| Ok(()));
+        validator
+            .expect_validate_coinbase_proof()
+            .once()
+            .returning(|_, _| Ok(()));
+        validator
+            .expect_validate_uncles()
+            .once()
+            .returning(|_, _| Ok(()));
+        let mut difficulty = PoolDifficulty::default();
+        difficulty
+            .expect_calculate_target_clamped()
+            .returning(|_, _| CompactTarget::from_consensus(MAX_POOL_TARGET));
+        validator.expect_pool_difficulty().return_const(difficulty);
+        let (swarm_tx, mut swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
+        let (fetcher, _receiver) = block_fetcher::create_block_fetcher_channel();
+        handle_share_headers_with_limit(
+            libp2p::PeerId::random(),
+            batch,
+            store,
+            swarm_tx,
+            fetcher,
+            &validator,
+            &mut HeaderSyncRetryTracker::new(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(swarm_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn test_validate_header_chain_accepts_single_header_linked_to_anchor() {
         let anchor = TestShareBlockBuilder::new().nonce(1).build();
         let mut child = TestShareBlockBuilder::new()
@@ -2110,6 +2303,7 @@ mod tests {
         share_a.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(3)
             .build()
             .header;
@@ -2148,6 +2342,7 @@ mod tests {
         // share_b follows share_a on the confirmed chain
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![uncle.block_hash()])
             .nonce(4)
             .build()
@@ -2191,6 +2386,7 @@ mod tests {
         uncle.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![uncle.block_hash()])
             .nonce(4)
             .build()
@@ -2199,7 +2395,10 @@ mod tests {
 
         // Only the anchor is in the store.
         let mut chain_store_handle = ChainStoreHandle::default();
-        let template_header = build_valid_test_header();
+        let template_header = TestShareBlockBuilder::new()
+            .time(1_699_999_999)
+            .build()
+            .header;
         let genesis_header = template_header.clone();
         chain_store_handle
             .expect_get_genesis_header()
@@ -2341,7 +2540,10 @@ mod tests {
                     })
                     .collect())
             });
-        let template_header = build_valid_test_header();
+        let template_header = TestShareBlockBuilder::new()
+            .time(1_699_999_999)
+            .build()
+            .header;
         chain_store_handle
             .expect_get_share_header()
             .returning(move |_| Ok(template_header.clone()));
@@ -2377,12 +2579,14 @@ mod tests {
         share_a.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(3)
             .build()
             .header;
         share_b.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_c = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_b.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(4)
             .build()
             .header;
@@ -2420,6 +2624,7 @@ mod tests {
         share_a.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(3)
             .build()
             .header;
@@ -2434,6 +2639,7 @@ mod tests {
         uncle.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_c = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_b.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![uncle.block_hash()])
             .nonce(5)
             .build()
@@ -2494,12 +2700,14 @@ mod tests {
 
         let mut share_f = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_e.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(6)
             .build()
             .header;
         share_f.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
         let mut share_g = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_e.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(7)
             .build()
             .header;
@@ -2507,6 +2715,7 @@ mod tests {
 
         let mut share_h = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_e.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![share_f.block_hash(), share_g.block_hash()])
             .nonce(8)
             .build()
@@ -2568,6 +2777,7 @@ mod tests {
         // B: confirmed at h:2
         let mut share_b = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_a.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(4)
             .build()
             .header;
@@ -2576,6 +2786,7 @@ mod tests {
         // U: uncle at h:2 (parent=fork_parent), declares A as its own uncle
         let mut uncle_u = TestShareBlockBuilder::new()
             .prev_share_blockhash(fork_parent.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![share_a.block_hash()])
             .nonce(5)
             .build()
@@ -2585,6 +2796,7 @@ mod tests {
         // C: confirmed at h:3, declares U as uncle
         let mut share_c = TestShareBlockBuilder::new()
             .prev_share_blockhash(share_b.block_hash().to_string())
+            .time(1_700_000_001)
             .uncles(vec![uncle_u.block_hash()])
             .nonce(6)
             .build()
@@ -2637,7 +2849,10 @@ mod tests {
         share_b.bits = CompactTarget::from_consensus(MAX_POOL_TARGET);
 
         let mut chain_store_handle = ChainStoreHandle::default();
-        let template_header = build_valid_test_header();
+        let template_header = TestShareBlockBuilder::new()
+            .time(1_699_999_999)
+            .build()
+            .header;
         chain_store_handle
             .expect_get_share_header()
             .returning(move |_| Ok(template_header.clone()));
@@ -3056,6 +3271,7 @@ mod tests {
         let first = build_valid_test_header();
         let mut second = TestShareBlockBuilder::new()
             .prev_share_blockhash(first.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(2)
             .build()
             .header;
@@ -3069,11 +3285,8 @@ mod tests {
             .expect_deep_fork()
             .returning(|_, _| Ok(false));
         chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
-        chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(Some(2)));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(Some(2)));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -3131,6 +3344,7 @@ mod tests {
         let header1 = build_valid_test_header();
         let mut header2 = TestShareBlockBuilder::new()
             .prev_share_blockhash(header1.block_hash().to_string())
+            .time(1_700_000_001)
             .nonce(2)
             .build()
             .header;
@@ -3151,9 +3365,8 @@ mod tests {
         let mut store1 = ChainStoreHandle::default();
         store1.expect_deep_fork().returning(|_, _| Ok(false));
         store1
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
-        store1.expect_organise_header().returning(|_| Ok(None));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(None));
         store1
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(500)));
@@ -3182,9 +3395,8 @@ mod tests {
         let mut store2 = ChainStoreHandle::default();
         store2.expect_deep_fork().returning(|_, _| Ok(false));
         store2
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
-        store2.expect_organise_header().returning(|_| Ok(None));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(None));
         store2
             .expect_get_candidate_tip_height()
             .returning(|| Ok(Some(500)));

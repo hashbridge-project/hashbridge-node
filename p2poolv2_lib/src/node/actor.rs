@@ -72,6 +72,30 @@ impl NodeHandle {
         notify_tx: NotifySender,
         pplns_window: Arc<RwLock<PplnsWindow>>,
     ) -> Result<(Self, oneshot::Receiver<()>), Box<dyn Error + Send + Sync>> {
+        let (handle, stopping, _task) = Self::new_tracked(
+            config,
+            chain_store_handle,
+            emissions_rx,
+            metrics,
+            notify_tx,
+            pplns_window,
+        )
+        .await?;
+        Ok((handle, stopping))
+    }
+
+    /// Retain the actor task so shutdown can wait for worker teardown.
+    pub async fn new_tracked(
+        config: Config,
+        chain_store_handle: ChainStoreHandle,
+        emissions_rx: EmissionReceiver,
+        metrics: MetricsHandle,
+        notify_tx: NotifySender,
+        pplns_window: Arc<RwLock<PplnsWindow>>,
+    ) -> Result<
+        (Self, oneshot::Receiver<()>, tokio::task::JoinHandle<()>),
+        Box<dyn Error + Send + Sync>,
+    > {
         let (command_tx, command_rx) = mpsc::channel::<Command>(32);
         let (node_actor, stopping_rx) = NodeActor::new(
             config,
@@ -82,13 +106,13 @@ impl NodeHandle {
             notify_tx,
             pplns_window,
         )
-        .unwrap();
+        .map_err(|error| error.to_string())?;
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             node_actor.run().await;
         });
 
-        Ok((Self { command_tx }, stopping_rx))
+        Ok((Self { command_tx }, stopping_rx, task))
     }
 
     /// Get a list of connected peers
@@ -743,7 +767,9 @@ impl NodeActor {
                 }
             }
             Command::Shutdown(reply) => {
-                self.node.shutdown().unwrap();
+                if let Err(error) = self.node.shutdown() {
+                    error!("Node shutdown failed: {error}");
+                }
                 return ControlFlow::Break(StopReason::Requested(reply));
             }
             Command::GetPeerInfos(tx) => {

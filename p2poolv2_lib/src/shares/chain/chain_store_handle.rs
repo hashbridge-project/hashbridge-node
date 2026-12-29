@@ -134,7 +134,8 @@ impl ChainStoreHandle {
 
     /// Initialise the chain from an existing store or set up genesis.
     ///
-    /// If genesis is already in store, initialises chain state from existing data.
+    /// On restart, promote every contiguous validated prefix before the
+    /// organise worker warms its window and seeds pending body validation.
     /// If the store is empty, adds genesis block to create a new chain.
     ///
     /// Returns `StoreError::GenesisMismatch` when the store holds a share
@@ -151,10 +152,13 @@ impl ChainStoreHandle {
             .get_share_header(&genesis_block_hash)?
             .is_some()
         {
-            return self
-                .store_handle
+            self.store_handle
                 .init_chain_state_from_store(genesis_block_hash)
-                .await;
+                .await?;
+            // A crash may have committed BlockValid before promotion. Each
+            // writer call advances at most one bounded prefix or reorg.
+            while self.organise_block().await?.is_some() {}
+            return Ok(());
         }
 
         //* Our genesis is absent, so the store is either empty or built on
@@ -456,8 +460,8 @@ impl ChainStoreHandle {
 
     /// Get confirmed share headers for a height range, returned newest-to-oldest.
     ///
-    /// Performs two store calls: one range scan on the confirmed height index,
-    /// then a batch fetch of share headers. This avoids per-height round trips.
+    /// Clamp requests beyond the tip, but reject gaps, missing headers and
+    /// disconnected parent links within the confirmed range.
     /// Returns (height, BlockHash, ShareHeader) triples so callers have the
     /// confirmed height without recomputing it.
     pub fn get_confirmed_headers_in_range(
@@ -465,34 +469,56 @@ impl ChainStoreHandle {
         from_height: u32,
         to_height: u32,
     ) -> Result<Vec<ConfirmedHeaderResult>, StoreError> {
-        let chain = self
-            .store_handle
-            .store()
-            .get_confirmed(from_height, to_height)?;
-        // Collect blockhashes in reverse (newest-to-oldest) for the query
+        let Some(tip) = self.get_tip_height()? else {
+            return Ok(Vec::new());
+        };
+        let end = to_height.min(tip);
+        if from_height > end {
+            return Ok(Vec::new());
+        }
+        let chain = self.store_handle.store().get_confirmed(from_height, end)?;
+        if chain.len() != (end - from_height) as usize + 1 {
+            return Err(StoreError::Database(format!(
+                "Incomplete confirmed index {from_height}..={end}"
+            )));
+        }
         let blockhashes: Vec<BlockHash> = chain.iter().rev().map(|(_, hash)| *hash).collect();
-        // get_share_headers preserves input order, so result is newest-to-oldest
         let headers = self.get_share_headers(&blockhashes)?;
-
-        // Build height lookup from chain (height -> blockhash)
-        let height_by_hash: HashMap<BlockHash, u32> = chain
-            .iter()
-            .map(|(height, hash)| (*hash, *height))
-            .collect();
-
-        // Join headers with their heights
-        let result = headers
-            .into_iter()
-            .map(|(blockhash, header)| {
-                let height = height_by_hash[&blockhash];
-                ConfirmedHeaderResult {
-                    height,
-                    blockhash,
-                    header,
-                }
-            })
-            .collect();
-
+        if headers.len() != chain.len() {
+            return Err(StoreError::Database(format!(
+                "Missing confirmed headers in {from_height}..={end}"
+            )));
+        }
+        let metadata = self.get_block_metadata_batch(&blockhashes)?;
+        if metadata.len() != chain.len() {
+            return Err(StoreError::Database(format!(
+                "Missing confirmed metadata in {from_height}..={end}"
+            )));
+        }
+        let mut result = Vec::with_capacity(headers.len());
+        let mut expected_parent = None;
+        for (((height, indexed), (blockhash, header)), (hash, metadata)) in
+            chain.into_iter().rev().zip(headers).zip(metadata)
+        {
+            if height != end - result.len() as u32
+                || indexed != blockhash
+                || hash != blockhash
+                || metadata.expected_height != Some(height)
+                || metadata.chain != ChainMembership::Confirmed
+                || header.block_hash() != blockhash
+                || expected_parent.is_some_and(|parent| parent != blockhash)
+            {
+                return Err(StoreError::Database(format!(
+                    "Disconnected confirmed range at {height}"
+                )));
+            }
+            expected_parent = Some(header.prev_share_blockhash);
+            result.push(ConfirmedHeaderResult {
+                height,
+                blockhash,
+                header,
+            });
+        }
         Ok(result)
     }
 
@@ -514,6 +540,9 @@ impl ChainStoreHandle {
                 .collect()
         };
 
+        if uncle_headers.len() != all_uncle_hashes.len() {
+            return Err(StoreError::Database("Incomplete uncle header set".into()));
+        }
         Ok(ShareDag {
             confirmed_headers,
             nephew_to_uncles,
@@ -701,8 +730,8 @@ impl ChainStoreHandle {
             .get_candidate_blocks_missing_data(fork_height)
     }
 
-    /// Returns candidate-chain blocks from `from_height` upward whose body is
-    /// stored but which are still only `HeaderValid` (stranded), at most
+    /// Scan from the confirmed tip's successor or an earlier divergent
+    /// candidate fork for stored blocks still awaiting validation, at most
     /// `limit`, height-ascending. See `Store::get_candidate_blocks_needing_validation`.
     pub fn get_candidate_blocks_needing_validation(
         &self,
@@ -714,7 +743,7 @@ impl ChainStoreHandle {
             .get_candidate_blocks_needing_validation(from_height, limit)
     }
 
-    /// Check if a blockhash has Candidate status in its metadata.
+    /// Check that candidate membership agrees with the height index.
     pub fn is_candidate(&self, blockhash: &BlockHash) -> bool {
         self.store_handle.store().is_candidate(blockhash)
     }
@@ -841,6 +870,17 @@ impl ChainStoreHandle {
         let result = self.store_handle.organise_header(header).await?;
         debug!("Organised header {blockhash} into candidate chain");
         Ok(result)
+    }
+
+    /// Commit the verified header proof together with candidate organisation.
+    pub(crate) async fn organise_synced_header(
+        &self,
+        header: ShareHeader,
+        branch: Vec<TxMerkleNode>,
+    ) -> Result<Option<u32>, StoreError> {
+        self.store_handle
+            .organise_header_with_branch(header, Some(branch))
+            .await
     }
 
     /// Promote candidates to confirmed.
@@ -1056,6 +1096,7 @@ mockall::mock! {
         pub fn is_confirmed(&self, share: &ShareBlock) -> bool;
         pub fn is_confirmed_or_confirmed_uncle(&self, blockhash: &BlockHash) -> bool;
         pub async fn init_or_setup_genesis(&self, genesis_block: ShareBlock) -> Result<(), StoreError>;
+        pub async fn organise_synced_header(&self, header: ShareHeader, branch: Vec<TxMerkleNode>) -> Result<Option<u32>, StoreError>;
         pub async fn organise_header(&self, header: ShareHeader) -> Result<Option<u32>, StoreError>;
         pub async fn organise_block(&self) -> Result<Option<u32>, StoreError>;
         pub async fn mark_invalid(&self, blockhash: BlockHash) -> Result<(), StoreError>;
@@ -1086,8 +1127,98 @@ mod tests {
         TestShareBlockBuilder, build_confirmed_test_chain, genesis_for_tests,
         setup_test_chain_store_handle,
     };
-    use bitcoin::BlockHash;
     use bitcoin::hashes::Hash;
+    use bitcoin::{BlockHash, TxMerkleNode};
+
+    #[tokio::test]
+    async fn synced_header_proof_commits_only_with_the_header() {
+        let (chain, _directory) = setup_test_chain_store_handle(true).await;
+        let genesis = genesis_for_tests();
+        chain.init_or_setup_genesis(genesis.clone()).await.unwrap();
+        let proof = vec![TxMerkleNode::from_byte_array([7; 32])];
+        let child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .build();
+        let hash = child.block_hash();
+        assert_eq!(
+            chain
+                .organise_synced_header(child.header, proof.clone())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(chain.get_template_merkle_branches(&hash).unwrap(), proof);
+
+        let orphan = TestShareBlockBuilder::new()
+            .prev_share_blockhash(BlockHash::from_byte_array([9; 32]).to_string())
+            .build();
+        let orphan_hash = orphan.block_hash();
+        assert!(
+            chain
+                .organise_synced_header(orphan.header, proof)
+                .await
+                .is_err()
+        );
+        assert!(
+            chain
+                .get_template_merkle_branches(&orphan_hash)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(chain.get_share_header(&orphan_hash).is_err());
+    }
+
+    #[tokio::test]
+    async fn restart_promotes_block_valid_candidate_without_an_arrival() {
+        let (chain, _directory) = setup_test_chain_store_handle(true).await;
+        let genesis = genesis_for_tests();
+        chain.init_or_setup_genesis(genesis.clone()).await.unwrap();
+        let child = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .build();
+        chain
+            .add_share_block_and_organise_header(child.clone())
+            .await
+            .unwrap();
+        chain.mark_block_valid(child.block_hash()).await.unwrap();
+        assert_eq!(chain.get_tip_height().unwrap(), Some(0));
+        chain.init_or_setup_genesis(genesis).await.unwrap();
+        assert_eq!(chain.get_chain_tip().unwrap(), child.block_hash());
+    }
+
+    #[tokio::test]
+    async fn confirmed_range_rejects_index_gap() {
+        let (chain, _directory) = setup_test_chain_store_handle(true).await;
+        chain
+            .init_or_setup_genesis(genesis_for_tests())
+            .await
+            .unwrap();
+        let store = chain.store_handle().store();
+        let mut batch = Store::get_write_batch();
+        store.set_top_confirmed_height(1, &mut batch);
+        store.commit_batch(batch).unwrap();
+        assert!(chain.get_confirmed_headers_in_range(0, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_range_rejects_missing_header() {
+        let (chain, _directory) = setup_test_chain_store_handle(true).await;
+        chain
+            .init_or_setup_genesis(genesis_for_tests())
+            .await
+            .unwrap();
+        let store = chain.store_handle().store();
+        let mut batch = Store::get_write_batch();
+        let mut metadata = store
+            .get_block_metadata(&genesis_for_tests().block_hash())
+            .unwrap();
+        metadata.expected_height = Some(1);
+        store
+            .append_to_confirmed(&BlockHash::all_zeros(), 1, &mut metadata, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert!(chain.get_confirmed_headers_in_range(0, 1).is_err());
+    }
 
     /// A store already holding another share chain must be rejected, not
     /// quietly given a second genesis. This is the stale-store case an

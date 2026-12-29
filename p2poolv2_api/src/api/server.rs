@@ -29,6 +29,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use tracing::{info, trace, warn};
 
@@ -143,6 +144,29 @@ pub async fn start_api_server(
     network: bitcoin::Network,
     pool_signature: Option<String>,
 ) -> Result<(oneshot::Sender<()>, u16), std::io::Error> {
+    let (shutdown, port, _task) = start_tracked_api_server(
+        config,
+        chain_store_handle,
+        metrics_handle,
+        tracker_handle,
+        node_handle,
+        network,
+        pool_signature,
+    )
+    .await?;
+    Ok((shutdown, port))
+}
+
+/// Start the API and return the serving task for supervised shutdown.
+pub async fn start_tracked_api_server(
+    config: ApiConfig,
+    chain_store_handle: ChainStoreHandle,
+    metrics_handle: MetricsHandle,
+    tracker_handle: Arc<JobTracker>,
+    node_handle: NodeHandle,
+    network: bitcoin::Network,
+    pool_signature: Option<String>,
+) -> Result<(oneshot::Sender<()>, u16, JoinHandle<Result<(), ApiError>>), std::io::Error> {
     let app_config = AppConfig {
         pool_signature_length: pool_signature.unwrap_or_default().len(),
         network,
@@ -160,18 +184,12 @@ pub async fn start_api_server(
     });
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let addr = SocketAddr::new(
-        std::net::IpAddr::V4(config.hostname.parse().unwrap()),
-        config.port,
-    );
+    let addr = (config.hostname.as_str(), config.port);
     let trusted_proxies = TrustedProxies::new(&config.trusted_proxies, config.trust_loopback_proxy)
         .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
     let app = build_router(app_state, trusted_proxies);
 
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
-        Err(e) => return Err(e),
-    };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
 
     let actual_port = listener.local_addr()?.port();
     info!(
@@ -179,7 +197,7 @@ pub async fn start_api_server(
         config.hostname, actual_port
     );
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -194,7 +212,7 @@ pub async fn start_api_server(
         info!("API server stopped");
         Ok::<(), ApiError>(())
     });
-    Ok((shutdown_tx, actual_port))
+    Ok((shutdown_tx, actual_port, task))
 }
 
 async fn health_check(State(state): State<Arc<AppState>>) -> (StatusCode, Json<serde_json::Value>) {

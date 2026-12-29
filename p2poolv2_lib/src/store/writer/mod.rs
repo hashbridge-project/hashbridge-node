@@ -132,6 +132,7 @@ pub enum WriteCommand {
     /// Returns the new candidate height.
     OrganiseHeader {
         header: ShareHeader,
+        branch: Option<Vec<TxMerkleNode>>,
         reply: oneshot::Sender<Result<Option<u32>, StoreError>>,
     },
 
@@ -273,12 +274,22 @@ impl StoreWriter {
                 self.store.set_genesis_blockhash(hash);
             }
 
-            WriteCommand::OrganiseHeader { header, reply } => {
+            WriteCommand::OrganiseHeader {
+                header,
+                branch,
+                reply,
+            } => {
                 let mut batch = Store::get_write_batch();
                 let result = self
                     .store
                     .organise_header(&header, &mut batch)
                     .and_then(|result| {
+                        if let Some(branch) = branch {
+                            self.store.add_header_template_merkle_branches(
+                                &[(header.block_hash(), branch)],
+                                &mut batch,
+                            )?;
+                        }
                         self.store.commit_batch(batch).map_err(StoreError::from)?;
                         Ok(result)
                     });

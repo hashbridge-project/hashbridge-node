@@ -4,6 +4,7 @@
 
 use super::{Chain, Height, Store, TopResult};
 use crate::node::request_response_handler::block_fetcher::FETCH_BATCH_SIZE;
+use crate::store::block_tx_metadata::ChainMembership;
 use crate::store::prune_blocks::prune_height_for_tip;
 use crate::store::writer::StoreError;
 use tracing::debug;
@@ -12,7 +13,7 @@ impl Store {
     /// Promote candidates to confirmed if conditions are met.
     ///
     /// Strictly follows the candidate chain order: finds the
-    /// contiguous prefix of candidates (from confirmed tip + 1) that
+    /// contiguous prefix of candidates (or a shorter fork tip) that
     /// have block and uncle data available, then extends or reorgs
     /// the confirmed chain accordingly.
     ///
@@ -22,9 +23,7 @@ impl Store {
         &self,
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<Option<Height>, StoreError> {
-        let top_confirmed = self.get_top_confirmed().map_err(|_| {
-            StoreError::Database("organise_block called without a genesis block".into())
-        })?;
+        let top_confirmed = self.get_top_confirmed()?;
 
         let candidate_tip_height = match self.get_top_candidate_height() {
             Ok(height) => height,
@@ -46,7 +45,7 @@ impl Store {
                 return self.extend_confirmed(&candidates, batch);
             }
 
-            if self.should_reorg_confirmed(&top_confirmed, &candidates) {
+            if self.should_reorg_confirmed(&top_confirmed, &candidates)? {
                 return self.reorg_confirmed(&top_confirmed, &candidates, prune_height, batch);
             }
         }
@@ -73,10 +72,26 @@ impl Store {
             top_confirmed, candidate_tip_height
         );
 
-        let scan_limit = top_confirmed.height + 1 + FETCH_BATCH_SIZE as u32;
+        // A shorter (or same-height) fork can outwork the confirmed chain.
+        // reorg_confirmed walks from this tip and gates the entire branch,
+        // including the part below the confirmed height.
+        if candidate_tip_height == 0 {
+            return Ok(Vec::new());
+        }
+        if candidate_tip_height <= top_confirmed.height {
+            let hash = self.get_candidate_at_height(candidate_tip_height)?;
+            if hash == top_confirmed.hash {
+                return Ok(Vec::new());
+            }
+            return self.contiguous_candidates_with_block_data(
+                &[(candidate_tip_height, hash)],
+                prune_height,
+            );
+        }
+        let scan_limit = (top_confirmed.height + 1).saturating_add(FETCH_BATCH_SIZE as u32);
         let scan_end = std::cmp::min(scan_limit, candidate_tip_height);
         let all_candidates = self.get_candidates(top_confirmed.height + 1, scan_end)?;
-        Ok(self.contiguous_candidates_with_block_data(&all_candidates, prune_height))
+        self.contiguous_candidates_with_block_data(&all_candidates, prune_height)
     }
 
     /// Return the contiguous prefix of candidates eligible for promotion.
@@ -92,36 +107,36 @@ impl Store {
     /// fails its tier's requirement.
     fn contiguous_candidates_with_block_data(
         &self,
-        candidates: &Chain,
+        candidates: &[(Height, bitcoin::BlockHash)],
         prune_height: u32,
-    ) -> Chain {
+    ) -> Result<Chain, StoreError> {
         let mut result = Vec::with_capacity(candidates.len());
         for (height, blockhash) in candidates {
             if *height >= prune_height {
-                if !self.is_candidate_and_block_valid(blockhash) {
+                if !self.is_candidate_and_block_valid(blockhash)? {
                     debug!(
                         "Candidate at height {} ({}) not Candidate+BlockValid, stopping promotion",
                         height, blockhash
                     );
-                    return result;
+                    return Ok(result);
                 }
                 if !self.share_block_exists(blockhash) {
                     debug!(
                         "Candidate at height {} ({}) missing block data, stopping promotion",
                         height, blockhash
                     );
-                    return result;
+                    return Ok(result);
                 }
-            } else if !self.is_candidate(blockhash) {
+            } else if self.get_block_metadata(blockhash)?.chain != ChainMembership::Candidate {
                 debug!(
                     "Candidate at height {} ({}) not on candidate chain, stopping promotion",
                     height, blockhash
                 );
-                return result;
+                return Ok(result);
             }
             result.push((*height, *blockhash));
         }
-        result
+        Ok(result)
     }
 }
 
@@ -131,7 +146,113 @@ mod tests {
     use crate::store::block_tx_metadata::Status;
     use crate::store::organise::TopResult;
     use crate::test_utils::TestShareBlockBuilder;
+    use bitcoin::CompactTarget;
     use tempfile::tempdir;
+
+    #[test]
+    fn invalid_shorter_fork_restores_confirmed_candidate_prefix() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let first = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(1)
+            .build();
+        let second = TestShareBlockBuilder::new()
+            .prev_share_blockhash(first.block_hash().to_string())
+            .nonce(2)
+            .build();
+        store.push_to_confirmed_chain(&first).unwrap();
+        store.push_to_confirmed_chain(&second).unwrap();
+        let third = TestShareBlockBuilder::new()
+            .prev_share_blockhash(second.block_hash().to_string())
+            .nonce(4)
+            .build();
+        assert_eq!(store.push_to_candidate_chain(&third).unwrap(), Some(3));
+        let heavier = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .bits(CompactTarget::from_consensus(0x1d00ffff))
+            .nonce(3)
+            .build();
+        assert_eq!(store.push_to_candidate_chain(&heavier).unwrap(), Some(1));
+        assert!(!store.is_candidate(&third.block_hash()));
+        let mut batch = Store::get_write_batch();
+        store.add_share_block(&heavier, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        // Startup normally seeds from confirmed height + 1.
+        assert_eq!(
+            store
+                .get_candidate_blocks_needing_validation(3, 512)
+                .unwrap(),
+            vec![heavier.block_hash()]
+        );
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&heavier.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert_eq!(store.get_top_candidate().unwrap().hash, third.block_hash());
+        assert!(store.is_candidate(&third.block_hash()));
+        assert_eq!(
+            store.get_candidate_at_height(2).unwrap(),
+            second.block_hash()
+        );
+        assert_eq!(
+            store.get_candidate_at_height(1).unwrap(),
+            first.block_hash()
+        );
+        assert!(store.is_confirmed(&first.block_hash()));
+        assert_eq!(
+            store
+                .get_block_metadata(&heavier.block_hash())
+                .unwrap()
+                .status,
+            Status::Invalid
+        );
+    }
+
+    #[test]
+    fn shorter_heavier_candidate_replaces_taller_confirmed_branch() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let first = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(1)
+            .build();
+        let second = TestShareBlockBuilder::new()
+            .prev_share_blockhash(first.block_hash().to_string())
+            .nonce(2)
+            .build();
+        store.push_to_confirmed_chain(&first).unwrap();
+        store.push_to_confirmed_chain(&second).unwrap();
+        let heavier = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .bits(CompactTarget::from_consensus(0x1d00ffff))
+            .nonce(3)
+            .build();
+        assert_eq!(store.push_to_candidate_chain(&heavier).unwrap(), Some(1));
+        assert!(store.get_top_candidate().unwrap().work > store.get_top_confirmed().unwrap().work);
+        assert_eq!(
+            store.organise_block(&mut Store::get_write_batch()).unwrap(),
+            None
+        );
+        assert_eq!(store.get_top_confirmed_height().unwrap(), 2);
+        assert_eq!(store.push_to_confirmed_chain(&heavier).unwrap(), Some(1));
+        assert_eq!(
+            store.get_top_confirmed().unwrap().hash,
+            heavier.block_hash()
+        );
+        assert!(store.get_confirmed_at_height(2).is_err());
+        assert!(!store.is_confirmed(&first.block_hash()));
+        assert!(!store.is_confirmed(&second.block_hash()));
+    }
 
     // -- organise_block integration tests --
 
@@ -1215,11 +1336,15 @@ mod tests {
         ];
 
         // prune_height = 4: all blocks (1,2,3) below boundary, no body needed
-        let result = store.contiguous_candidates_with_block_data(&candidates, 4);
+        let result = store
+            .contiguous_candidates_with_block_data(&candidates, 4)
+            .unwrap();
         assert_eq!(result.len(), 3, "All 3 should pass when below prune_height");
 
         // prune_height = 2: block at height 1 is below (OK), height 2 needs body
-        let result = store.contiguous_candidates_with_block_data(&candidates, 2);
+        let result = store
+            .contiguous_candidates_with_block_data(&candidates, 2)
+            .unwrap();
         assert_eq!(
             result.len(),
             1,
@@ -1227,7 +1352,9 @@ mod tests {
         );
 
         // prune_height = 0: all blocks need body, none have it
-        let result = store.contiguous_candidates_with_block_data(&candidates, 0);
+        let result = store
+            .contiguous_candidates_with_block_data(&candidates, 0)
+            .unwrap();
         assert_eq!(
             result.len(),
             0,
@@ -1277,7 +1404,9 @@ mod tests {
         // prune_height = 2: height 1 is below (OK without body),
         // height 2 is at boundary (needs body, missing) -> stops
         // share3 at height 3 has body but is never reached
-        let result = store.contiguous_candidates_with_block_data(&candidates, 2);
+        let result = store
+            .contiguous_candidates_with_block_data(&candidates, 2)
+            .unwrap();
         assert_eq!(
             result.len(),
             1,

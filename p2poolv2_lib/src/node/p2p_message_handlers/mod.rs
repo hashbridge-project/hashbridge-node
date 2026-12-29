@@ -738,6 +738,9 @@ mod tests {
 
         let mut mock_validator = MockDefaultShareValidator::default();
         mock_validator
+            .expect_current_time_seconds()
+            .return_const(1_800_000_000_u64);
+        mock_validator
             .expect_validate_header_minimum_difficulty()
             .returning(|_| Ok(()));
         mock_validator
@@ -757,12 +760,9 @@ mod tests {
             .return_const(pool_difficulty);
 
         chain_store_handle
-            .expect_organise_header()
-            .returning(|_| Ok(None));
+            .expect_organise_synced_header()
+            .returning(|_, _| Ok(None));
 
-        chain_store_handle
-            .expect_add_header_template_merkle_branches()
-            .returning(|_| Ok(()));
         chain_store_handle
             .expect_find_fork_point_height()
             .returning(|_| Ok(Some(0)));
@@ -773,9 +773,14 @@ mod tests {
 
         let (swarm_tx, _swarm_rx) = mpsc::channel::<SwarmSend<oneshot::Sender<Message>>>(32);
 
-        let mut header1 = TestShareBlockBuilder::new().build().header;
+        let mut header1 = TestShareBlockBuilder::new()
+            .prev_share_blockhash(BlockHash::from_byte_array([1; 32]).to_string())
+            .time(1_700_000_001)
+            .build()
+            .header;
         header1.bits = CompactTarget::from_consensus(crate::shares::share_block::MAX_POOL_TARGET);
         let mut header2 = TestShareBlockBuilder::new()
+            .time(1_700_000_002)
             .nonce(0xe9695792) // doesn't matter, as we don't compare block hash to target
             .build()
             .header;

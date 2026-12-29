@@ -100,13 +100,13 @@ pub struct ShareHeader {
     #[serde(default, with = "crate::shares::option_address_serde")]
     pub donation_address: Option<Address>,
     /// Donation in basis points
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_cut")]
     pub donation: Option<u16>,
     /// Fee address for the pool operator
     #[serde(default, with = "crate::shares::option_address_serde")]
     pub fee_address: Option<Address>,
     /// Fee in basis points
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_cut")]
     pub fee: Option<u16>,
     /// The snapshot root of the hub that mined this share (ADR-006 4.1), all
     /// zeros otherwise. Peers check only that the commitment covers it; what
@@ -121,6 +121,13 @@ pub struct ShareHeader {
     /// See `CoinbaseProof`.
     #[serde(default)]
     pub coinbase_proof: CoinbaseProof,
+}
+
+/// Match consensus decoding, where zero represents an absent cut.
+fn deserialize_cut<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    Ok(Option::<u16>::deserialize(deserializer)?.filter(|cut| *cut != 0))
 }
 
 /// Network class an encoded address is rebuilt for: the part of an
@@ -628,6 +635,19 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
+    fn zero_cuts_decode_identically_from_json_and_consensus() {
+        let mut header = TestShareBlockBuilder::new().build().header;
+        header.fee = Some(0);
+        header.donation = Some(0);
+        let json: ShareHeader =
+            serde_json::from_value(serde_json::to_value(&header).unwrap()).unwrap();
+        let wire: ShareHeader = deserialize(&serialize(&header)).unwrap();
+        assert_eq!(json, wire);
+        assert_eq!(json.fee, None);
+        assert_eq!(json.donation, None);
+    }
+
+    #[test]
     fn test_is_bitcoin_block() {
         // A default test share is not a mined bitcoin block: its bitcoin
         // header hash does not meet the network target.
@@ -676,7 +696,7 @@ mod tests {
         };
         assert_eq!(
             hash(bitcoin::Network::Testnet4),
-            "5eed11544b09db64134a92f5fc53c5f63198274bfad8537d581d9303921a1184"
+            "1207661674a8e28fd6d638e34e1d0cdc0195315e8b1bef8ec2b6907fcd7bb964"
         );
         assert_eq!(
             hash(bitcoin::Network::Bitcoin),

@@ -65,6 +65,8 @@ pub enum BitcoindRpcError {
     HttpError { status_code: u16, message: String },
     ParseError { message: String },
     RpcError { code: i32, message: String },
+    ParentMissing,
+    BlockRejected(String),
     Other(String),
 }
 
@@ -74,7 +76,8 @@ impl Error for BitcoindRpcError {
             BitcoindRpcError::HttpError { message, .. } => message,
             BitcoindRpcError::ParseError { message } => message,
             BitcoindRpcError::RpcError { message, .. } => message,
-            BitcoindRpcError::Other(msg) => msg,
+            BitcoindRpcError::ParentMissing => "prev-blk-not-found",
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => msg,
         }
     }
 }
@@ -93,7 +96,10 @@ impl fmt::Display for BitcoindRpcError {
             BitcoindRpcError::RpcError { code, message } => {
                 write!(f, "RPC error {code}: {message}")
             }
-            BitcoindRpcError::Other(msg) => write!(f, "{msg}"),
+            BitcoindRpcError::ParentMissing => f.write_str("prev-blk-not-found"),
+            BitcoindRpcError::BlockRejected(msg) | BitcoindRpcError::Other(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -102,6 +108,18 @@ impl fmt::Display for BitcoindRpcError {
 pub struct GetBlockchainInfo {
     #[serde(rename = "initialblockdownload")]
     pub initial_block_download: bool,
+}
+
+/// Bitcoin Core's decoded transaction object. Script fields vary by input
+/// and output type, so preserve each entry in Core's original JSON form.
+#[derive(Debug, Deserialize)]
+pub struct DecodedTransaction {
+    pub txid: bitcoin::Txid,
+    pub hash: bitcoin::Wtxid,
+    pub version: u32,
+    pub locktime: u32,
+    pub vin: Vec<serde_json::Value>,
+    pub vout: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +225,9 @@ impl BitcoindRpcClient {
     pub async fn get_difficulty(&self) -> Result<f64, BitcoindRpcError> {
         let params: Vec<serde_json::Value> = vec![];
         let result: serde_json::Value = self.request("getdifficulty", params).await?;
-        Ok(result.as_f64().unwrap())
+        result.as_f64().ok_or_else(|| BitcoindRpcError::ParseError {
+            message: "getdifficulty must return a number".into(),
+        })
     }
 
     pub async fn getblockchaininfo(&self) -> Result<GetBlockchainInfo, BitcoindRpcError> {
@@ -287,36 +307,17 @@ impl BitcoindRpcClient {
     pub async fn decoderawtransaction(
         &self,
         tx: &bitcoin::Transaction,
-    ) -> Result<bitcoin::Transaction, BitcoindRpcError> {
-        // Serialize the transaction to hex string
-        let tx_hex = serialize_hex(tx);
-
-        // Prepare params for the RPC call
-        let params = vec![serde_json::Value::String(tx_hex)];
-
-        // Make the RPC request
-        match self
-            .request::<serde_json::Value>("decoderawtransaction", params)
+    ) -> Result<DecodedTransaction, BitcoindRpcError> {
+        self.request("decoderawtransaction", vec![serialize_hex(tx).into()])
             .await
-        {
-            Ok(result) => {
-                // Parse the response into a bitcoin::Transaction
-                let tx: bitcoin::Transaction = match serde_json::from_value(result) {
-                    Ok(tx) => tx,
-                    Err(e) => {
-                        return Err(BitcoindRpcError::Other(format!(
-                            "Failed to decode raw transaction: {e}"
-                        )));
-                    }
-                };
-                Ok(tx)
-            }
-            Err(e) => Err(BitcoindRpcError::Other(format!(
-                "Failed to decode raw transaction: {e}",
-            ))),
-        }
     }
 
+    /// Return the active tip for deciding how long to retry a found block.
+    pub async fn best_block_hash(&self) -> Result<bitcoin::BlockHash, BitcoindRpcError> {
+        self.request("getbestblockhash", vec![]).await
+    }
+
+    /// A missing parent may be temporary while bitcoind catches up after restart.
     pub async fn submit_block(&self, block: &bitcoin::Block) -> Result<String, BitcoindRpcError> {
         // Serialize the block to hex string
         let block_hex = serialize_hex(block);
@@ -335,9 +336,17 @@ impl BitcoindRpcClient {
             )
         {
             Ok(result.as_str().unwrap_or("null").to_string())
+        } else if result.as_str() == Some("prev-blk-not-found") {
+            Err(BitcoindRpcError::ParentMissing)
+        } else if let Some(reason) = result.as_str()
+            && reason != "inconclusive"
+        {
+            Err(BitcoindRpcError::BlockRejected(format!(
+                "submitblock rejected by bitcoind: {reason}"
+            )))
         } else {
             Err(BitcoindRpcError::Other(format!(
-                "submitblock rejected by bitcoind: {result}"
+                "indeterminate submitblock result: {result}"
             )))
         }
     }
@@ -408,6 +417,22 @@ mod tests {
 
         assert!(result.is_object());
         assert!(result.get("chain").is_some());
+    }
+
+    #[tokio::test]
+    async fn malformed_difficulty_returns_parse_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "unexpected", "error": null
+            })))
+            .mount(&server)
+            .await;
+        let client = BitcoindRpcClient::new(&server.uri(), "test", "test").unwrap();
+        assert!(matches!(
+            client.get_difficulty().await,
+            Err(BitcoindRpcError::ParseError { .. })
+        ));
     }
 
     #[tokio::test]
@@ -572,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_decoderawtransaction() {
+    async fn decoderawtransaction_accepts_core_object() {
         let mock_server = MockServer::start().await;
         let tx_hex = "0100000001000000000000000000000000000000000000000000000000000000\
                   0000000000ffffffff1c02fa01010004bdaf326804554ce1370c0101010101\
@@ -595,7 +620,12 @@ mod tests {
                 "id": 0
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "result": serde_json::to_value(tx.clone()).unwrap(),
+                "result": {
+                    "txid": tx.compute_txid(), "hash": tx.compute_wtxid(),
+                    "version": u32::MAX, "locktime": 0, "size": 200,
+                    "vin": [{"coinbase": "02fa01", "sequence": 4294967295u32}],
+                    "vout": [{"value": 1.0, "n": 0, "scriptPubKey": {"hex": "0014"}}]
+                },
                 "error": null,
                 "id": 0
             })))
@@ -606,7 +636,9 @@ mod tests {
 
         let decoded_tx = client.decoderawtransaction(&tx).await.unwrap();
 
-        assert_eq!(decoded_tx, tx);
+        assert_eq!(decoded_tx.version, u32::MAX);
+        assert_eq!(decoded_tx.txid, tx.compute_txid());
+        assert_eq!(decoded_tx.vout[0]["scriptPubKey"]["hex"], "0014");
     }
 
     #[tokio::test]

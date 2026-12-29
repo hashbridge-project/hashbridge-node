@@ -16,7 +16,7 @@ use bitcoin::{
 };
 use tracing::debug;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use super::{Chain, Height, TopResult, height_to_key_with_suffix};
 use crate::shares::validation::is_within_payout_depth;
@@ -111,11 +111,31 @@ impl Store {
         batch.delete_cf(&block_height_cf, key);
     }
 
-    /// Get top candidate after looking up top candidate height
+    /// Get the indexed tip. NotFound denotes an uninitialised candidate
+    /// chain, while a dangling tip is a database consistency error.
     pub(crate) fn get_top_candidate(&self) -> Result<TopResult, StoreError> {
         let height = self.get_top_candidate_height()?;
-        let hash = self.get_candidate_at_height(height)?;
-        let metadata = self.get_block_metadata(&hash)?;
+        // Invalidation of the sole child leaves a height-zero tip. The
+        // genesis entry lives only in the confirmed index.
+        let hash = if height == 0 {
+            self.get_confirmed_at_height(0)?
+        } else {
+            self.get_candidate_at_height(height)
+                .map_err(|error| match error {
+                    StoreError::NotFound(_) => {
+                        StoreError::Database(format!("Missing candidate at tip {height}"))
+                    }
+                    other => other,
+                })?
+        };
+        let metadata = self
+            .get_block_metadata(&hash)
+            .map_err(|error| match error {
+                StoreError::NotFound(_) => {
+                    StoreError::Database(format!("Missing candidate metadata for {hash}"))
+                }
+                other => other,
+            })?;
         Ok(TopResult {
             hash,
             height,
@@ -153,11 +173,7 @@ impl Store {
         blockhash: &BlockHash,
         top_candidate: Option<&TopResult>,
     ) -> Result<Chain, StoreError> {
-        let Ok(metadata) = self.get_block_metadata(blockhash) else {
-            return Err(StoreError::NotFound(
-                "Block metadata not found for branch point".into(),
-            ));
-        };
+        let metadata = self.get_block_metadata(blockhash)?;
         let Some(height) = metadata.expected_height else {
             return Err(StoreError::NotFound(
                 "Block metadata doesn't have an expected height".into(),
@@ -230,7 +246,7 @@ impl Store {
         let (all_blockhashes, missing) =
             self.scan_heights_for_missing_blocks(scan_start, candidate_height)?;
 
-        let missing_uncles = self.collect_missing_uncle_blocks(&all_blockhashes);
+        let missing_uncles = self.collect_missing_uncle_blocks(&all_blockhashes)?;
         debug!(
             "get_candidate_blocks_missing_data: scan_start={scan_start}, candidate_height={candidate_height}, all_blocks={}, missing_blocks={}, missing_uncles={}",
             all_blockhashes.len(),
@@ -244,7 +260,7 @@ impl Store {
         Ok(result)
     }
 
-    /// Candidate-chain blocks from `from_height` upward whose body is stored but
+    /// Candidate-chain blocks whose body is stored but
     /// which are still only `HeaderValid` -- stranded: everything needed to
     /// validate them is present, yet they never became `BlockValid` (their
     /// validation events were lost on restart, or dropped).
@@ -252,9 +268,10 @@ impl Store {
     /// The complement of [`Store::get_candidate_blocks_missing_data`]: that
     /// returns candidate blocks whose body is *missing*; this returns those
     /// whose body is *present* but still unvalidated. The organise worker's
-    /// startup seed uses it to resume promotion after a restart.
+    /// startup seed supplies the height above the confirmed tip. If a fork
+    /// displaced the confirmed prefix, include its unconfirmed heights too.
     ///
-    /// Restricted to `ChainMembership::Candidate` so off-chain siblings -- a
+    /// Restricted to indexed candidates so off-chain siblings -- a
     /// dense height's flood of HeaderValid-with-body blocks -- are never
     /// re-driven. Returns at most `limit` hashes, height-ascending (parents
     /// before children).
@@ -289,23 +306,32 @@ impl Store {
             Err(StoreError::NotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        if limit == 0 || candidate_height < from_height {
+        if limit == 0 {
             return Ok(Vec::new());
         }
 
-        let mut stranded = Vec::with_capacity(limit);
+        // A heavier candidate may end below the confirmed tip. Start at
+        // the first differing height, even if no higher block has arrived.
+        let mut overlap = candidate_height.min(from_height.saturating_sub(1));
         let mut batch_start = from_height;
+        let floor = prune_height_for_tip(candidate_height).max(1);
+        while overlap >= floor
+            && self.get_candidate_at_height(overlap)? != self.get_confirmed_at_height(overlap)?
+        {
+            batch_start = overlap;
+            overlap -= 1;
+        }
+        let mut stranded = Vec::with_capacity(limit);
         while batch_start <= candidate_height && stranded.len() < limit {
             let batch_end = batch_start
                 .saturating_add(batch_heights - 1)
                 .min(candidate_height);
 
-            let height_entries = self.get_blockhashes_for_height_range(batch_start, batch_end);
-            let batch_total: usize = height_entries.iter().map(|(_, hashes)| hashes.len()).sum();
-            let mut batch_hashes = Vec::with_capacity(batch_total);
-            for (_, blockhashes) in &height_entries {
-                batch_hashes.extend(blockhashes);
-            }
+            let batch_hashes: Vec<_> = self
+                .get_candidates(batch_start, batch_end)?
+                .into_iter()
+                .map(|(_, hash)| hash)
+                .collect();
 
             let metadata_map: HashMap<BlockHash, BlockMetadata> = self
                 .get_block_metadata_batch(&batch_hashes)?
@@ -329,7 +355,10 @@ impl Store {
                     .take(remaining),
             );
 
-            batch_start = batch_end.saturating_add(1);
+            if batch_end == candidate_height {
+                return Ok(stranded);
+            }
+            batch_start = batch_end + 1;
         }
         Ok(stranded)
     }
@@ -377,7 +406,7 @@ impl Store {
         scan_start: u32,
         candidate_height: u32,
     ) -> Result<(Vec<BlockHash>, Vec<BlockHash>), StoreError> {
-        let height_entries = self.get_blockhashes_for_height_range(scan_start, candidate_height);
+        let height_entries = self.read_height_range(scan_start, candidate_height)?;
 
         let total_blocks: usize = height_entries.iter().map(|(_, hashes)| hashes.len()).sum();
         let mut all_blockhashes = Vec::with_capacity(total_blocks);
@@ -407,14 +436,17 @@ impl Store {
     /// Collect uncle blocks whose bodies are missing, recursively
     /// following each uncle's own uncles until no new missing bodies
     /// are found.
-    fn collect_missing_uncle_blocks(&self, blockhashes: &[BlockHash]) -> Vec<BlockHash> {
+    fn collect_missing_uncle_blocks(
+        &self,
+        blockhashes: &[BlockHash],
+    ) -> Result<Vec<BlockHash>, StoreError> {
         let scanned_set: HashSet<BlockHash> = blockhashes.iter().copied().collect();
         let mut seen_missing: HashSet<BlockHash> = HashSet::with_capacity(64);
         let mut missing_uncles: Vec<BlockHash> = Vec::with_capacity(64);
 
         // First pass: scan uncles of all provided blockhashes
         for blockhash in blockhashes {
-            if let Ok(Some(header)) = self.get_share_header(blockhash) {
+            if let Some(header) = self.get_share_header(blockhash)? {
                 for uncle_hash in &header.uncles {
                     if !scanned_set.contains(uncle_hash)
                         && !seen_missing.contains(uncle_hash)
@@ -437,7 +469,7 @@ impl Store {
             let scan_end = missing_uncles.len();
             for index in scan_start..scan_end {
                 let uncle_hash = missing_uncles[index];
-                if let Ok(Some(header)) = self.get_share_header(&uncle_hash) {
+                if let Some(header) = self.get_share_header(&uncle_hash)? {
                     for nested_uncle in &header.uncles {
                         if !scanned_set.contains(nested_uncle)
                             && !seen_missing.contains(nested_uncle)
@@ -455,7 +487,7 @@ impl Store {
             scan_start = scan_end;
         }
 
-        missing_uncles
+        Ok(missing_uncles)
     }
 
     /// Check if a blockhash is both on the candidate chain and BlockValid.
@@ -464,24 +496,48 @@ impl Store {
     /// prune boundary): a block may only be confirmed there once its
     /// chain-context validation has completed, so nothing reaches the
     /// confirmed chain before it is fully validated.
-    pub(super) fn is_candidate_and_block_valid(&self, blockhash: &BlockHash) -> bool {
-        self.get_block_metadata(blockhash)
-            .map(|metadata| {
-                metadata.chain == ChainMembership::Candidate
-                    && (metadata.status == Status::BlockValid
-                        || (metadata.status == Status::AssumedValid
-                            && metadata.expected_height.is_some_and(|height| {
-                                self.get_top_candidate_height()
-                                    .is_ok_and(|tip| !is_within_payout_depth(height, tip))
-                            })))
-            })
-            .unwrap_or(false)
+    pub(super) fn is_candidate_and_block_valid(
+        &self,
+        blockhash: &BlockHash,
+    ) -> Result<bool, StoreError> {
+        let metadata = self.get_block_metadata(blockhash)?;
+        Ok(metadata.chain == ChainMembership::Candidate
+            && (metadata.status == Status::BlockValid
+                || (metadata.status == Status::AssumedValid
+                    && !is_within_payout_depth(
+                        metadata.expected_height.ok_or_else(|| {
+                            StoreError::Database(format!(
+                                "Missing candidate height for {blockhash}"
+                            ))
+                        })?,
+                        self.get_top_candidate_height()?,
+                    ))))
     }
 
-    /// Check if a blockhash is on the candidate chain.
+    /// Older stores can retain Candidate flags after a reorg. Only the
+    /// indexed hash at the expected height can be a candidate fork point.
+    pub(crate) fn is_indexed_candidate(
+        &self,
+        blockhash: &BlockHash,
+        metadata: &BlockMetadata,
+    ) -> Result<bool, StoreError> {
+        if metadata.chain != ChainMembership::Candidate {
+            return Ok(false);
+        }
+        let height = metadata.expected_height.ok_or_else(|| {
+            StoreError::Database(format!("Missing candidate height for {blockhash}"))
+        })?;
+        match self.get_candidate_at_height(height) {
+            Ok(indexed) => Ok(indexed == *blockhash),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Check for a candidate flag backed by the candidate height index.
     pub fn is_candidate(&self, blockhash: &BlockHash) -> bool {
         self.get_block_metadata(blockhash)
-            .map(|m| m.chain == ChainMembership::Candidate)
+            .and_then(|metadata| self.is_indexed_candidate(blockhash, &metadata))
             .unwrap_or(false)
     }
 
@@ -517,6 +573,8 @@ impl Store {
         }
     }
 
+    /// Keep the incumbent on equal work, matching confirmed promotion
+    /// and deep sync. A later extension resolves the tie (v0.11.0).
     /// Returns true if the share being organised has more cumulative
     /// work than the top candidate. This identifies the case where
     /// share is not building on the current top_candidate, but is a
@@ -546,9 +604,7 @@ impl Store {
         &self,
         blockhash: &BlockHash,
     ) -> Result<bool, StoreError> {
-        let Some(branch) =
-            self.get_branch_to_chain(blockhash, |h| self.is_candidate(h) || self.is_confirmed(h))?
-        else {
+        let Some(branch) = self.branch_to_membership(blockhash, true)? else {
             return Ok(false);
         };
         for hash in &branch {
@@ -585,9 +641,7 @@ impl Store {
         if prune_target == 0 {
             return Ok(false);
         }
-        let Some(branch) =
-            self.get_branch_to_chain(blockhash, |h| self.is_candidate(h) || self.is_confirmed(h))?
-        else {
+        let Some(branch) = self.branch_to_membership(blockhash, true)? else {
             return Ok(false);
         };
         let Some(branch_point) = branch.front() else {
@@ -604,34 +658,104 @@ impl Store {
         Ok(branch_point_height < prune_target + MAX_UNCLES_DEPTH as u32)
     }
 
-    /// Reorgs the candidate chain to the branch ending at `blockhash`.
-    ///
-    /// Walks back from `blockhash` to the first ancestor on the
-    /// candidate or confirmed chain. Delegates to
-    /// `reorg_candidate_from_candidate` or
-    /// `reorg_candidate_from_confirmed` depending on the branch point.
+    /// Replace the old candidate suffix and append the incoming tip without
+    /// reading its uncommitted header or metadata from RocksDB.
     pub(super) fn reorg_candidate(
         &self,
-        blockhash: &BlockHash,
+        parent: &BlockHash,
+        tip: &BlockHash,
+        mut metadata: BlockMetadata,
         top_candidate: Option<&TopResult>,
         batch: &mut rocksdb::WriteBatch,
-    ) -> Result<(Height, Chain), StoreError> {
-        let branch = self
-            .get_branch_to_chain(blockhash, |h| self.is_candidate(h) || self.is_confirmed(h))?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "Branch point {blockhash} to reorg candidate chain not found."
-                ))
-            })?;
-        let branch_point = branch.front().ok_or_else(|| {
-            StoreError::NotFound("Empty branch returned from get_branch_to_chain.".into())
-        })?;
-
-        if self.is_confirmed(branch_point) {
-            self.reorg_candidate_from_confirmed(&branch, batch)
-        } else {
-            self.reorg_candidate_from_candidate(&branch, top_candidate, batch)
+    ) -> Result<Height, StoreError> {
+        let mut branch = self
+            .branch_to_membership(parent, true)?
+            .ok_or_else(|| StoreError::NotFound(format!("No branch point for {tip}")))?;
+        let fork = branch
+            .pop_front()
+            .ok_or_else(|| StoreError::NotFound("Empty reorg branch".into()))?;
+        let fork_metadata = self.get_block_metadata(&fork)?;
+        let fork_height = fork_metadata
+            .expected_height
+            .ok_or_else(|| StoreError::Database("Missing fork height".into()))?;
+        if fork_metadata.chain == ChainMembership::Confirmed {
+            self.restore_confirmed_prefix(fork_height, None, batch)?;
         }
+        let old_chain = self.get_candidates_chain(&fork, top_candidate)?;
+        for (height, hash) in old_chain {
+            if height > fork_height {
+                self.delete_candidate_entry(height, batch);
+                self.demote_candidate(&hash, batch)?;
+            }
+        }
+
+        for hash in branch {
+            let mut ancestor = self.get_block_metadata(&hash)?;
+            self.write_candidate(&hash, &mut ancestor, batch)?;
+        }
+        let height = self.write_candidate(tip, &mut metadata, batch)?;
+        self.set_top_candidate_height(height, batch);
+        Ok(height)
+    }
+
+    /// A previous unconfirmed fork can diverge before the new confirmed
+    /// fork point. Repair that overlap back to the shared prefix.
+    fn restore_confirmed_prefix(
+        &self,
+        mut height: Height,
+        invalid: Option<&BlockHash>,
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<(), StoreError> {
+        while height > 0 {
+            let confirmed = self.get_confirmed_at_height(height)?;
+            match self.get_candidate_at_height(height) {
+                Ok(indexed) if indexed == confirmed => return Ok(()),
+                Ok(indexed) if Some(&indexed) == invalid => (),
+                Ok(indexed) => self.demote_candidate(&indexed, batch)?,
+                Err(StoreError::NotFound(_)) => (),
+                Err(error) => return Err(error),
+            }
+            self.put_candidate_entry(height, &confirmed, batch);
+            height -= 1;
+        }
+        Ok(())
+    }
+
+    /// A promoted index entry still belongs to the confirmed chain.
+    /// Preserve the parent edge even for header-only candidates so a
+    /// subsequent invalidation can find them during the forward walk.
+    fn demote_candidate(
+        &self,
+        hash: &BlockHash,
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<(), StoreError> {
+        let mut old = self.get_block_metadata(hash)?;
+        if old.chain == ChainMembership::Candidate {
+            let header = self.get_share_header(hash)?.ok_or_else(|| {
+                StoreError::NotFound(format!("Missing displaced candidate header {hash}"))
+            })?;
+            self.update_block_index(&header.prev_share_blockhash, hash, batch)?;
+            old.chain = ChainMembership::None;
+            self.track_demoted(hash, batch);
+            self.update_block_metadata(hash, &old, batch)?;
+        }
+        Ok(())
+    }
+
+    /// Stage a candidate index entry and its matching membership together.
+    fn write_candidate(
+        &self,
+        hash: &BlockHash,
+        metadata: &mut BlockMetadata,
+        batch: &mut rocksdb::WriteBatch,
+    ) -> Result<Height, StoreError> {
+        let height = metadata
+            .expected_height
+            .ok_or_else(|| StoreError::NotFound(format!("Missing candidate height for {hash}")))?;
+        self.put_candidate_entry(height, hash, batch);
+        metadata.chain = ChainMembership::Candidate;
+        self.update_block_metadata(hash, metadata, batch)?;
+        Ok(height)
     }
 
     /// Reorg the candidate chain after invalidating `invalid_hash`.
@@ -644,6 +768,8 @@ impl Store {
     /// (still-uncommitted) Invalid status -- and `pick_best_child` also skips
     /// any non-HeaderValid block, so the best valid alternative is chosen.
     ///
+    /// If the fork displaced part of the confirmed prefix, restore that
+    /// prefix and resume the forward walk at the confirmed tip instead.
     /// The caller (`mark_invalid`) has already set `invalid_hash` to
     /// `Invalid` + `chain = None` in the same batch.
     pub(crate) fn reorg_candidate_after_invalidation(
@@ -657,6 +783,21 @@ impl Store {
             StoreError::NotFound("Invalidated candidate missing expected_height".into())
         })?;
         self.detach_candidate_branch(invalid_hash, invalid_height, batch)?;
+        if invalid_height <= confirmed_top {
+            // A shorter fork replaced the confirmed prefix in the candidate
+            // index. Its invalidation must restore real entries at the tip.
+            self.restore_confirmed_prefix(confirmed_top, Some(invalid_hash), batch)?;
+            let confirmed_hash = self.get_confirmed_at_height(confirmed_top)?;
+            self.set_top_candidate_height(confirmed_top, batch);
+            self.extend_candidates_with_children(
+                confirmed_top,
+                &confirmed_hash,
+                &mut Vec::new(),
+                batch,
+                Some(invalid_hash),
+            )?;
+            return Ok(());
+        }
         let final_top = self.rebuild_candidate_from_parent(invalid_hash, invalid_height, batch)?;
         self.set_top_candidate_height_after_rebuild(final_top, confirmed_top, batch);
         Ok(())
@@ -753,73 +894,6 @@ impl Store {
         self.set_top_candidate_height(final_top.max(confirmed_top), batch);
     }
 
-    /// Reorg when the branch point is on the candidate chain.
-    ///
-    /// Removes old candidate entries from the branch point to the
-    /// current top, resetting their status to HeaderValid. Then writes
-    /// the new branch as candidates.
-    fn reorg_candidate_from_candidate(
-        &self,
-        branch: &VecDeque<BlockHash>,
-        top_candidate: Option<&TopResult>,
-        batch: &mut rocksdb::WriteBatch,
-    ) -> Result<(Height, Chain), StoreError> {
-        let branch_point = branch.front().ok_or_else(|| {
-            StoreError::NotFound("Empty branch in reorg_candidate_from_candidate.".into())
-        })?;
-        let reorged_out_chain = self.get_candidates_chain(branch_point, top_candidate)?;
-        for (height, uncandidate) in &reorged_out_chain {
-            self.delete_candidate_entry(*height, batch);
-            let mut metadata = self.get_block_metadata(uncandidate)?;
-            metadata.chain = ChainMembership::None;
-            self.track_demoted(uncandidate, batch);
-            self.update_block_metadata(uncandidate, &metadata, batch)?;
-        }
-
-        self.write_branch_as_candidates(branch, batch)
-    }
-
-    /// Reorg when the branch point is on the confirmed chain.
-    ///
-    /// No old candidate entries need removal. Writes all branch
-    /// members above the confirmed branch point as candidates.
-    fn reorg_candidate_from_confirmed(
-        &self,
-        branch: &VecDeque<BlockHash>,
-        batch: &mut rocksdb::WriteBatch,
-    ) -> Result<(Height, Chain), StoreError> {
-        let mut entries = branch.iter();
-        entries.next(); // skip the confirmed branch point
-        let above_confirmed: VecDeque<BlockHash> = entries.copied().collect();
-        self.write_branch_as_candidates(&above_confirmed, batch)
-    }
-
-    /// Write a sequence of blockhashes as candidate entries, updating
-    /// their metadata to Candidate and setting the top candidate height.
-    ///
-    /// Returns the new top height and the candidate chain.
-    fn write_branch_as_candidates(
-        &self,
-        branch: &VecDeque<BlockHash>,
-        batch: &mut rocksdb::WriteBatch,
-    ) -> Result<(Height, Chain), StoreError> {
-        let mut new_top_height = 0u32;
-        let mut new_chain = Vec::with_capacity(branch.len());
-        for candidate in branch {
-            let mut metadata = self.get_block_metadata(candidate)?;
-            let height = metadata.expected_height.ok_or_else(|| {
-                StoreError::NotFound("Block metadata missing expected_height for candidate".into())
-            })?;
-            self.put_candidate_entry(height, candidate, batch);
-            metadata.chain = ChainMembership::Candidate;
-            self.update_block_metadata(candidate, &metadata, batch)?;
-            new_chain.push((height, *candidate));
-            new_top_height = height;
-        }
-        self.set_top_candidate_height(new_top_height, batch);
-        Ok((new_top_height, new_chain))
-    }
-
     /// Walk forward from the current candidate tip, discovering
     /// children already stored and appending them to the candidate
     /// chain in the same WriteBatch.
@@ -890,26 +964,21 @@ impl Store {
         let mut top_work_child: Option<(BlockHash, BlockMetadata)> = None;
 
         for child_hash in children {
-            let all_children = self
-                .get_block_metadata(child_hash)
-                .ok()
-                .filter(|_| excluded != Some(child_hash))
-                .filter(|m| {
-                    matches!(
-                        m.status,
-                        Status::HeaderValid | Status::BlockValid | Status::AssumedValid
-                    )
-                })
-                .filter(|m| m.expected_height == Some(expected_height))
-                .and_then(|m| {
-                    self.get_share_header(child_hash)
-                        .ok()
-                        .flatten()
-                        .filter(|h| h.prev_share_blockhash == *parent_hash)
-                        .map(|_| (*child_hash, m))
-                });
-
-            if let Some((child_hash, child_metadata)) = all_children {
+            let child_metadata = match self.get_block_metadata(child_hash) {
+                Ok(metadata) => metadata,
+                Err(StoreError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if excluded != Some(child_hash)
+                && matches!(
+                    child_metadata.status,
+                    Status::HeaderValid | Status::BlockValid | Status::AssumedValid
+                )
+                && child_metadata.expected_height == Some(expected_height)
+                && self
+                    .get_share_header(child_hash)?
+                    .is_some_and(|header| header.prev_share_blockhash == *parent_hash)
+            {
                 let has_more_work = top_work_child
                     .as_ref()
                     .map(|(_, current_top_metadata)| {
@@ -917,7 +986,7 @@ impl Store {
                     })
                     .unwrap_or(true);
                 if has_more_work {
-                    top_work_child = Some((child_hash, child_metadata));
+                    top_work_child = Some((*child_hash, child_metadata));
                 }
             }
         }
@@ -1238,6 +1307,55 @@ mod tests {
     }
 
     // -- is_candidate tests --------------------------------------------
+
+    #[test]
+    fn stale_candidate_flag_cannot_anchor_a_reorg_or_displace_the_indexed_branch() {
+        let directory = tempdir().unwrap();
+        let store = Store::new(directory.path().to_str().unwrap().to_string(), false).unwrap();
+        let genesis = TestShareBlockBuilder::new().build();
+        let mut batch = Store::get_write_batch();
+        store.setup_genesis(&genesis, &mut batch).unwrap();
+        store.commit_batch(batch).unwrap();
+        let indexed = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(1)
+            .build();
+        store.push_to_candidate_chain(&indexed).unwrap();
+        let stale = TestShareBlockBuilder::new()
+            .prev_share_blockhash(genesis.block_hash().to_string())
+            .nonce(2)
+            .build();
+        store.store_with_valid_metadata(&stale);
+        let mut metadata = store.get_block_metadata(&stale.block_hash()).unwrap();
+        metadata.chain = ChainMembership::Candidate;
+        let mut batch = Store::get_write_batch();
+        store
+            .update_block_metadata(&stale.block_hash(), &metadata, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert!(!store.is_candidate(&stale.block_hash()));
+        let branch = store
+            .branch_to_membership(&stale.block_hash(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.front(), Some(&genesis.block_hash()));
+        assert!(
+            store
+                .get_candidate_blocks_needing_validation(1, 512)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut batch = Store::get_write_batch();
+        store
+            .mark_invalid(&stale.block_hash(), None, &mut batch)
+            .unwrap();
+        store.commit_batch(batch).unwrap();
+        assert_eq!(
+            store.get_top_candidate().unwrap().hash,
+            indexed.block_hash()
+        );
+    }
 
     #[test]
     fn test_is_candidate_returns_true_when_candidate() {
@@ -2031,11 +2149,7 @@ mod tests {
             .prev_share_blockhash(genesis.block_hash().to_string())
             .nonce(0xe9695799)
             .build();
-        let mut batch = Store::get_write_batch();
-        store
-            .add_share_header(&uncle_block.header, &mut batch)
-            .unwrap();
-        store.commit_batch(batch).unwrap();
+        store.create_valid_metadata_only(&uncle_block);
 
         // share2: candidate at h:2, references uncle_block
         let share2 = TestShareBlockBuilder::new()
